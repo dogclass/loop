@@ -1,6 +1,6 @@
 <div align="center">
 
-# 回环 · Loop
+<h1><img src="docs/product/img/loop-icon.png" alt="回环图标" width="48" height="48" align="center">&nbsp;回环 · Loop</h1>
 
 **用你自己的 AI 订阅或 API Key，在本机轻量工作台里处理代码、文档和音视频：改了什么都看得到，能逐行批注，不满意可以恢复原样；出门在外用手机扫码就能跟进，内容端到端加密。**
 
@@ -73,7 +73,7 @@
 
 需要 **Windows 10 / 11（64 位）**。自带运行环境，装在当前用户下，**不要管理员权限**。
 
-1. **安装**：到本仓库的 [Releases](../../releases) 下载 `回环-安装包-<版本>.exe`，双击安装。
+1. **安装**：到本仓库的 [Releases](../../releases) 下载 `Loop-Setup-<版本>.exe`，双击安装。
 2. **连上模型**：打开左下角 **「AI 账号」**，二选一：
    - **订阅 / 官方命令行**：装好并登录 Claude Code、Codex 或反重力，卡片上有安装命令和登录指引；
    - **自带 API Key（按量计费）**：在 **「按量 API / 自带 Key」** 填 DeepSeek、智谱 GLM、Kimi 或自定义的 OpenAI 兼容接口，可以给每单设金额上限。
