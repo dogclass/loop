@@ -33,6 +33,295 @@ function initRepo(dir) {
   git(dir, 'commit', '-qm', 'initial');
 }
 
+test('首轮基线和轮前只写一次树，未变文件批量验对象，单文件改动只重算这一份', async (t) => {
+  const repo = mkTemp(t);
+  initRepo(repo);
+  const sid = 'csSnapshotFast';
+  const old = new Date(Date.now() - 10000);
+  fs.mkdirSync(path.join(repo, 'extra'));
+  const write = (rel, bytes) => {
+    const f = path.join(repo, rel);
+    fs.writeFileSync(f, bytes);
+    fs.utimesSync(f, old, old);
+  };
+  for (let i = 0; i < 520; i++) write('extra/' + i, '第 ' + i + ' 项\r\n');
+  write('a.txt', '已修改\r\n');
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  write('node_modules/skip.txt', '依赖');
+  const calls = [];
+  const opts = { onGitSpawn: args => calls.push(args) };
+  const count = cmd => calls.filter(args => args.includes(cmd)).length;
+  const start = await codeView.takeSnapshot(repo, sid, 't1-start', { ...opts, withBase: true });
+  assert.equal(count('write-tree'), 1);
+  assert.equal(count('rev-parse'), 1);
+  assert.equal(count('update-ref'), 1);
+  assert.equal(git(repo, 'rev-parse', 'refs/vpsc/code/' + sid + '/base'), start.baseCommit);
+  assert.equal(git(repo, 'rev-parse', start.ref), start.commit);
+  assert.equal(git(repo, 'rev-parse', start.commit + '^'), start.baseCommit);
+  assert.equal(git(repo, 'rev-parse', start.baseCommit + '^'), git(repo, 'rev-parse', 'HEAD'));
+  assert.equal(git(repo, 'rev-parse', start.baseCommit + '^{tree}'), start.tree);
+  assert.doesNotMatch(git(repo, 'ls-tree', start.tree), /node_modules/);
+  assert.equal(cp.execFileSync('git', ['show', start.tree + ':a.txt'], { cwd: repo }).toString(), '已修改\r\n');
+  calls.length = 0;
+  // 相同的单次快照比较，排除首轮多出来的 commit-tree。
+  const cold = await codeView.takeSnapshot(repo, 'csSecondSession', 'base', opts);
+  const firstSpawns = calls.length;
+  assert.ok(count('hash-object') > 0, '会话之间不串缓存');
+  calls.length = 0;
+  const warm = await codeView.takeSnapshot(repo, 'csSecondSession', 't1-start', opts);
+  assert.equal(warm.tree, cold.tree);
+  assert.equal(count('hash-object'), 0);
+  assert.equal(count('cat-file'), 1);
+  assert.equal(count('--batch-check'), 1);
+  assert.ok(calls.length <= firstSpawns - 3, `首次 ${firstSpawns}，第二次 ${calls.length}`);
+  t.diagnostic(`521 个候选文件，首次 ${firstSpawns}，未变 ${calls.length} 个 Git 进程`);
+
+  calls.length = 0;
+  fs.writeFileSync(path.join(repo, 'extra', '312'), '新内容');
+  const end = await codeView.takeSnapshot(repo, sid, 't1-end', { ...opts, parentCommit: start.commit });
+  assert.equal(count('hash-object'), 1);
+  assert.equal(count('cat-file'), 1);
+  assert.equal(git(repo, 'show', end.tree + ':extra/312'), '新内容');
+  assert.equal(git(repo, 'diff', '--name-only', start.tree, end.tree), 'extra/312');
+  const session = { id: sid, baseCommit: start.baseCommit, turns: [{ n: 1, startCommit: start.commit, endCommit: end.commit }] };
+  assert.deepEqual((await codeView.readSessionView(repo, session)).fileList.map(f => f.path), ['extra/312']);
+  assert.equal((await codeView.revertTurn(repo, session, 1)).ok, true);
+  assert.equal(fs.readFileSync(path.join(repo, 'extra', '312'), 'utf8'), '第 312 项\r\n');
+});
+
+test('干净文件的换行和过滤器只在需要时核对，命中缓存仍按工作区字节，索引改了重新检查', async t => {
+  const repo = mkTemp(t);
+  git(repo, 'init', '-q');
+  git(repo, 'config', 'filter.demo.clean', 'sed s/RAW/CLEANED/g');
+  const files = { '.gitattributes': '*.txt text eol=crlf\n*.raw filter=demo\n', 'a.txt': 'one\r\ntwo\r\n', 'b.raw': 'RAW\n', other: 'unchanged' };
+  const old = new Date(Date.now() - 10000);
+  for (const [name, bytes] of Object.entries(files)) {
+    const file = path.join(repo, name);
+    fs.writeFileSync(file, bytes);
+    fs.utimesSync(file, old, old);
+  }
+  git(repo, 'add', '.');
+  assert.equal(git(repo, 'show', ':b.raw'), 'CLEANED');
+  const calls = [];
+  const snap = () => {
+    calls.length = 0;
+    return codeView.snapshotTree(repo, { onGitSpawn: args => calls.push(...args) });
+  };
+  const cold = await snap();
+  assert.ok(calls.includes('--eol') && calls.includes('check-attr'));
+  const warm = await snap();
+  assert.equal(cold.tree, warm.tree);
+  for (const op of ['--eol', 'check-attr', 'hash-object', 'write-tree']) assert.ok(!calls.includes(op), op);
+  for (const [name, bytes] of Object.entries(files)) {
+    assert.deepEqual(cp.execFileSync('git', ['show', warm.tree + ':' + name], { cwd: repo }), Buffer.from(bytes));
+  }
+  fs.writeFileSync(path.join(repo, 'other'), 'staged');
+  git(repo, 'add', 'other');
+  const staged = await snap();
+  assert.equal(git(repo, 'show', staged.tree + ':other'), 'staged');
+  assert.ok(calls.includes('--eol') && calls.includes('check-attr'));
+});
+
+test('子目录名按字面匹配，依赖目录只有已有跟踪项才捎带新文件', async t => {
+  const repo = mkTemp(t), sub = path.join(repo, 'app[1]');
+  git(repo, 'init', '-q');
+  for (const dep of ['node_modules', 'vendor']) {
+    const dir = path.join(sub, dep);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'new'), dep);
+  }
+  fs.writeFileSync(path.join(sub, 'vendor', 'kept'), 'tracked');
+  git(sub, 'add', 'vendor/kept');
+  const snap = await codeView.snapshotTree(sub);
+  assert.equal(git(repo, 'ls-tree', '-r', '--name-only', snap.tree), 'app[1]/vendor/kept\napp[1]/vendor/new');
+});
+
+test('从 worktree 子目录拍快照采用副工作树的索引，子目录外重新暂存也会刷新树', async t => {
+  const main = mkTemp(t), other = path.join(mkTemp(t), 'linked');
+  initRepo(main);
+  // Git for Windows 常见配置：刚检出的文件是 CRLF，索引里是 LF。它也要按原始字节拍快照。
+  git(main, 'config', 'core.autocrlf', 'true');
+  git(main, 'worktree', 'add', '--detach', '-q', other, 'HEAD');
+  const sub = path.join(other, 'src'), file = path.join(sub, 'extra');
+  const script = path.join(sub, 'index.js'), fresh = new Date(Date.now() + 60000);
+  fs.utimesSync(script, fresh, fresh);
+  fs.writeFileSync(file, 'untracked');
+  const old = new Date(Date.now() - 10000);
+  fs.utimesSync(file, old, old);
+  const calls = [];
+  const snap = () => codeView.snapshotTree(sub, { onGitSpawn: args => calls.push(args[0]) });
+  const first = await snap();
+  assert.equal(first.head, git(other, 'rev-parse', 'HEAD'));
+  assert.equal(git(other, 'show', first.tree + ':src/extra'), 'untracked');
+  fs.writeFileSync(path.join(other, 'a.txt'), 'from linked index');
+  git(other, 'add', 'a.txt');
+  fs.writeFileSync(path.join(other, 'a.txt'), 'outside session');
+  calls.length = 0;
+  const next = await snap();
+  assert.equal(git(other, 'show', next.tree + ':a.txt'), 'from linked index');
+  assert.equal(git(main, 'show', ':a.txt'), 'alpha');
+  assert.equal(git(other, 'ls-files', '--', 'src/extra'), '');
+  assert.equal(calls.filter(c => c === 'rev-parse').length, 1);
+  assert.ok(!calls.includes('hash-object') && calls.includes('write-tree'));
+  const read = tree => cp.execFileSync('git', ['show', tree + ':src/index.js'], { cwd: other, encoding: 'utf8' });
+  assert.equal(read(next.tree), 'module.exports = 1;\r\n');
+  fs.writeFileSync(script, 'module.exports = 2;\r\n');
+  fs.utimesSync(script, fresh, fresh);
+  assert.equal(read((await snap()).tree), 'module.exports = 2;\r\n');
+});
+
+test('大量刚检出的 CRLF 文件仍交给 Git 一批写入', async t => {
+  const repo = mkTemp(t);
+  git(repo, 'init', '-q');
+  git(repo, 'config', 'core.autocrlf', 'true');
+  const fresh = new Date(Date.now() + 60000);
+  for (let i = 0; i < 64; i++) {
+    const file = path.join(repo, i + '.txt');
+    fs.writeFileSync(file, i + '\r\n');
+    fs.utimesSync(file, fresh, fresh);
+  }
+  git(repo, 'add', '.');
+  const first = await codeView.snapshotTree(repo);
+  const calls = [];
+  const next = await codeView.snapshotTree(repo, { onGitSpawn: args => calls.push(args[0]) });
+  assert.equal(next.tree, first.tree);
+  assert.equal(calls.filter(c => c === 'hash-object').length, 1);
+  assert.equal(cp.execFileSync('git', ['show', next.tree + ':63.txt'], { cwd: repo, encoding: 'utf8' }), '63\r\n');
+});
+
+test('快照缓存看的是记下缓存那一刻：当时文件刚改过（不到 2 秒），之后再拍也不能复用这份对象号', async (t) => {
+  const repo = mkTemp(t);
+  initRepo(repo);
+  const f = path.join(repo, 'fresh');
+  fs.writeFileSync(f, 'aaa');
+  const m = new Date(Math.floor(Date.now() / 1000) * 1000 - 60000);
+  fs.utimesSync(f, m, m);
+  const calls = [];
+  const snap = () => { calls.length = 0; return codeView.snapshotTree(repo, { onGitSpawn: args => calls.push(args[0]) }); };
+  const now = t.mock.method(Date, 'now', () => m.getTime() + 500);
+  await snap();
+  assert.ok(calls.includes('hash-object'));
+  // 粗粒度文件系统上同一时间刻内的等长改写可能连 ctime 都不变；这里只看规则：记下时离 mtime 不到 2 秒的条目，后面不能复用
+  now.mock.mockImplementation(() => m.getTime() + 10000);
+  await snap();
+  assert.ok(calls.includes('hash-object'), '上次记下时文件刚改过：这次要重新算');
+  await snap();
+  assert.ok(!calls.includes('hash-object'), '这次记下时已过 2 秒：再拍可以复用');
+});
+
+test('快照不复用同一时间刻的文件，缓存对象丢了重算，暂存或删除变动不沿用旧树', async (t) => {
+  const repo = mkTemp(t);
+  initRepo(repo);
+  const f = path.join(repo, 'race');
+  const calls = [];
+  const snap = () => {
+    calls.length = 0;
+    return codeView.snapshotTree(repo, { onGitSpawn: args => calls.push(args[0]) });
+  };
+  // 用将来的同一整秒模拟粗粒度系统，慢机器上也一定落在 2 秒保护区内。
+  const recent = new Date(Math.ceil(Date.now() / 1000) * 1000 + 60000);
+  fs.writeFileSync(f, '111');
+  fs.utimesSync(f, recent, recent);
+  await snap();
+  await snap();
+  assert.ok(calls.includes('hash-object'), '即使 lstat 完全没变也不能省略近 2 秒内的文件');
+  fs.writeFileSync(f, '222');
+  fs.utimesSync(f, recent, recent);
+  assert.equal(git(repo, 'show', (await snap()).tree + ':race'), '222');
+
+  const old = new Date(Date.now() - 10000);
+  fs.utimesSync(f, old, old);
+  const good = await snap();
+  const oid = git(repo, 'rev-parse', good.tree + ':race');
+  const blob = path.join(repo, '.git', 'objects', oid.slice(0, 2), oid.slice(2));
+  fs.renameSync(blob, blob + '.gone');
+  const restored = await snap();
+  assert.deepEqual(calls.filter(c => c === 'cat-file' || c === 'hash-object'), ['cat-file', 'hash-object']);
+  assert.equal(git(repo, 'show', restored.tree + ':race'), '222');
+  fs.writeFileSync(path.join(repo, 'c.txt'), '已暂存');
+  git(repo, 'add', 'c.txt');
+  assert.equal(git(repo, 'show', (await snap()).tree + ':c.txt'), '已暂存');
+  fs.unlinkSync(path.join(repo, 'a.txt'));
+  const deleted = await snap();
+  assert.equal(calls.filter(c => c === 'update-index').length, 1);
+  assert.doesNotMatch(git(repo, 'ls-tree', '--name-only', deleted.tree), /a\.txt/);
+  assert.equal(git(repo, 'show', ':a.txt'), 'alpha');
+});
+
+test('首次提交前也能共用基线树，只有未跟踪文件不查换行和属性，核对失败不更新引用', async (t) => {
+  const repo = mkTemp(t);
+  git(repo, 'init', '-q');
+  const f = path.join(repo, 'x');
+  fs.writeFileSync(f, 'x');
+  fs.utimesSync(f, 1000000, 1000000);
+  const sid = 'csFreshRepo';
+  const seen = [];
+  const first = await codeView.takeSnapshot(repo, sid, 't1-start', { withBase: true, onGitSpawn: args => seen.push(...args) });
+  assert.equal(seen.includes('--eol'), false);
+  assert.equal(seen.includes('check-attr'), false);
+  assert.equal(git(repo, 'show', first.baseCommit + ':x'), 'x');
+  assert.equal(git(repo, 'rev-parse', first.commit + '^'), first.baseCommit);
+  await assert.rejects(codeView.takeSnapshot(repo, sid, 't1-end', { onGitSpawn(args) {
+    if (args[0] === 'cat-file') throw Error('模拟对象库读失败');
+  } }), /模拟对象库读失败/);
+  assert.equal(git(repo, 'for-each-ref', 'refs/vpsc/code/' + sid + '/t1-end'), '');
+});
+
+test('仓库预检以 Git 的识别结果为准，确认仓库后读写失败仍须报错', async t => {
+  const repo = mkTemp(t), sid = 'csProbeError';
+  const plain = await codeView.takeSnapshot(repo, sid, 'base');
+  assert.equal(plain.isGit, false);
+  assert.equal(plain.gitWarning, undefined);
+  fs.mkdirSync(path.join(repo, '.git'));
+  const empty = await codeView.takeSnapshot(repo, sid, 'base');
+  assert.equal(empty.isGit, false);
+  assert.match(empty.gitWarning, /Git.*快照/);
+  initRepo(repo);
+  await assert.rejects(codeView.takeSnapshot(repo, sid, 'base', {
+    onGitSpawn() { throw Object.assign(Error('索引被占用'), { code: 'EBUSY' }); },
+  }), /索引被占用/);
+  await assert.rejects(codeView.takeSnapshot(repo, sid, 'base', {
+    onGitSpawn() { throw Object.assign(Error('读不到索引路径'), { code: 128, stdout: repo + '\n' }); },
+  }), /读不到索引路径/);
+  await assert.rejects(codeView.takeSnapshot(repo, sid, 'base', {
+    onGitSpawn(args) { if (args[0] === 'ls-files') throw Object.assign(Error('索引读取失败'), { code: 128 }); },
+  }), /索引读取失败/);
+  const sub = path.join(repo, 'src');
+  const boundary = await codeView.takeSnapshot(sub, sid, 'base', {
+    onGitSpawn() { throw Object.assign(Error('Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)'), { code: 128 }); },
+  });
+  assert.equal(boundary.isGit, false);
+  assert.match(boundary.gitWarning, /文件系统/);
+  // 上级有 .git，Git 却认不出仓库时，也不凭目录猜测或继续写引用。
+  fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'broken\n');
+  const refused = await codeView.takeSnapshot(sub, sid, 'base');
+  assert.equal(refused.isGit, false);
+  assert.match(refused.gitWarning, /Git.*仓库/);
+  assert.equal(refused.commit, null);
+});
+
+test('快照取消能结束正在查询或接收文件清单的 Git 子进程，后续命令不再启动', { timeout: 20000 }, async t => {
+  const dir = mkTemp(t), script = path.join(dir, 'wait.cjs');
+  fs.writeFileSync(script, "require('fs').writeFileSync(process.argv[2], String(process.pid)); setTimeout(() => {}, 12000);");
+  const kills = t.mock.method(cp.ChildProcess.prototype, 'kill');
+  for (const input of [undefined, Buffer.from('a.txt\n')]) {
+    const ctrl = new AbortController(), marker = path.join(dir, input ? 'batch' : 'query');
+    let spawns = 0;
+    const invoke = codeView.makeGit(dir, {
+      bin: { cmd: process.execPath, args: [script, marker] }, signal: ctrl.signal, onGitSpawn: () => spawns++,
+    });
+    const ended = assert.rejects(invoke([input ? 'hash-object' : 'rev-parse'], input), { name: 'AbortError' });
+    const until = Date.now() + 7000;
+    while (!fs.existsSync(marker) && Date.now() < until) await delay(10);
+    ctrl.abort();
+    await ended;
+    const pid = Number(fs.readFileSync(marker));
+    assert.ok(kills.mock.calls.some(call => call.this.pid === pid && call.this.killed));
+    await assert.rejects(invoke(['write-tree']), { name: 'AbortError' });
+    assert.equal(spawns, 1);
+  }
+});
+
 test('隐藏 ref 快照不碰用户 HEAD 与索引，三种 diff、整轮撤销与按文件撤销均正确', async (t) => {
   const repo = mkTemp(t);
   initRepo(repo);

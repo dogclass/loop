@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const platform = require('../remote/platform/index.js');
 const { inside } = platform;
 const ids = ['codex', 'claude', 'agy', 'opencode'];
@@ -120,7 +121,7 @@ function gitBinary() {
   if (!own) throw Error('找不到本机 Git');
   return own.git;
 }
-function projectRoot(input, dir, home = os.homedir(), profiles = process.env.VPSC_EDITION === 'loop', requireGit = true) {
+function projectPath(input, dir, home = os.homedir(), profiles = process.env.VPSC_EDITION === 'loop') {
   if (typeof input !== 'string' || !path.isAbsolute(input)) throw Error('项目需要绝对路径');
   const root = fs.realpathSync.native(input);
   const namedProfile = name => profiles && /^(?:\.codex-|\.agy-homes$|\.vpsc-account-trash$)/i.test(name);
@@ -128,13 +129,39 @@ function projectRoot(input, dir, home = os.homedir(), profiles = process.env.VPS
     path.join(home, '.claude'), ...(profiles && platform.windows ? [path.join(home, '.gemini', 'antigravity-cli')] : []), ...fs.readdirSync(home).filter(x => /^\.claude/i.test(x) || namedProfile(x)).map(x => path.join(home, x))];
   if (root.split(path.sep).some(n => /^(?:appdata|\.ssh|\.codex|\.claude.*)$/i.test(n) || namedProfile(n)) || inside(home, root) || root === path.parse(root).root || protectedDirs.some(d => inside(root, d) || inside(d, root)))
     throw Error('项目与受保护目录重叠');
+  return root;
+}
+function checkGitRoot(root, top) {
+  if (!inside(top, root) || !inside(root, top)) throw Error('项目必须是 git 仓库顶层');
+  if (!inside(path.join(root, '.git'), root) || !fs.lstatSync(path.join(root, '.git')).isDirectory()) throw Error('Git 元数据必须在项目目录内');
+  return root;
+}
+function projectRoot(input, dir, home, profiles, requireGit = true) {
+  const root = projectPath(input, dir, home, profiles);
   if (!requireGit && !fs.existsSync(path.join(root, '.git'))) return root;
   let top;
   try { top = execFileSync(gitBinary(), ['-c', 'core.quotepath=false', 'rev-parse', '--show-toplevel'], { windowsHide: true, cwd: root, encoding: 'utf8', env: cleanEnv(), stdio: ['ignore','pipe','pipe'] }).trimEnd(); }
   catch { if (!requireGit) return root; throw Error('项目必须是 git 仓库顶层'); }
-  if (!inside(top, root) || !inside(root, top)) throw Error('项目必须是 git 仓库顶层');
-  if (!inside(path.join(root, '.git'), root) || !fs.lstatSync(path.join(root, '.git')).isDirectory()) throw Error('Git 元数据必须在项目目录内');
-  return root;
+  return checkGitRoot(root, top);
+}
+// 开跑时不能同步等 Git，节点还要收取消请求。核对项目顶层时一起取 HEAD，空仓库也能认。
+async function projectInfo(input, dir, { home, profiles, signal, requireGit = true } = {}) {
+  signal?.throwIfAborted();
+  const root = projectPath(input, dir, home, profiles);
+  if (!requireGit && !fs.existsSync(path.join(root, '.git'))) return { root };
+  let info;
+  try {
+    info = await execFile(gitBinary(), ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false',
+      'rev-parse', '--show-toplevel', '--revs-only', 'HEAD'], {
+      windowsHide: true, cwd: root, encoding: 'utf8', env: cleanEnv(), timeout: 120000, signal,
+    });
+  } catch {
+    signal?.throwIfAborted();
+    if (!requireGit) return { root };
+    throw Error('项目必须是 git 仓库顶层');
+  }
+  const [top, head = ''] = info.stdout.trimEnd().split(/\r?\n/);
+  return { root: checkGitRoot(root, top), head };
 }
 // 登记项目（开放给回环的文件夹）：不要求已经是 git 仓库——主控对话、Code 会话马上能用，
 // 第一次派任务时由 node-work.js ensureRepo 自动建快照（12-11 用户定）。
@@ -276,4 +303,4 @@ function trustedStart(cfg, project) {
   const root = project?.parent ? cfg.projects.find(p => p.id === project.parent) : project;
   return root?.trusted === true;
 }
-module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, folderRoot };
+module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };

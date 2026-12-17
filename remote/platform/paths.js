@@ -22,7 +22,9 @@ function canonical(p) {
   const abs = path.resolve(p);
   try { return real(abs); }
   catch (e) {
-    if (e.code !== 'ENOENT' || fs.existsSync(abs) || path.dirname(abs) === abs) throw e;
+    if (e.code !== 'ENOENT' || path.dirname(abs) === abs) throw e;
+    // 并发复制时别的写入可能刚好在两次检查之间建好这一级目录：再解析一次，仍失败才报错。
+    if (fs.existsSync(abs)) return real(abs);
     try { if (fs.lstatSync(abs).isSymbolicLink()) throw Error('路径链接无效'); }
     catch (err) { if (err.code !== 'ENOENT') throw err; }
     return path.join(canonical(path.dirname(abs)), path.basename(abs));

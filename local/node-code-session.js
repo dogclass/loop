@@ -20,6 +20,7 @@ const codeView = require('../remote/code-view.js');
 const codeFork = require('../remote/code-fork.js');
 const {
   createCodeDriver,
+  waitStartup,
   DRIVERS,
   classifyTool,
   stepExtras,
@@ -154,12 +155,13 @@ function createNodeCodeSessions({
     return out;
   }
 
-  function resolveProjectDir(cfg, projectId, subdir = '') {
+  async function resolveProjectDir(cfg, projectId, subdir = '', signal) {
     if (!cfg || cfg.enabled === false) throw fault(403, '本机拒绝：节点已停用');
     const project = Array.isArray(cfg.projects) ? cfg.projects.find((p) => p.id === projectId) : null;
     if (!project) throw fault(403, '本机拒绝：项目未登记');
     proto.checkCodeSubdir(subdir || '');
-    const root = configFile.projectRoot(project.path, dir, owner, undefined, false);
+    const { root } = await configFile.projectInfo(project.path, dir, { home: owner, requireGit: false, signal });
+    signal?.throwIfAborted();
     if (!subdir) return { root, cwd: root, project };
     const candidate = path.resolve(root, subdir);
     let realTarget;
@@ -331,6 +333,8 @@ function createNodeCodeSessions({
   function abortEntry(entry, reason = '用户停止了本轮') {
     if (!entry || entry.run.stopped) return;
     entry.run.stopped = true;
+    entry.stoppedDuringStart = !entry.run.proc && !entry.run.acpClient && !entry.run.codexClient;
+    entry.startup.abort();
     driver.cancelContextProbe(entry.sessionId);
     for (const [, w] of [...pendingApprovals.entries()]) {
       if (w.sessionId === entry.sessionId && w.turnN === entry.turnN && w.seq === entry.seq) {
@@ -417,6 +421,7 @@ function createNodeCodeSessions({
       discard: false,
       waitingId: '',
       postContextTask: null,
+      startup: new AbortController(),
       run: { stopped: false, proc: null, acpClient: null, codexClient: null, abortConnect: null },
     };
     active.set(valid.sessionId, entry);
@@ -445,6 +450,7 @@ function createNodeCodeSessions({
   }
 
   async function executeNodeTurn(entry, spec, cfg) {
+    const signal = entry.startup.signal;
     let imgDir = null;
     const images = [];
     let cwd;
@@ -456,28 +462,42 @@ function createNodeCodeSessions({
       const s = redactStyle(String(text ?? ''));
       return isSecret(s) ? '[已打码]' : s;
     };
+    const step = (label) => {
+      if (!entry.run.stopped) pushEvent(entry, 'activity', { state: 'starting', label });
+    };
+    const stopped = () => {
+      if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
+      return { v: 1, kind: 'code', sessionId: spec.sessionId, turnN: spec.turnN, seq: spec.seq, status: 'stopped', changedFiles: [] };
+    };
 
     try {
-      const resolved = resolveProjectDir(cfg, spec.project, spec.subdir || '');
+      step('核对项目目录');
+      const resolved = await resolveProjectDir(cfg, spec.project, spec.subdir || '', signal);
       // 和派单一样：项目登记时允许的执行者才能跑
       if (Array.isArray(resolved.project.executors) && !resolved.project.executors.includes(spec.executor)) throw fault(403, '本机拒绝：项目未允许这个执行者');
       cwd = forkCwd(spec.forkId, spec.subdir) || resolved.cwd;
       for (const rp of spec.refProjects || []) {
-        const r = resolveProjectDir(cfg, rp, '');
+        const r = await resolveProjectDir(cfg, rp, '', signal);
         refDirs.push(r.cwd);
       }
-      await driver.ensurePermProbed(spec.executor);
+      step('探测权限');
+      signal.throwIfAborted();
+      await waitStartup(driver.ensurePermProbed(spec.executor, step), signal);
+      if (entry.run.stopped) return stopped();
       const checked = driver.validatePermMode(spec.executor, spec.permMode);
       permCap = checked.cap;
       if (spec.model) driver.validateModel(spec.model);
       if (spec.effort) driver.validateEffort(spec.effort, spec.executor);
       if (Array.isArray(spec.images) && spec.images.length) {
+        step('准备附件');
         imgDir = path.join(dir, 'code-img', spec.sessionId);
         fs.rmSync(imgDir, { recursive: true, force: true });
         fs.mkdirSync(imgDir, { recursive: true });
         const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
         for (const im of spec.images) {
-          const r = await post('code-image', { v: 1, sessionId: spec.sessionId, turnN: spec.turnN, seq: spec.seq, aid: im.aid }, abortSignal);
+          if (entry.run.stopped) return stopped();
+          const r = await post('code-image', { v: 1, sessionId: spec.sessionId, turnN: spec.turnN, seq: spec.seq, aid: im.aid }, signal);
+          signal.throwIfAborted();
           const buf = Buffer.from(String(r?.base64 || ''), 'base64');
           if (r?.aid !== im.aid || buf.length !== im.size || crypto.createHash('sha256').update(buf).digest('hex') !== im.sha256) throw fault(400, '图片下载不完整：' + im.name);
           const file = path.join(imgDir, im.aid + '.' + EXT[im.mime]);
@@ -486,6 +506,7 @@ function createNodeCodeSessions({
         }
       }
     } catch (e) {
+      if (entry.run.stopped) return stopped();
       if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
       const msg = cleanText(e.message || '本机拒绝执行此 Code 会话');
       pushEvent(entry, 'sys', { text: msg, err: true });
@@ -507,27 +528,41 @@ function createNodeCodeSessions({
     // 控制面要了按轮快照（spec.snap，新版控制面才带）：和本机会话一样在节点仓库里建 refs/vpsc/code/<会话>/t<N>-start|end，
     // 好按轮 / 按文件撤销、回到这里、从此处分叉；没要就照旧只取临时树算改动清单
     let snap = null;
+    const warnGit = text => {
+      if (text) pushEvent(entry, 'sys', { text: cleanText(text), gitWarning: true });
+    };
     if (gitBin) {
       try {
-        if (await codeView.isGitRepo(cwd, { bin: gitBin, env: gitEnv })) {
-          if (spec.snap) {
-            snap = { isGit: true };
-            if (spec.snap.base) {
-              const b = await codeView.takeSnapshot(cwd, spec.sessionId, 'base', { message: 'session base', bin: gitBin, env: gitEnv });
-              if (b?.commit) snap.base = b.commit;
-            }
-            const st = await codeView.takeSnapshot(cwd, spec.sessionId, `t${spec.turnN}-start`, {
-              parentCommit: spec.snap.prev || snap.base, message: `turn ${spec.turnN} start`, bin: gitBin, env: gitEnv,
-            });
-            if (st?.commit) { snap.start = st.commit; startTree = st.tree; }
-          } else {
-            const s0 = await codeView.snapshotTree(cwd, { bin: gitBin, env: gitEnv });
-            startTree = s0?.tree || null;
-          }
-        } else if (spec.snap) snap = { isGit: false };
-      } catch { /* 非 git 或无法取临时树时回退到步骤清单 */ }
+        step('检查仓库');
+        const opts = { bin: gitBin, env: gitEnv, sessionId: spec.sessionId, signal, step };
+        if (spec.snap) {
+          const st = await codeView.takeSnapshot(cwd, spec.sessionId, `t${spec.turnN}-start`, {
+            ...opts, withBase: spec.snap.base, parentCommit: spec.snap.prev, message: `turn ${spec.turnN} start`,
+          });
+          snap = { isGit: st.isGit };
+          warnGit(st.gitWarning);
+          if (st.baseCommit) snap.base = st.baseCommit;
+          if (st.commit) { snap.start = st.commit; startTree = st.tree; }
+        } else {
+          step('拍轮前快照');
+          startTree = (await codeView.snapshotTree(cwd, opts)).tree;
+        }
+      } catch (err) {
+        if (entry.run.stopped) return stopped();
+        // 新控制面承诺了按轮撤销。非仓库由 takeSnapshot 返回 isGit:false，仓库快照出错则不能带病开跑。
+        if (spec.snap) {
+          if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
+          throw err;
+        }
+        // 旧控制面只要改动清单，取不到临时树仍可用步骤汇总。
+      }
+    } else if (spec.snap) {
+      snap = { isGit: false };
+      warnGit('执行机找不到 Git。可以继续聊天，但没有快照，无法一键撤销改动。');
     }
 
+    if (entry.run.stopped) return stopped();
+    step('启动执行者');
     const allows = new Set(Array.isArray(spec.sessionAllows) ? spec.sessionAllows : []);
     let curSid = spec.sid || '';
     let curModel = spec.model || '';
@@ -552,6 +587,10 @@ function createNodeCodeSessions({
       initialTodos: Array.isArray(spec.todos) ? spec.todos : [],
       allowFreshOnMissing: Boolean(spec.expectResume && spec.sid),
       run: entry.run,
+      startupSignal: signal,
+      onPid() {
+        pushEvent(entry, 'activity', { state: 'thinking', label: '思考中' });
+      },
       onSid(sid) {
         curSid = sid;
         pushEvent(entry, 'sid', { sid });
@@ -698,16 +737,18 @@ function createNodeCodeSessions({
 
     // 计算本轮改动文件清单（git 用临时树 diff，不创建隐藏 ref、不碰 HEAD 与索引；非 git 用步骤汇总）
     let changedFiles = [...stepFiles.values()];
-    if (startTree && gitBin) {
+    if (startTree && gitBin && !entry.stoppedDuringStart) {
       try {
         let endSnap;
         if (snap?.start) {
           endSnap = await codeView.takeSnapshot(cwd, spec.sessionId, `t${spec.turnN}-end`, {
             parentCommit: snap.start, message: `turn ${spec.turnN} end`, bin: gitBin, env: gitEnv,
           });
+          warnGit(endSnap?.gitWarning);
           if (endSnap?.commit) snap.end = endSnap.commit;
-        } else endSnap = await codeView.snapshotTree(cwd, { bin: gitBin, env: gitEnv });
-        if (endSnap?.tree) {
+        } else endSnap = await codeView.snapshotTree(cwd, { bin: gitBin, env: gitEnv, sessionId: spec.sessionId });
+        if (endSnap?.tree === startTree) changedFiles = [];
+        else if (endSnap?.tree) {
           const diff = await codeView.diffBetween(cwd, startTree, endSnap.tree, { bin: gitBin, env: gitEnv, redact: cleanText, sensitive: isSecret });
           if (diff?.fileList) changedFiles = diff.fileList;
         }
@@ -1085,7 +1126,7 @@ function createNodeCodeSessions({
 
   async function handleRead(req, cfg) {
     try {
-      const resolvedDir = resolveProjectDir(cfg, req.project, req.subdir || '').cwd;
+      const resolvedDir = (await resolveProjectDir(cfg, req.project, req.subdir || '')).cwd;
       // 分叉副本里的会话：读也读副本；写操作自己区分原目录（cwd）和副本（where）
       const cwd = ACT_KINDS.has(req.kind) ? resolvedDir : (forkCwd(req.forkId, req.subdir) || resolvedDir);
       const gitBin = resolveGitBin();

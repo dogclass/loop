@@ -165,9 +165,10 @@
   const api = (p, body) => {
     const version = CM.version;
     const result = vps('/flow/code/' + p, body ? { method: 'POST', body } : { timeout: 15000 });
-    if (!phoneMode() || p !== 'session' || body?.action !== 'stop') return result;
+    if (p !== 'session' || body?.action !== 'stop') return result;
     return result.then(r => {
       // 只用当前会话的应答。先撤下运行提示，再由 act 补读详情。增量底稿仍只认上次详情。
+      if (body.startKey && deskStartup()?.startKey !== body.startKey) return r;
       if (version === CM.version && CM.id === body.id && CM.sess?.id === body.id && r?.id === body.id && r.running === false) {
         clearTimeout(P.t); P.t = 0; P.seq++; P.busy = false; P.tail = 3;
         if (P.listBusy) { P.list++; P.listBusy = P.listAgain = false; P.listAt = undefined; }
@@ -759,7 +760,7 @@
   }
   // 草稿：新会话一份、每个会话一份（切过去再回来还在）
   const dk = () => 'code:' + (CM.id || 'new');
-  const pending = new Map(), sending = new Set();
+  const pending = new Map(), sending = new Map();
   const PHONE_RETRY_PFX = 'lp.codePhoneRetry.';
   const phoneSending = new Map(), phoneConfirmed = new Map(), phoneRetryKeys = new Map();
   let phoneMsgSeq = 0, phoneCreating = null;
@@ -877,12 +878,32 @@
     if (rest.length) phoneConfirmed.set(key, rest); else phoneConfirmed.delete(key);
     return rest;
   }
+  function deskStartup() {
+    const opt = phoneSending.get(dk());
+    return opt?.startKey ? opt : null;
+  }
+  function startupHtml(label, startedAt, stopped = false) {
+    const elapsed = startedAt && !stopped ? `<span class="cm-clock" data-t0="${Number(startedAt)}">已等 ${Math.max(0, Math.floor((Date.now() - startedAt) / 1000))} 秒</span>` : '';
+    return `<div class="lp-status cm-sending-run" role="status" aria-live="polite">${stopped ? '' : '<span class="lp-spin" aria-hidden="true"></span>'}<span class="t">${esc(label)}</span>${elapsed}</div>`;
+  }
+  async function readStartup() {
+    const opt = deskStartup();
+    if (!opt?.dispatched || opt.stopping || opt.reading) return;
+    opt.reading = true;
+    try {
+      const r = await api('session?' + q({ startKey: opt.startKey }));
+      if (deskStartup() !== opt || opt.stopping || !r?.label || !onCode()) return;
+      opt.received = true;
+      if (opt.label !== r.label) { opt.label = r.label; paintPad(); }
+    } catch { /* 进度是旁路；正式发送请求仍在等待 */ }
+    finally { opt.reading = false; }
+  }
   // 电脑窗口也用这套「发送中」气泡（opt.desk）：点发送就先画出你说的那句，下面一行说正在启动；正式会话读回来再换掉
   function phoneSendingHtml(opt) {
     if (opt.desk) {
       const imgs = opt.imgs ? `<p class="muted small">附 ${Number(opt.imgs)} 张图片</p>` : '';
       return `<div class="lp-ask lp-msg cm-sending cm-sending-desk" data-cm-sending="1" data-mkey="${esc(opt.messageKey)}" aria-busy="true"><div class="who">你</div>${opt.text ? `<div class="lp-md">${md(opt.text)}</div>` : ''}${imgs}</div>`
-        + `<div class="lp-status cm-sending-run" role="status" aria-live="polite"><span class="lp-spin" aria-hidden="true"></span><span class="t">${esc(opt.label || '发送中…')}</span></div>`;
+        + startupHtml(opt.label || '发送中…', opt.startedAt, opt.stopped);
     }
     return `<div class="lp-ask lp-msg cm-sending" data-cm-sending="1" data-mkey="${esc(opt.messageKey)}" aria-busy="true"><div class="who">你 · <span class="cm-sending-st" role="status" aria-live="polite"><span class="lp-spin" aria-hidden="true"></span>发送中…</span></div><div class="lp-md">${md(opt.text)}</div></div>`;
   }
@@ -1122,7 +1143,8 @@
         ${acts ? `<div class="lp-top-acts">${acts}</div>` : ''}</div>`;
     return [{ k: 'title', h: title }, { k: 'warn', h: warn }, { k: 'fork', h: forkBar(s) }, { k: 'pins', h: pinBar }, { k: 'more', h: more }, { k: 'init', h: initHtml(s) },
       ...body, { k: 'opt', h: tailOptHtml },
-      { k: 'starting', h: running && !s.pendingApproval && !s.pendingQuestion && !(lastTurn && !lastTurn.endedAt) ? `<div class="lp-status" role="status"><span class="lp-spin" aria-hidden="true"></span><span class="t">正在启动</span></div>` : '' },
+      { k: 'starting', h: running && !showOptSend && !s.pendingApproval && !s.pendingQuestion && !(lastTurn && !lastTurn.endedAt)
+        ? startupHtml(s.activity?.label || '正在启动…', s.activity?.startedAt) : '' },
       { k: 'empty', h: !blocks.length && !running && !showOptSend && !confList.length ? '<p class="lp-empty">还没有消息：在下面说要做什么。</p>' : '' }];
   }
   // 会话开头一行「已初始化会话 ›」：这次加载了哪些工具、MCP、Skills、工作目录（会话启动事件）
@@ -1147,6 +1169,7 @@
     if (live) {
       const a = s.activity || {}, think = a.state === 'thinking';
       const t0 = a.startedAt || t.startedAt;
+      if (a.state === 'starting' && !rows) return startupHtml(a.label || '正在启动…', t0);
       const openAttr = isNarrow() ? '' : ' open';
       return `<details class="cm-run" data-k="run-${t.n}"${openAttr}><summary role="status">${think ? '<span class="cm-think" aria-hidden="true"><i></i><i></i><i></i></span>' : '<span class="cm-odot" aria-hidden="true"></span>'}<span class="t">${esc(a.label || (t.status === 'starting' ? '正在启动' : '正在处理'))}</span>${t0 ? `<span class="cm-clock" data-t0="${t0}"></span>` : ''}${I.chev}</summary>${rows ? `<div class="cm-steps-b">${rows}</div>` : ''}${a.detail ? `<p class="cm-act-d mono">${esc(a.detail)}</p>` : ''}</details>`;
     }
@@ -1352,10 +1375,14 @@
   // 运行中的秒数：每秒刷一次
   function clocks() {
     const now = Date.now();
-    document.querySelectorAll('#cm .cm-clock[data-t0], #cm-side .cm-clock[data-t0]').forEach((el) => { const tx = UX.durText(now - Number(el.dataset.t0)); if (el.textContent !== tx) el.textContent = tx; });
+    document.querySelectorAll('#cm .cm-clock[data-t0], #cm-side .cm-clock[data-t0]').forEach((el) => {
+      const ms = now - Number(el.dataset.t0);
+      const tx = el.closest?.('.cm-sending-run') ? '已等 ' + Math.max(0, Math.floor(ms / 1000)) + ' 秒' : UX.durText(ms);
+      if (el.textContent !== tx) el.textContent = tx;
+    });
   }
   let agoN = 0;
-  setInterval(() => { if (onCode() && !document.hidden) { clocks(); if (++agoN % 20 === 0) agos($id('cm-stream')); } }, 1000);
+  setInterval(() => { if (onCode() && !document.hidden) { clocks(); void readStartup(); if (++agoN % 20 === 0) agos($id('cm-stream')); } }, 1000);
   // 读过 / 生成的图片缩略图：按需读文件，同一会话里记住
   async function imgUrl(p) {
     const k = CM.id + '\n' + p;
@@ -1614,6 +1641,11 @@
     const k = dk();
     const waitNew = Boolean(inPhone() && phoneCreating && (!CM.id || CM.id === phoneCreating.id));
     const busy = waitNew ? Boolean(phoneCreating.queued) : sending.has(k);
+    const stopBtn = $id('cm-stop'), start = deskStartup();
+    if (stopBtn) {
+      stopBtn.hidden = !(S0()?.running || start) || !pCan('POST', '/flow/code/session', 'stop');
+      stopBtn.disabled = Boolean(start?.stopping);
+    }
     b.hidden = !allow;
     // 点不了时悬停说清为什么（输入框锁着的原因已经写在占位文字里）；挂着行批注时没写字也能发（批注随这一句发出）
     UX.whyOff(b, !allow ? '这一步要到电脑上做' : busy ? '正在发送…' : CM.err ? '会话没读出来，先重新读取' : t.disabled ? t.placeholder || '现在不能发'
@@ -1634,8 +1666,6 @@
       attBtn.title = lbl;
       attBtn.setAttribute?.('aria-label', lbl);
     }
-    const stopBtn = $id('cm-stop');
-    if (stopBtn) stopBtn.hidden = !(s && s.running && pCan('POST', '/flow/code/session', 'stop'));
     paintSend();
     const qb = $id('cm-queue'), Q = s ? UX.draftRows(s.queue) : [];
     if (qb) {
@@ -2784,7 +2814,7 @@
       return here() && sent.length === cur.length && sent.every((x, i) => x === cur[i])
         && CM.dir === dir && env === curEnv() && ex === CM.exec && CM.model === opts.model && CM.effort === opts.effort && CM.perm === opts.permMode;
     };
-    // 电脑窗口也记一个本地编号：只用来对上「发送中」气泡和刷新后找回草稿，不发给服务端
+    // 草稿编号可以沿用，桌面每次启动另给一个新编号，迟到的停止请求不能碰到重发的新轮。
     const mKey = phoneMessageKeyFor(key, text);
     const baseMsgN = s && Array.isArray(s.msgs) ? s.msgs.reduce((mx, m) => Math.max(mx, Number(m?.n) || 0), 0) : 0;
     let optKey = '', createdOptKey = '', myCreating = null, createdOkId = '', delivered = false;
@@ -2810,7 +2840,6 @@
       if (onCode()) paintPad();
       paintSend();
     };
-    sending.add(key);
     if (phone && !s) {
       let resolveCreate;
       const done = new Promise((res) => { resolveCreate = res; });
@@ -2823,32 +2852,49 @@
     t.value = '';
     phoneRetryWrite(key, { text, value, messageKey: mKey, inflight: true });
     optKey = key;
-    phoneSending.set(optKey, phone
+    const opt = phone
       ? { key: optKey, text, value, messageKey: mKey, phase: s ? 'sending' : 'creating', baseMsgN }
-      : { key: optKey, text, value, messageKey: mKey, phase: 'sending', baseMsgN, desk: true, imgs: sent.length, label: s?.running ? '发送中…' : '正在启动…' });
+      : { key: optKey, text, value, messageKey: mKey, phase: 'sending', baseMsgN, desk: true, imgs: sent.length, label: s?.running ? '发送中…' : s && pickWrites.has(s.id) ? '保存选择' : '核对模型' };
+    sending.set(key, opt);
+    if (!phone && !s?.running) {
+      opt.startKey = window.crypto?.randomUUID?.() || 'start_' + Date.now().toString(36) + '_' + (++phoneMsgSeq) + '_' + Math.random().toString(36).slice(2);
+      opt.startedAt = Date.now();
+      opt.cancelLocal = () => {
+        opt.stopped = true;
+        sending.delete(key);
+        clearPhoneOpt(true);
+        if (here()) hint('已停止，消息留在输入框里。');
+      };
+    }
+    phoneSending.set(optKey, opt);
     CM.jump = true;
     paintSend();
     if (onCode()) paintPad();
     hint(phone ? '发送中…' : '');
     try {
       const saving = s && pickWrites.get(s.id);
-      if (saving && !await saving) {
+      if (saving && !await saving && !opt.stopped) {
         clearPhoneOpt(true);
         if (here()) hint('选择没保存好，草稿还在，请重新核对后再发。');
         return;
       }
-      if (!CM.caps || CM.capsEnv !== env || (!s && Date.now() - CM.capsAt > 30000)) await loadCaps();
+      if (opt.stopped) return;
+      if (!CM.caps || CM.capsEnv !== env || (!s && Date.now() - CM.capsAt > 30000)) {
+        if (opt.startKey && opt.label !== '核对模型') { opt.label = '核对模型'; if (here()) paintPad(); }
+        await loadCaps();
+      }
       // 窗口刚打开时本机控制面常常还没连上，模型清单读不到（12-16 实测一开窗就发，整句被撤回、要用户自己重发）：
       // 这句留在屏幕上标「正在连接…」，每 1.5 秒重读一次，连上了接着发；最多等 30 秒，内容或选择变了就不等。
       // 只等「还没连上」这一种；清单不完整等别的错照旧立刻说明。
       const notYet = () => !CM.caps && (!CM.capsErr || /没连上|连不上/.test(CM.capsErr));
-      for (const until = Date.now() + 30e3; notYet() && Date.now() < until && unchanged() && !CM.err;) {
+      for (const until = Date.now() + 30e3; !opt.stopped && notYet() && Date.now() < until && unchanged() && !CM.err;) {
         const cur = optKey && phoneSending.get(optKey);
         if (cur?.desk) { if (cur.label !== '正在连接回环…') { cur.label = '正在连接回环…'; if (onCode()) paintPad(); } } else if (here()) hint('正在连接回环…');
         await new Promise((r) => setTimeout(r, 1500));
+        if (opt.stopped) return;
         await loadCaps(true);
       }
-      { const cur = optKey && phoneSending.get(optKey); if (CM.caps && cur?.desk && cur.label === '正在连接回环…') { cur.label = s?.running ? '发送中…' : '正在启动…'; if (onCode()) paintPad(); } }
+      if (opt.stopped) return;
       if (!unchanged() || CM.err || pickWrites.has(CM.id) || s?.hasPendingPlan !== S0()?.hasPendingPlan || s?.pendingPlan?.turnN !== S0()?.pendingPlan?.turnN) {
         clearPhoneOpt(true);
         if (here()) hint('内容或选择已变化，请确认后再发送。');
@@ -2944,7 +2990,22 @@
           if (images.length) { clearPhoneOpt(true); return hint('改计划时不能附图片，先去掉图片'); }
           body = { action: 'plan-revise', id: s.id, text };
         }
+        if (opt.startKey) {
+          body.startKey = opt.startKey;
+          opt.dispatched = true;
+          opt.label = '等待接收';
+          if (here()) paintPad();
+        }
         r = await api('session', body);
+        opt.received = true;
+      }
+      if (sending.get(key) !== opt) return; // 中止已还原草稿，旧请求不能碰到刚重发的下一轮。
+      if (opt.desk && r?.unsent && r.status === 'stopped') {
+        clearPhoneOpt(true);
+        if (here()) hint('已停止，消息留在输入框里。');
+        if (s && here()) loadSess();
+        loadList(true);
+        return;
       }
       if (!validSessionId(r?.id) || (s && r.id !== s.id)) {
         clearPhoneOpt(true);
@@ -3004,6 +3065,7 @@
       loadList(true);
       if (CM.id === r.id && onCode()) { CM.jump = follow || phone; await loadSess(); }
     } catch (e) {
+      if (sending.get(key) !== opt) return;
       if (e.status === 410) for (const it of sent) dropImg(it, key);
       if (phone) {
         clearPhoneOpt(true);
@@ -3017,7 +3079,8 @@
       if (dropPhoneOpt() && onCode()) paintPad();
       const pcResult = createdOkId ? { ok: true, id: createdOkId } : { ok: false };
       if (myCreating && phoneCreating === myCreating) phoneCreating = null;
-      sending.delete(key); paintSend();
+      if (sending.get(key) === opt) sending.delete(key);
+      paintSend();
       if (myCreating) myCreating.resolve(pcResult);
     }
   }
@@ -3087,7 +3150,44 @@
       if (body.action === 'stop' || body.action.startsWith('queue-')) loadList(true);
     }
   }
-  const stop = () => act({ action: 'stop' });
+  async function stop() {
+    const opt = deskStartup();
+    if (!opt) return act({ action: 'stop' });
+    if (opt.stopping || !pCan('POST', '/flow/code/session', 'stop')) return;
+    if (!opt.dispatched) return opt.cancelLocal();
+    const label = opt.label;
+    opt.stopping = true;
+    opt.label = '正在停止…';
+    paintSend(); paintPad();
+    try {
+      const body = { action: 'stop', startKey: opt.startKey, ...(CM.id && { id: CM.id }) };
+      let r;
+      // 连着点发送和停止时，较小的停止请求可能先到。只在还没确认接收时短暂重试原编号。
+      for (let n = 0; ; n++) {
+        try { r = await api('session', body); break; }
+        catch (e) {
+          if (e.status !== 409 || opt.received || n >= 3) throw e;
+          await new Promise(resolve => setTimeout(resolve, 100 * 2 ** n));
+          if (deskStartup() !== opt) return;
+        }
+      }
+      if (deskStartup() !== opt) return;
+      if (r?.unsent) opt.cancelLocal();
+      else {
+        opt.label = '已停止';
+        opt.stopped = true;
+        if (onCode()) { paintPad(); hint('已停止'); }
+      }
+      if (r?.id === CM.id) loadSess();
+      loadList(true);
+      return r;
+    } catch (err) {
+      if (deskStartup() !== opt) return;
+      opt.stopping = false;
+      opt.label = label;
+      paintSend(); paintPad(); fail(err);
+    }
+  }
 
   // ---- 你发的消息：↺ 回到这里 / ✎ 编辑重来 ----
   const nonNegInt = (v) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : 0);
@@ -4391,7 +4491,7 @@
     }
     // 停止这一轮：Esc（输入框里 / 页面上，没有弹窗、菜单、/ 菜单开着时）。焦点在侧面板或别的输入控件里时留给那个控件（清空筛选框等），不停这一轮
     const escT = e.target, escOther = escT.id !== 'cm-input' && (escT.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(escT.tagName || '') || escT.closest?.('#cm-side'));
-    if (e.key === 'Escape' && !escOther && !e.defaultPrevented && S0() && S0().running && pCan('POST', '/flow/code/session', 'stop') && !document.querySelector('#dlg[open], #lp-cm:not([hidden]), #lp-cc:not([hidden])')) { e.preventDefault(); return stop(); }
+    if (e.key === 'Escape' && !escOther && !e.defaultPrevented && (S0()?.running || deskStartup()) && pCan('POST', '/flow/code/session', 'stop') && !document.querySelector('#dlg[open], #lp-cm:not([hidden]), #lp-cc:not([hidden])')) { e.preventDefault(); return stop(); }
     if (e.target.id === 'cm-edit' && (e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); return editSave(CM.editN); }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && $id('cm-side') && !$id('cm-side').hidden && CM.tab === 'files') {
       const kk = String(e.key).toLowerCase();

@@ -496,6 +496,63 @@ function onJob(extra = {}) {
   return { ...h, job, button: { dataset: { id: job.id, a: 'delete', n: '1' } } };
 }
 
+test('Flow 输入框准备副本起就能中止，走取消确认，换单与结束后不留旧按钮', async () => {
+  let ok = false;
+  const posts = [], h = onJob({ ask: async () => ok, vps: async (url, o) => { posts.push([url, o.body.id, o.body.action]); return {}; } });
+  h.run('loadFlow = async () => {}');
+  const markup = h.composer('task');
+  assert.match(markup, /class="lp-send cm-stop" id="lp-task-stop" data-act="fl-do" data-a="cancel"[^>]*>.*<rect/);
+  assert.doesNotMatch(h.composer('new'), /lp-task-stop/);
+  const stop = h.add('lp-task-stop'), send = h.add('task-send');
+  stop.dataset.a = 'cancel';
+  h.sec.querySelector = sel => sel === '[data-lpt="send"]' ? send : null;
+  h.input.value = '待补充';
+  for (const status of ['queued', 'preparing', 'running', 'verifying']) {
+    h.job.status = status; h.paint();
+    assert.equal(stop.hidden, false); assert.equal(stop.disabled, false);
+    assert.equal(stop.dataset.id, h.job.id); assert.equal(send.hidden, true);
+    assert.doesNotMatch(h.input.placeholder, /右上/);
+  }
+  h.job.status = 'preparing'; h.paint();
+  await h.act['fl-do'](stop); assert.equal(posts.length, 0);
+  ok = true; await h.act['fl-do'](stop);
+  assert.deepEqual(posts, [['/flow/action', 'original', 'cancel']]); assert.equal(h.input.value, '待补充');
+  h.job.cancelRequested = true; h.paint();
+  assert.equal(stop.disabled, true); assert.match(h.elements.get('lp-hint').textContent, /正在停止/);
+  h.T.job = 'other'; h.FL.detail.other = sample('other','running'); h.paint();
+  assert.equal(stop.dataset.id, 'other'); assert.equal(stop.disabled, false);
+  h.FL.detail.other.status = 'cancelled'; h.paint();
+  assert.equal(stop.hidden, true); assert.equal(send.hidden, false);
+});
+
+test('起点验收卡片按命令实际开跑时间走钟，跳过说明在进入执行阶段后仍可见', () => {
+  const h = task(), job = { ...sample('check', 'preparing'), startedAt: 1000, verifyBaseAt: 47000,
+    verify: 'npm test && echo <检查>', verifyAuto: '来自 package.json' };
+  const html = h.colHtml(job.id, job, job);
+  assert.match(html, /起点验收：npm test .*&lt;检查&gt;/);
+  assert.doesNotMatch(html, /还没跑/);
+  assert.match(html, /data-t0="47000"/);
+  assert.match(html, /最多跑 3 分钟/);
+  h.FL.detail[job.id] = job;
+  const detail = h.ctx.flDetailHtml(job.id);
+  assert.match(detail, /起点验收 <code>npm test .*&lt;检查&gt;<\/code> · .*秒（最多 3 分钟）/);
+  assert.doesNotMatch(detail, /还没跑/);
+  const recipe = { ...job, recipe: { id: 'video' } };
+  assert.match(h.colHtml(job.id, recipe, recipe), /起点验收：npm test .*&lt;检查&gt;/);
+  delete job.verifyAuto;
+  assert.doesNotMatch(h.colHtml(job.id, job, job), /最多跑 3 分钟/);
+  Object.assign(job, { status: 'running', verifyBaseSkipped: true });
+  const next = h.colHtml(job.id, job, job);
+  assert.doesNotMatch(next, /data-t0="47000"/);
+  assert.match(next, /起点验收超时，已跳过，以轮末验收为准/);
+  assert.match(h.ctx.flDetailHtml(job.id), /起点验收超时，已跳过，以轮末验收为准/);
+  job.status = 'verifying';
+  for (const page of [h.colHtml(job.id, job, job), h.ctx.flDetailHtml(job.id)]) {
+    assert.match(page, /轮末验收/);
+    assert.doesNotMatch(page, /还没跑/);
+  }
+});
+
 test('这单在手机或别的窗口被删（读详情说没有这个任务）：离开这页回新任务，不留在读不到的报错页', async () => {
   const h = task({ vps: async url => { if (url.startsWith('/flow/job?')) throw Object.assign(Error('没有这个任务'), { status: 400 }); return {}; } });
   editor(h);

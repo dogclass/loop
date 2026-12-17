@@ -184,6 +184,8 @@ async function main() {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: W < 761 });
     await cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'Asia/Shanghai' });
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] });
+    // 无头窗口默认不算「有焦点」：额度圈 / 额度状态栏只在窗口有焦点时才去查，不开这个会一直停在「读取中」
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
     // 冻住时间：相对时间（「3 分钟前」）每次截都一样
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => { const T = ${FAKE.NOW}; const D = Date; class FD extends D { constructor(...a) { super(...(a.length ? a : [FD.now()])); } static now() { return T + (performance.now() | 0); } } window.Date = FD; })();` });
     if (PHONE) await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: "(() => { const set = () => { if (!document.documentElement) return false; document.documentElement.dataset.phone = '1'; return true; }; if (!set()) new MutationObserver((_, o) => { if (set()) o.disconnect(); }).observe(document, { childList: true }); })();" });

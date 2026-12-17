@@ -71,17 +71,19 @@ async function prepare({ cwd, text = '', home = '', projects = [], isGit, ensure
 
 // 真正的存底：复用派单的那一套（local/node-hybrid.js 视频文件夹只存小文件，否则 local/node-work.js ensureRepo）。
 // 回环版控制端和节点在同一台电脑上，直接调用；用到时才加载
-async function ensureLocal(cwd, stateDir) {
+async function ensureLocal(cwd, stateDir, signal) {
   const work = require('../local/node-work.js');
   const hybrid = require('../local/node-hybrid.js');
   const { gitBinary, useOwnGit } = require('../local/node-config.js');
   // 回环本机控制端和节点共用数据目录：节点下好的自带 Git 这里也用；还没有就等它下好（N2 ⑦ 走查：Code 页原来说「没装 Git」不存底）
   useOwnGit(stateDir);
-  await require('../local/git-tool.js').ready({ dataDir: stateDir });
+  await require('../local/git-tool.js').ready({ dataDir: stateDir, signal });
+  signal?.throwIfAborted();
   const project = { path: cwd };
-  const h = await hybrid.prepare(project, stateDir, { git: (dir, args) => work.git(dir, args), gitBinary });
+  const h = await hybrid.prepare(project, stateDir, { git: (dir, args) => work.git(dir, args, { signal }), gitBinary });
   if (h) return { hybrid: true };
-  await work.ensureRepo(project, stateDir);
+  signal?.throwIfAborted();
+  await work.ensureRepo(project, stateDir, undefined, signal);
   return { hybrid: false };
 }
 

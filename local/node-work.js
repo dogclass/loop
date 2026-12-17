@@ -15,7 +15,7 @@ const protection = require('../remote/node-protection.js');
 const jobHome = require('./win-box/job-home.js');
 const { DEP_DIRS, RO_DEPS, wantedDeps } = require('../remote/sandbox.js');
 const { execute: executeRound, run } = require('./node-executor.js');
-const { projectRoot, gitBinary, cleanEnv, proxyGuard, proxyEnv } = require('./node-config.js');
+const { projectRoot, projectInfo, gitBinary, cleanEnv, proxyGuard, proxyEnv } = require('./node-config.js');
 const flowFile = require('../remote/flow-file.js');
 const hybridMod = require('./node-hybrid.js');
 const rounds = require('../remote/flow-view.js');
@@ -43,10 +43,13 @@ function contained(root, name) {
 }
 const UNTRACKED_MAX = { files: 2000, bytes: 500 << 20 };
 // 项目开了「带上没提交的新文件」也设上限，超了直接失败并点名最大的几个目录，免得一单复制几个 GB
-async function untrackedCap(root, names) {
+async function untrackedCap(root, names, signal) {
   let bytes = 0;
   if (names.length <= UNTRACKED_MAX.files) {
-    for (const name of names) bytes += (await fsp.lstat(contained(root, name)).catch(() => null))?.size || 0;
+    await eachFile(names, signal, async name => {
+      const st = await fsp.lstat(contained(root, name)).catch(e => { if (e.code !== 'ENOENT') throw e; });
+      bytes += st?.size || 0;
+    });
     if (bytes <= UNTRACKED_MAX.bytes) return;
   }
   const count = {};
@@ -77,38 +80,99 @@ async function findDeps(root, tracked, names = DEP_DIRS) {
   }
   return out;
 }
-async function copyDeps(root, dest, deps, signal) {
+async function copyDeps(root, dest, deps, signal, readOnlyDirs) {
   for (const d of deps) {
     signal?.throwIfAborted();
     const real = await fsp.realpath(path.join(root, d));
     if (!platform.inside(real, root)) throw Error('依赖目录 ' + d + ' 链到了项目外，请在项目内准备依赖');
     await fsp.cp(real, contained(dest, d), {
       recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE,
-      filter: async p => {
+      filter: async (p, to) => {
         signal?.throwIfAborted();
         if (path.basename(p) === '.git') return false;
         const st = await fsp.lstat(p);
+        if (st.isDirectory() && !(st.mode & 0o200)) readOnlyDirs.push(to);
         return st.isFile() || st.isDirectory() || st.isSymbolicLink();
       },
     });
   }
 }
+// 小文件限量并发。中止或失败后先等正在写的文件收尾，避免清理副本时还有写入。
+async function eachFile(names, signal, visit) {
+  let next = 0, failure;
+  async function worker() {
+    while (!failure && next < names.length) {
+      if (signal?.aborted) return;
+      try { await visit(names[next++]); } catch (e) { failure ||= e; }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, names.length) }, worker));
+  signal?.throwIfAborted();
+  if (failure) throw failure;
+}
 async function copy(root, dest, names, signal) {
-  for (const name of names) {
-    signal?.throwIfAborted();
+  await eachFile(names, signal, async name => {
     const src = contained(root, name), to = contained(dest, name);
     const st = await fsp.lstat(src).catch(e => { if (e.code !== 'ENOENT') throw e; });
-    if (!st) continue; // 已跟踪但工作区已经删除。
+    if (!st) return; // 已跟踪但工作区已经删除。
     await fsp.mkdir(path.dirname(to), { recursive: true });
     if (st.isSymbolicLink()) {
       const target = await fsp.readlink(src);
       if (path.isAbsolute(target) || !platform.inside(path.resolve(path.dirname(to), target), dest)) throw Error('链接超出项目目录');
-      await fsp.symlink(target, to); continue;
+      return fsp.symlink(target, to);
     }
     if (!st.isFile()) throw Error('项目含子模块或特殊文件，请核对项目目录');
-    await fsp.copyFile(src, to, fs.constants.COPYFILE_EXCL);
+    await fsp.copyFile(src, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
     await fsp.chmod(to, st.mode & 0o777);
+  });
+}
+// 只用于本单新建的基线和验收副本。大量小对象逐个 cp 会串行读写多次。
+// 逐层建目录，普通文件优先写时复制，既不跟随链接，也不用硬链接共享可写内容。
+async function copyTree(src, dest, signal, readOnlyDirs) {
+  let level = [{ from: src, to: dest }];
+  const modes = [];
+  while (level.length) {
+    const next = [], dirs = [];
+    await eachFile(level, signal, async ({ from, to, entry }) => {
+      if (entry?.isFile()) return fsp.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+      if (entry && !entry.isDirectory()) return fsp.cp(from, to, { verbatimSymlinks: true, force: false, errorOnExist: true });
+      const st = await fsp.lstat(from);
+      if (!st.isDirectory()) throw Error('副本目录已改变');
+      // 先让当前用户写完子项。调用方预建的私有元数据目录保留原权限。
+      const created = await fsp.mkdir(to, { recursive: true, mode: 0o700 });
+      if (created && (st.mode & 0o777) !== 0o700) dirs.push({ to, mode: st.mode & 0o777 });
+      for (const child of await fsp.readdir(from, { withFileTypes: true })) {
+        next.push({ from: path.join(from, child.name), to: path.join(to, child.name), entry: child });
+      }
+    });
+    if (dirs.length) modes.push(dirs);
+    level = next;
   }
+  // 由内到外收紧权限，避免父目录先失去写入或遍历权限。
+  for (const dirs of modes.reverse()) await eachFile(dirs, signal, ({ to, mode }) => {
+    if (!(mode & 0o200)) readOnlyDirs.push(to);
+    return fsp.chmod(to, mode);
+  });
+}
+// 非 root 删除子项也需要目录写权限。仅在清理时处理副本中复制的只读目录，
+// 通过已打开的目录核对路径，避免执行者把它或上级目录换成指向项目的链接。
+async function allowCopyCleanup(dirs) {
+  if (platform.windows || !dirs.length) return;
+  await eachFile(dirs, null, async to => {
+    let handle;
+    try {
+      handle = await fsp.open(to, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+      if (process.platform === 'linux') {
+        if (platform.fdPath(handle.fd) !== path.resolve(to)) return;
+      } else {
+        if (await fsp.realpath(to) !== path.resolve(to)) return;
+        const st = await fsp.lstat(to), opened = await handle.stat();
+        if (st.ino !== opened.ino || st.dev !== opened.dev) return;
+      }
+      await handle.chmod(0o700);
+    } catch { /* 已移动或无法打开的目录交给原清理逻辑处理 */ }
+    finally { await handle?.close().catch(() => {}); }
+  });
 }
 // 补丁被私密检查拦下的副本：留在节点私有目录 kept/ 下 24 小时（登录目录照删），到期在清扫、开下一单或定时器里删。
 const KEEP_MS = 864e5;
@@ -214,25 +278,26 @@ function indexGit(work, meta, signal, isolated, input, index = path.join(meta, '
 }
 async function copyProject(root, work, project, mode, signal) {
   const list = async (...args) => zeroList(await git(root, ['ls-files', '-z', ...args], { signal }));
-  const tracked = await list('--cached', '--deduplicate');
+  // -t 标出新文件。--exclude 只管未跟踪文件，依赖目录里的已跟踪文件仍完整带入。
+  const files = await list('-t', '--cached', ...(project.copyUntracked === false ? [] :
+    ['--others', '--exclude-standard', ...DEP_DIRS.map(d => '--exclude=/' + d)]));
+  const tracked = [], untracked = [];
+  for (const row of files) (row.startsWith('? ') ? untracked : tracked).push(row.slice(2));
   // 依赖目录按需带入：默认 auto，只带这一单用得上的（规则见 sandbox.js wantedDeps）。
   const deps = await findDeps(root, tracked, wantedDeps(project.copyDeps, mode, root));
   const patterns = project.copyIgnored.map(g => ':(top,glob)' + g);
   // 即使某份原件被 git add -f，或仓库的 ignore 规则改变，本机标记的材料仍只供运行。
   const ignored = patterns.length ? await list('--cached', '--others', '--deduplicate', '--', ...patterns) : [];
   const materials = new Set(ignored);
-  const depExcludes = DEP_DIRS.map(d => ':(top,exclude)' + d); // 没带的依赖目录也不当新文件复制
-  const others = project.copyUntracked !== false
-    ? (await list('--others', '--exclude-standard', '--', '.', ...depExcludes)).filter(name => !materials.has(name))
-    : [];
-  await untrackedCap(root, others);
+  const others = untracked.filter(name => !materials.has(name));
+  await untrackedCap(root, others, signal);
   await copy(root, work, [...new Set([...tracked, ...others])].filter(name => !materials.has(name)), signal);
   return { deps, patterns, ignored, hasTests: tracked.some(p => verify.TEST_FILE_RE.test(p)) };
 }
 async function initCopy(work, g) {
   await g('init', '-q', '--template=');
-  await g('config', '--local', 'core.autocrlf', 'false');
-  await g('config', '--local', 'core.longpaths', 'true');
+  // 副本刚初始化，没有沿用源仓库配置。一次写完，Windows 少起两个 Git 进程。
+  await fsp.appendFile(path.join(work, '.git', 'config'), '\n[core]\n\tautocrlf = false\n\tlongpaths = true\n'); // guard:ok 新副本本地配置
   // 绕过全局和仓库属性的换行/过滤转换，基线和最终树均保存工作区字节。
   await fsp.mkdir(path.join(work, '.git', 'info'), { recursive: true });
   await fsp.writeFile(path.join(work, '.git', 'info', 'attributes'), '* -text -filter -ident -working-tree-encoding\n'); // guard:ok 新副本 Git 属性
@@ -297,6 +362,7 @@ async function withJobPower(config, power, job) {
 async function runJob({ dir, spec, project, config, signal, gateway, proxySource = process.env, execute = executeRound, verifyRun = run, nextTurn, onPreview, privateText = () => false, clock = protection.systemClock, models = [], modelCaps = {}, errorSummary = false, excludedSlots = [], recipeTools, host = platform, owner = require('os').homedir(), accountMode = false, bwrapMode = false, emit = () => {}, log = () => {} }) {
   const result = { v: 1, id: spec.id, attempt: spec.attempt, status: 'failed', rounds: 0, answer: '', files: [], verifies: [] };
   const state = { executor: spec.executor };
+  const readOnlyDirs = [];
   let jobDir, login, box, work, meta, base, policy, profileHome, ignored = [], patterns = [], deps = [], roDeps = [];
   let hybrid = null, out = '', guard = null; // 混合存底（视频文件夹）：原片不复制、跑时只读，输出写到 输出/<单号>/
   const oldFilters = [], diagnostics = privateDiagnostics();
@@ -381,10 +447,17 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
     if (!templateOnly && meter && !login && !accountMode && !bwrapMode && !gateway) login = jobHome.ownerLogin(spec, dir, owner);
     // 没装 Git 的电脑：回环自带的那份还在下时等它下完（N2 ⑦）；下不成下面照旧报「需要装 Git」
     await require('./git-tool.js').ready({ dataDir: dir, log, signal });
-    // 以音视频为主的文件夹走混合存底（小文件存底、原片直读只读）；其余照旧整个存底
-    hybrid = await hybridMod.prepare(project, dir, { log, git: (cwd, args) => git(cwd, args, { signal }), gitBinary });
-    if (!hybrid) await ensureRepo(project, dir, log, signal);
-    const root = projectRoot(project.path, dir, undefined, Boolean(spec.accountSlot) || process.env.VPSC_EDITION === 'loop');
+    signal?.throwIfAborted();
+    // 普通仓库不需要两次调用 folderRoot 判定是否要初始化。下面仍对所有项目做严格的根目录和元数据校验。
+    const gitDir = path.join(project.path, '.git');
+    if (!fs.existsSync(gitDir) || fs.existsSync(path.join(gitDir, hybridMod.MARK))) {
+      hybrid = await hybridMod.prepare(project, dir, { log, git: (cwd, args) => git(cwd, args, { signal }), gitBinary });
+      if (!hybrid) await ensureRepo(project, dir, log, signal);
+    }
+    const { root, head } = await projectInfo(project.path, dir, {
+      profiles: Boolean(spec.accountSlot) || process.env.VPSC_EDITION === 'loop', signal,
+    });
+    signal?.throwIfAborted();
     const shot = spec.relayFor || spec.shotOf;
     if (hybrid || shot) out = await hybridMod.ensureOut(root, spec.id);
     policy = red.atStart(root, spec.redSha256);
@@ -397,8 +470,8 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
       dest = path.join(jobDir, 'copy');
     }
     await fsp.mkdir(dest, { mode: 0o700 }); work = dest;
-    const metaPath = dest + '.gitmeta'; await fsp.mkdir(metaPath, { mode: 0o700 }); meta = metaPath;
     emit({ kind: 'status', status: 'preparing' });
+    signal?.throwIfAborted();
     const copied = await copyProject(root, work, project, spec.mode, signal);
     ({ deps, patterns, ignored } = copied);
     result.hasTests = copied.hasTests;
@@ -406,11 +479,18 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
     if (deps.length) log('带上依赖目录：' + deps.join('、') + '（只读挂载，不进补丁）');
     const g = (...args) => git(work, ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...args], { signal });
     await initCopy(work, g);
-    base = (await g('rev-parse', 'HEAD')).toString().trim();
-    await fsp.cp(path.join(work, '.git'), meta, { recursive: true });
-    await fsp.copyFile(path.join(meta, 'index'), path.join(meta, 'preview.index'));
+    // 执行者仍能查询副本的 Git。只读单不用出补丁、预览或验收，省下整份私有对象库。
+    let tree;
+    if (spec.mode === 'write') {
+      [base, tree] = (await g('rev-parse', 'HEAD', 'HEAD^{tree}')).toString().trim().split(/\r?\n/);
+      const metaPath = dest + '.gitmeta';
+      await fsp.mkdir(metaPath, { mode: 0o700 });
+      meta = metaPath;
+      await copyTree(path.join(work, '.git'), meta, signal, readOnlyDirs);
+      await fsp.copyFile(path.join(meta, 'index'), path.join(meta, 'preview.index'));
+    }
     // 依赖目录在基线提交后、起点验收前带入副本，不进基线也不进补丁。
-    await copyDeps(root, work, deps, signal);
+    await copyDeps(root, work, deps, signal, readOnlyDirs);
     const cwd = spec.subdir ? contained(work, spec.subdir) : work;
     if (spec.mode === 'write') onPreview?.({ work, sensitive: value => diagnostics.sensitive(value) || outputSensitive(value),
       files: () => verify.changed(indexGit(work, meta, signal, true), base,
@@ -457,7 +537,8 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
       resumed = boardSession.restore(sessionHome());
       if (resumed) state.sid = resumed;
     }
-    const check = async (command, root = work, sandbox = box, truncate = true) => {
+    const check = async (command, root = work, sandbox = box, truncate = true, timeout = spec.timeouts.verifyMs) => {
+      signal?.throwIfAborted();
       const locked = Array.isArray(command);
       // 内置改名检查（模板「批量改名」）：不跑命令，在本进程里拿基线元数据核对副本；起点那遍没东西可比，直接算过
       if (!locked && verify.isBuiltin(command)) {
@@ -473,20 +554,17 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
       const env = require('./exec-tools.js').extendPath(cleanEnv(), dir);
       delete env.NODE_TEST_CONTEXT;
       const v = await verifyRun(cmd, args, { cwd: where, env, signal, awake: clock.awake, ownerJob: spec.budget && dir, rawCmd: !locked && !platform.processGroup, truncate,
-        box: sandbox?.kind === 'bwrap' ? { ...sandbox, verify: true } : sandbox, timeout: spec.timeouts.verifyMs });
+        box: sandbox?.kind === 'bwrap' ? { ...sandbox, verify: true } : sandbox, timeout });
       return { code: v.code, root: bwrapMode ? '/work' : root, timedOut: v.timedOut, truncated: v.truncated, out: v.stdout.toString() + (v.stderr.length ? '\n' + v.stderr.toString() : ''), at: Date.now() };
     };
     if (spec.verify && spec.mode === 'write') {
       meter?.pause();
       const start = clock.now();
-      const head = (await git(root, ['rev-parse', '--revs-only', 'HEAD'], { signal })).toString().trim();
-      const tree = (await g('rev-parse', 'HEAD^{tree}')).toString().trim();
-      const repo = [config.name, spec.project, root, spec.subdir, bwrapMode ? 'bwrap' : accountMode ? 'account' : 'off'];
-      emit({ kind: 'log', text: '起点验收：' + spec.verify });
       try {
-        result.verifyBase = await cachedBase([repo, [head, tree], spec.verify, spec.lock], async () => {
+        const repo = [config.name, spec.project, root, spec.subdir, bwrapMode ? 'bwrap' : accountMode ? 'account' : 'off'];
+        result.verifyBase = await cachedBase([repo, [head, tree], spec.verify, spec.lock], async (timeout, started) => {
           const scratch = path.join(jobDir || meta, 'exam');
-          await fsp.cp(work, scratch, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
+          await copyTree(work, scratch, signal, readOnlyDirs);
           await copy(root, scratch, ignored, signal);
           let sandbox = box;
           if (bwrapMode) sandbox = { ...box, work: scratch };
@@ -494,12 +572,25 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
             await require('./win-box/account.js').grantWork(scratch, roDeps);
             sandbox = { ...box, vars: { ...box.vars, GIT_CONFIG_VALUE_0: scratch.split(path.sep).join('/') } };
           }
-          try { return await check(spec.verify, scratch, sandbox); }
+          started();
+          try { return await check(spec.verify, scratch, sandbox, true, timeout); }
           catch (e) { if (e.message === '执行超时') throw Error('起点验收超时'); throw e; }
-        }, summary => {
-          if (login?.sensitive(JSON.stringify(summary))) throw Error('本机拒绝：验收输出含当单凭据');
+        }, {
+          spec, signal,
+          onStart(at) {
+            emit({ kind: 'status', status: 'preparing', verifyBase: 'running', at });
+            emit({ kind: 'log', text: '起点验收：' + spec.verify });
+          },
+          validate(summary) {
+            if (login?.sensitive(JSON.stringify(summary))) throw Error('本机拒绝：验收输出含当单凭据');
+          },
+          onSkip(text) {
+            result.verifyBaseSkipped = true;
+            emit({ kind: 'log', text });
+          },
         });
         signal?.throwIfAborted();
+        emit({ kind: 'status', status: 'preparing', verifyBase: result.verifyBaseSkipped ? 'skipped' : 'done' });
       } finally { result.verifyBaseMs = clock.now() - start; meter?.resume(); }
     }
     if (spec.carry) {
@@ -561,6 +652,7 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
       } catch { /* 读项目说明失败不阻塞开跑 */ }
     }
     for (let round = 0; !recipeDone && round <= spec.retries; round++) {
+      signal?.throwIfAborted();
       meter?.resume();
       if (!platform.inside(cwd, work)) throw Error('执行目录超出副本');
       if (policy) result.redResults = red.resultRows(job);
@@ -593,6 +685,7 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
         }
         const selected = recovery ? { ...spec, model: state.model, effort: state.effort } : spec;
         const launch = async (runSignal, activity, checkpoint) => {
+          runSignal?.throwIfAborted();
           const started = clock.now();
           try {
             return await execute({ spec: selected, project, cwd, dir, gateway, proxySource, config, awake: clock.awake,
@@ -783,6 +876,8 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
     // 只为样式类拦截保留副本；当单凭据原文的副本照旧立即删（现在补丁只拦原文，这里实际不保留）。
     // 兜底：写任务执行者跑过、最后没成的，副本也保留 24 小时，能把做好的部分捞回来（取消、只读、命中当单凭据原文不留）。
     const failedRun = !blocked && !noKeep && result.status === 'failed' && result.rounds >= 1 && spec.mode === 'write';
+    // 移入 kept 之前就要恢复清理所需的权限，否则 24 小时后仍删不掉。
+    await allowCopyCleanup(readOnlyDirs);
     if ((failedRun || blocked && blocked.every(h => h.file && !h.exact)) && work) kept = await keepCopy(dir, spec, work, meta).catch(() => '');
     if (jobDir) {
       if (login) await login.finish().catch(() => log('新账户凭据库清理失败，下一单开跑前会再清'));
@@ -847,11 +942,12 @@ async function verifyProject({ dir, project, request, signal, accountMode, bwrap
   const tmp = path.join(workRoot(dir), 'check-' + crypto.randomUUID() + '-1.runner-job');
   await fsp.mkdir(tmp, { mode: 0o700 });
   const work = path.join(tmp, 'copy'), home = path.join(tmp, 'home');
+  const readOnlyDirs = [];
   try {
     await fsp.mkdir(work); await fsp.mkdir(home);
     const { deps, ignored } = await copyProject(root, work, project, 'write', signal);
     await initCopy(work, (...args) => git(work, ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...args], { signal }));
-    await copyDeps(root, work, deps, signal);
+    await copyDeps(root, work, deps, signal, readOnlyDirs);
     await copy(root, work, ignored, signal);
     const cwd = request.subdir ? contained(work, request.subdir) : work;
     const vars = { HOME: home, USERPROFILE: home, TEMP: home, TMP: home };
@@ -873,6 +969,9 @@ async function verifyProject({ dir, project, request, signal, accountMode, bwrap
   } catch (e) {
     if (e.message === '执行超时') return { timedOut: true };
     throw Error('节点验收检查失败');
-  } finally { await fsp.rm(tmp, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally {
+    await allowCopyCleanup(readOnlyDirs);
+    await fsp.rm(tmp, { recursive: true, force: true, maxRetries: 3 });
+  }
 }
 module.exports = { ensureRepo, previewArchive, workRoot, diskSpace, sweepIdle, withJobPower, verifyProject, git, missingLock, contained, digest, patchBytes, runJob, sweep, sweepKept, keepCopy, zeroList, redactDeep };

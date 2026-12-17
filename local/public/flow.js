@@ -1050,8 +1050,11 @@ function flDetailHtml(id) {
   const seenFiles = flSeenSet(id, flParse(d.patch || ''));
   const chips = [];
   const baseNote = vr?.base?.code && vr.base.n ? ' · 起点就挂 ' + esc(vr.base.n) + ' 条' : '';
-  if (d.verify) chips.push(!vr ? `<span class="badge">验收 <code>${esc(d.verify)}</code> 还没跑</span>` : vr.code === 0 ? `<span class="badge ok">验收通过 <code>${esc(d.verify)}</code>${baseNote}</span>` : `<span class="badge off">验收没过 · 退出码 ${esc(vr.code)}${baseNote}</span>`);
+  if (d.status === 'preparing' && d.verifyBaseAt) chips.push(`<span class="badge">起点验收 <code>${esc(d.verify)}</code> · ${flDur({ startedAt: d.verifyBaseAt })}${d.verifyAuto ? '（最多 3 分钟）' : ''}</span>`);
+  else if (d.status === 'verifying' && d.verify) chips.push(`<span class="badge">正在做轮末验收 <code>${esc(d.verify)}</code></span>`);
+  else if (d.verify) chips.push(!vr ? `<span class="badge">轮末验收 <code>${esc(d.verify)}</code> 还没跑</span>` : vr.code === 0 ? `<span class="badge ok">验收通过 <code>${esc(d.verify)}</code>${baseNote}</span>` : `<span class="badge off">验收没过 · 退出码 ${esc(vr.code)}${baseNote}</span>`);
   else { const hint = flUnchecked(d); if (hint) chips.push(hint); }
+  if (d.verifyBaseSkipped) chips.push('<span class="badge warn">起点验收超时，已跳过，以轮末验收为准</span>');
   if (d.review) chips.push(d.review.dropped ? `<span class="badge">预审没做成</span>` : !d.review.verdict ? `<span class="badge warn">预审中</span>` : `<span class="badge ${d.review.verdict === '通过' ? 'ok' : 'off'}" title="${esc(d.review.summary || '')}">预审${esc(d.review.verdict)}</span>`);
   const badge = flRiskBadge(d);
   if (badge) chips.push(badge);

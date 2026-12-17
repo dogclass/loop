@@ -337,6 +337,13 @@ async function askPermBridge(toolName, input) {
     return;
   }
 
+  if (prompt.includes('[PARALLEL_APPROVE]')) {
+    const [a, b] = await Promise.all([askPermBridge('Bash', { command: 'echo par1' }), askPermBridge('Bash', { command: 'echo par2' })]);
+    emit({ type: 'assistant', message: { usage: { input_tokens: 300 }, content: [{ type: 'text', text: 'par:' + a.behavior + ',' + b.behavior }] } });
+    emit({ type: 'result', session_id: sid, total_cost_usd: 0.01, usage: { input_tokens: 300, output_tokens: 20 } });
+    return;
+  }
+
   if (prompt.includes('[ASK_QUESTION]')) {
     const qInput = { questions: [{ question: '选择数据库？', header: '数据库', options: [{ label: 'SQLite' }, { label: 'Postgres' }] }] };
     const resp = await askPermBridge('AskUserQuestion', qInput);
@@ -570,7 +577,8 @@ async function waitUntil(fn, timeoutMs = 30000) {
 
 // 用内存管道送 Codex、反重力的批准请求，不需要安装命令行、开放端口或读本机账号。
 function phoneCode(t, options = {}) {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'code-phone-')));
+  // 与手机发送时的 originalLocation 一样展开 Windows 临时目录里的 8.3 短名。
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'code-phone-')));
   const phoneId = 'rp_aaaaaaaaaaaa', phones = new Set([phoneId, 'rp_bbbbbbbbbbbb']);
   const proj = path.join(home, 'project'), fresh = path.join(home, 'fresh'), conf = path.join(home, 'control');
   for (const p of [proj, fresh, conf]) fs.mkdirSync(p);
@@ -634,6 +642,301 @@ function onlyComputer([status, body]) {
   assert.doesNotMatch(body.error, /tier|relay|RPC|phoneBlock/i);
 }
 
+test('已有会话还在探测权限时可按会话编号停止，不等探测结束、不再选账号', async t => {
+  let probe, unblock, picked = 0;
+  const h = phoneCode(t, {
+    ensurePermProbed: () => probe && new Promise(resolve => { unblock = resolve; }),
+    accounts: { async select() { picked++; return { slot: 'default' }; } },
+  });
+  const id = await h.make();
+  probe = true;
+  const request = h.post({ action: 'send', id, text: '探测权限时停下' }, 'console');
+  await waitUntil(() => unblock, 2000);
+  try {
+    const [, stopped] = await h.post({ action: 'stop', id }, 'console');
+    assert.equal(stopped.status, 'stopped');
+    const ack = await Promise.race([request, delay(2000, null, { ref: false })]);
+    assert.equal(ack?.[1].unsent, true);
+    assert.equal((await h.get(id, 'console')).status, 'stopped');
+  } finally { unblock(); }
+  assert.equal(picked, 0);
+  assert.equal(h.children.length, 0);
+});
+
+test('桌面直接发送：按发送编号读选账号阶段，停止不等慢查询，迟来的名额只释放一次', async t => {
+  let choose, claimedJob;
+  const releases = [];
+  const h = phoneCode(t, { accounts: {
+    select(job) { claimedJob = job; return new Promise(resolve => { choose = resolve; }); },
+    async finish(job, learn) { releases.push({ job, learn }); },
+  } });
+  const startKey = 'start_slow_acct';
+  const progress = async () => (await h.cs.handle('/flow/code/session', 'GET', new URLSearchParams({ startKey }), null, 'console'))[1];
+  const sent = h.post({ action: 'send', startKey, cwd: h.proj, executor: 'codex', text: '第一条' }, 'console');
+  await waitUntil(() => choose, 3000);
+  const stage = await progress();
+  assert.equal(stage.label, '选账号');
+  assert.ok(stage.startedAt > 0);
+  const id = stage.id;
+  assert.equal((await h.get(id, 'console')).activity.label, '选账号');
+  const [code, stopped] = await h.post({ action: 'stop', startKey }, 'console');
+  assert.equal(code, 200);
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.unsent, true);
+  const [status, ack] = await Promise.race([sent, delay(2000, null, { ref: false })]);
+  assert.equal(status, 200);
+  assert.equal(ack.unsent, true);
+  assert.equal(ack.status, 'stopped');
+  assert.deepEqual(await progress(), {});
+  assert.equal((await h.get(id, 'console')).turns.length, 0);
+  choose({ slot: 'default' });
+  await waitUntil(() => releases.length, 2000);
+  assert.deepEqual(releases, [{ job: claimedJob, learn: false }]);
+  assert.equal(h.children.length, 0);
+});
+
+test('桌面拍快照中按停止立即释放账号，中断 Git，迟到的停止编号不能误停下一轮', async t => {
+  const releases = [];
+  const h = phoneCode(t, { accounts: {
+    async select() { return { slot: 'default' }; },
+    async finish(job, learn) { releases.push(learn); },
+  } });
+  const id = await h.make();
+  let started, aborts = 0;
+  const mock = t.mock.method(require('../code-view.js'), 'takeSnapshot', async (cwd, sid, tag, opts) => {
+    assert.equal(sid, id);
+    assert.equal(tag, 't1-start');
+    opts.step('拍轮前快照');
+    started = true;
+    await new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => {
+      aborts++;
+      reject(opts.signal.reason);
+    }, { once: true }));
+  });
+  const startKey = 'start_snapshot';
+  const sent = h.post({ action: 'send', id, text: '中断这一轮', startKey }, 'console');
+  await waitUntil(() => started, 3000);
+  const live = await h.get(id, 'console');
+  assert.equal(live.running, true);
+  assert.equal(live.activity.label, '拍轮前快照');
+  const [, ack] = await h.post({ action: 'stop', id }, 'console');
+  assert.equal(ack.running, false);
+  assert.equal(ack.status, 'stopped');
+  assert.equal(aborts, 1);
+  assert.deepEqual(releases, [false]);
+  const [, done] = await sent;
+  assert.equal(done.status, 'stopped');
+  assert.equal((await h.get(id, 'console')).activity, null);
+  assert.equal(h.children.length, 0);
+  assert.deepEqual(releases, [false]);
+
+  mock.mock.restore();
+  await h.post({ action: 'send', id, text: '新的消息', startKey: 'start_next_1' }, 'console');
+  await waitUntil(() => h.children[0]?.started);
+  assert.equal((await h.post({ action: 'stop', startKey }, 'console'))[0], 409);
+  assert.equal((await h.get(id, 'console')).running, true);
+  assert.equal((await h.finish(id)).turns.at(-1).status, 'completed');
+});
+
+test('Claude 还在启动权限服务时停止，不等服务就绪、不启动 CLI、只释放一次账号', async t => {
+  const releases = [];
+  const h = phoneCode(t, { bins: { claude: process.execPath }, accounts: {
+    async select() { return { slot: 'default' }; },
+    async finish(job, learn) { releases.push(learn); },
+  } });
+  let ready;
+  const server = Object.assign(new EventEmitter(), {
+    listen(port, host, fn) { ready = fn; }, unref() {}, close() {}, address: () => ({ port: 12345 }),
+  });
+  t.mock.method(require('node:http'), 'createServer', () => server);
+  initGitRepo(h.proj);
+  const snapshots = t.mock.method(require('../code-view.js'), 'takeSnapshot');
+  const [status, first] = await h.post({
+    action: 'send', executor: 'claude', cwd: h.proj, text: '等服务', startKey: 'start_perm_server',
+  }, 'console');
+  assert.equal(status, 200, first.error);
+  assert.equal(first.activity.label, '启动执行者');
+  assert.equal(typeof ready, 'function');
+  const [, stopped] = await h.post({ action: 'stop', id: first.id }, 'console');
+  try {
+    assert.equal(stopped.running, false);
+    assert.equal(stopped.status, 'stopped');
+    assert.deepEqual(releases, [false]);
+    await waitUntil(async () => (await h.get(first.id, 'console')).turns[0]?.status === 'stopped', 2000);
+  } finally { ready(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.children.length, 0);
+  assert.equal(snapshots.mock.callCount(), 1);
+  assert.deepEqual(releases, [false]);
+});
+
+test('自动或手动出队后在选账号时停止，未发出的消息仍留在原草稿位置', async t => {
+  const waiting = [];
+  let first = true;
+  const h = phoneCode(t, { accounts: {
+    async select() {
+      if (first) { first = false; return { slot: 'default' }; }
+      return new Promise(resolve => waiting.push(resolve));
+    },
+    async finish() {},
+  } });
+  const id = await h.make(), child = await h.start(id);
+  const post = data => h.post({ ...data, id }, 'console');
+  const [, next] = await post({ action: 'send', text: '排队的第一句' });
+  await post({ action: 'send', text: '排队的第二句' });
+  child.send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+  await waitUntil(() => waiting.length, 2000);
+  const check = async () => {
+    const s = await h.get(id, 'console');
+    return s.queueHold && s.queue.length === 2 && s;
+  };
+  try {
+    await post({ action: 'stop' });
+    const paused = await waitUntil(check, 2000);
+    assert.equal(paused.queue[0].qid, next.qid);
+    const sent = post({ action: 'queue-send', i: 1, expect: paused.queue[1].qid });
+    await waitUntil(() => waiting.length === 2, 2000);
+    await post({ action: 'stop' });
+    const [, ack] = await sent;
+    assert.deepEqual(ack.queue, paused.queue);
+    assert.deepEqual((await check()).queue, paused.queue);
+    assert.equal(h.children.length, 1);
+  } finally { for (const resolve of waiting) resolve({ slot: 'default' }); }
+});
+
+test('准备附件中停止，原图片和文字能直接重发', async t => {
+  const h = phoneCode(t), id = await h.make();
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.alloc(40)]);
+  const [status, img] = await h.cs.handle('/flow/code/attach', 'POST',
+    new URLSearchParams({ name: '图.png' }), () => png, 'console');
+  assert.equal(status, 200, img.error);
+  const data = { action: 'send', text: '带图重发', id, images: [img.aid] };
+  const rename = fs.promises.rename;
+  let moved, resume;
+  const hold = new Promise(resolve => { resume = resolve; });
+  t.mock.method(fs.promises, 'rename', async (src, dest) => {
+    await rename(src, dest);
+    if (!moved && src.includes(img.aid)) { moved = true; await hold; }
+  });
+  const sent = h.post({ ...data, startKey: 'attach_first' }, 'console');
+  try {
+    await waitUntil(() => moved, 3000);
+    const [, ack] = await h.post({ action: 'stop', startKey: 'attach_first' }, 'console');
+    assert.equal(ack.status, 'stopped');
+    assert.equal(ack.unsent, true);
+  } finally { resume(); }
+  assert.equal((await sent)[1].unsent, true);
+  assert.equal(h.children.length, 0);
+  const [code, retry] = await h.post({ ...data, startKey: 'attach_retry' }, 'console');
+  assert.equal(code, 200, retry.error);
+  await h.finish(id);
+  const { msgs } = await h.get(id, 'console');
+  assert.equal(msgs.find(m => m.role === 'user').images[0].aid, img.aid);
+});
+
+test('修改或执行计划在开跑前停止，仍可处理原计划，权限档不被改变', async t => {
+  const h = phoneCode(t), id = await h.make('plan');
+  await h.start(id);
+  assert.equal((await h.finish(id)).pendingPlan.status, 'ready');
+  for (const action of ['plan-revise', 'plan-execute']) {
+    let ready;
+    const mock = t.mock.method(require('../code-view.js'), 'takeSnapshot', async (cwd, sid, tag, opts) => {
+      ready = true;
+      await new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true }));
+    });
+    const sent = h.post({ action, id, text: '追加意见', permMode: 'ask' }, 'console');
+    await waitUntil(() => ready, 3000);
+    await h.post({ action: 'stop', id }, 'console');
+    assert.equal((await sent)[1].unsent, true);
+    mock.mock.restore();
+    h.cs._t.sessions.delete(id);
+    const live = await h.get(id, 'console');
+    assert.equal(live.pendingPlan?.status, 'ready');
+    assert.equal(live.turns[0].plan.status, 'ready');
+    assert.equal(live.permMode, 'plan');
+  }
+  assert.equal(h.children.length, 1);
+});
+
+test('Git 拒绝本目录或上级仓库时仍能创建和直接发送，每个会话只提示一次原因', async t => {
+  const gitBin = { cmd: process.execPath, args: ['-e',
+    "require('fs').writeSync(2, 'fatal: detected dubious ownership in repository at private-path'); process.exitCode = 128", '--'] };
+  let ensured = 0;
+  const h = phoneCode(t, { autoBase: true, gitBin, ensureBase: async () => { ensured++; } });
+  initGitRepo(h.home);
+  initGitRepo(h.proj);
+  const post = data => h.post(data, 'console');
+  for (const direct of [false, true]) {
+    let id = direct ? undefined : await h.make();
+    if (id) assert.match((await h.get(id, 'console')).msgs[0].text, /所有者/);
+    for (const text of ['第一句话', '继续']) {
+      const [code, sent] = await post({ action: 'send', id, executor: 'codex', cwd: h.fresh, text });
+      assert.equal(code, 200, sent.error);
+      id = sent.id;
+      await h.finish(id);
+      h.cs._t.sessions.delete(id); // 下一次从磁盘读回，提示仍应去重
+    }
+    const done = await h.get(id, 'console');
+    assert.equal(done.isGit, false);
+    assert.deepEqual(done.turns.map(turn => turn.status), ['completed', 'completed']);
+    const notes = done.msgs.filter(m => m.role === 'sys' && /所有者/.test(m.text));
+    assert.equal(notes.length, 1);
+    assert.match(notes[0].text, /快照.*撤销/);
+    assert.doesNotMatch(notes[0].text, /private-path/);
+  }
+  assert.equal(ensured, 0, '被拒绝的上级仓库里不能再自动初始化子仓库');
+});
+
+test('开跑后 Git 才认不出仓库，也会说明本轮不能撤销', async t => {
+  const h = phoneCode(t);
+  initGitRepo(h.proj);
+  const id = await h.make();
+  const [status] = await h.post({ action: 'send', id, text: '第一轮' }, 'console');
+  assert.equal(status, 200);
+  fs.writeFileSync(path.join(h.proj, '.git', 'HEAD'), 'broken\n');
+  await h.finish(id);
+  const done = await h.get(id, 'console');
+  const [turn] = h.cs._t.sessions.get(id).turns;
+  assert.ok(turn.startCommit && !turn.endCommit);
+  assert.equal(turn.status, 'completed');
+  assert.equal(done.turns[0].canRevert, false);
+  assert.equal(done.msgs.filter(m => m.role === 'sys' && /Git.*撤销/.test(m.text)).length, 1);
+});
+
+test('桌面新会话直接发送只写一次树，单独创建后再发送仍取当时的工作区', async t => {
+  const h = phoneCode(t, { autoBase: true });
+  initGitRepo(h.proj);
+  const view = require('../code-view.js'), original = view.takeSnapshot, gitCalls = [];
+  const extraProbe = t.mock.method(view, 'isGitRepo');
+  const diff = t.mock.method(view, 'diffBetween');
+  t.mock.method(view, 'takeSnapshot', (cwd, sid, tag, opts) => original(cwd, sid, tag, {
+    ...opts, onGitSpawn: args => gitCalls.push(args[0]),
+  }));
+  const [, first] = await h.post({ action: 'send', executor: 'codex', cwd: h.proj, text: '新会话' }, 'console');
+  assert.equal(extraProbe.mock.callCount(), 0);
+  assert.equal(gitCalls.filter(x => x === 'write-tree').length, 1);
+  assert.equal(gitCalls.filter(x => x === 'rev-parse').length, 1);
+  const s = h.cs._t.sessions.get(first.id);
+  const git = (...args) => cp.execFileSync('git', args, { cwd: h.proj, encoding: 'utf8' }).trim();
+  assert.equal(git('rev-parse', s.turns[0].startCommit + '^'), s.baseCommit);
+  await h.finish(first.id);
+  assert.equal(diff.mock.callCount(), 0, '起点和终点同一棵树，不必再起 Git 对比');
+  assert.equal(s.turns[0].changedSource, 'snapshot');
+  assert.deepEqual(s.turns[0].changedFiles, []);
+
+  const id = await h.make();
+  fs.writeFileSync(path.join(h.proj, 'README.md'), '中间改动');
+  await h.post({ action: 'send', id, text: '已有会话' }, 'console');
+  const existing = h.cs._t.sessions.get(id);
+  assert.equal(git('show', existing.baseCommit + ':README.md'), '# demo');
+  assert.equal(git('show', existing.turns[0].startCommit + ':README.md'), '中间改动');
+  fs.writeFileSync(path.join(h.proj, 'README.md'), '执行中改动');
+  await h.finish(id);
+  assert.equal(diff.mock.callCount(), 1);
+  assert.deepEqual(existing.turns[0].changedFiles.map(f => f.path), ['README.md']);
+});
+
 test('手机 Code 发送分段到快照、记消息、存盘和执行，收尾时已显示结束，排队消息开跑再提醒', async t => {
   let release, measuring = false, notices = 0;
   const wait = new Promise(r => { release = r; });
@@ -644,12 +947,14 @@ test('手机 Code 发送分段到快照、记消息、存盘和执行，收尾�
     accounts, usage: { async record() { measuring = true; await wait; } },
     onPhoneChange(except) { if (!except) notices++; throw new Error('模拟提醒失败'); },
   });
-  t.mock.method(require('../code-view.js'), 'isGitRepo', async () => true);
-  t.mock.method(require('../code-view.js'), 'takeSnapshot', async () => null);
+  t.mock.method(require('../code-view.js'), 'takeSnapshot', async (cwd, sid, tag, opts) => {
+    if (opts.withBase) opts.step('拍基线和轮前快照');
+    return null;
+  });
   const id = await make(), path = '/flow/code/session';
   const [status] = await post({ id, action: 'send', text: '测试耗时' }, 'phone', 'session', { step: s => steps.push(s) });
   assert.equal(status, 200);
-  assert.match(steps.join(' '), /读取会话.*探测权限.*定位执行程序.*列账号 查额度 预留额度.*检查仓库 基线快照 轮前快照 复核配对和引用 准备视频 准备附件 记下消息 保存会话 发起执行/);
+  assert.match(steps.join(' '), /读取会话.*探测权限.*定位执行程序.*列账号 查额度 预留额度.*检查仓库 拍基线和轮前快照 复核配对和引用 准备视频 准备附件 记下消息 保存会话 启动执行者/);
   await waitUntil(() => children[0]?.started, 5000);
   const before = await get(id);
   assert.ok(before.running);
@@ -676,6 +981,40 @@ test('手机 Code 发送分段到快照、记消息、存盘和执行，收尾�
   const done = await finish(id);
   assert.equal(done.msgs.filter(m => m.text === '下一条').length, 1);
   assert.equal(notices, 3);
+});
+
+test('手机按会话停止也会中止所有等上一轮收尾的发送，不等收尾、不排队、不开新轮', async t => {
+  let release, settling = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = phoneCode(t, { usage: { async record() { settling = true; await gate; } } });
+  const id = await h.make(), child = await h.start(id);
+  await h.post({ action: 'stop', id });
+  child.send({ method: 'turn/completed', params: { turn: { status: 'stopped' } } });
+  try {
+    await waitUntil(() => settling, 3000);
+    let waiting = 0;
+    const sends = ['重发一', '重发二'].map(text => h.post({ action: 'send', id, text }, 'phone', 'session', {
+      step(label) { if (label === '等上一轮收尾') waiting++; },
+    }));
+    await waitUntil(() => waiting === 2, 3000);
+    const [status, stopped] = await h.post({ action: 'stop', id });
+    assert.equal(status, 200);
+    assert.equal(stopped.running, false);
+    const replies = await Promise.race([Promise.all(sends), delay(2000, null, { ref: false })]);
+    assert.ok(replies, '中止不应等上一轮释放写锁');
+    for (const [code, ack] of replies) {
+      assert.equal(code, 200, ack.error);
+      assert.equal(ack.unsent, true);
+      assert.equal(ack.status, 'stopped');
+    }
+  } finally { release(); }
+  const done = await waitUntil(async () => {
+    const s = await h.get(id, 'console');
+    return !s.running && s;
+  }, 3000);
+  assert.equal(done.queue.length, 0);
+  assert.equal(done.turns.length, 1);
+  assert.equal(h.children.length, 1);
 });
 
 test('H2 ⑬：手机在收尾期点执行计划或停止后立刻再发，先等收尾完再执行；超时后仍按原逻辑报错或暂停', async t => {
@@ -863,7 +1202,7 @@ test('手机 Code 新建途中撤回目录授权、发送途中撤销配对，�
   const { cs, make, post, get, fresh, children } = phoneCode(t);
   const id = await make();
   let permitted = true;
-  t.mock.method(require('../code-view.js'), 'isGitRepo', async () => { permitted = false; return false; });
+  t.mock.method(require('../code-view.js'), 'takeSnapshot', async () => { permitted = false; return { isGit: false }; });
   onlyComputer(await post({ action: 'create', executor: 'codex', cwd: fresh }, 'phone', 'session', {
     allowed: dir => dir === fresh && permitted,
   }));
@@ -1020,7 +1359,7 @@ test('手机 Code 自动出队前或准备发送期间取消配对，原文和�
     assert.equal(queued.queue[0].fromPhone, undefined);
     await post({ id, action: 'send', text: '电脑排的' }, 'console');
     const count = children.length;
-    if (during) t.mock.method(require('../code-view.js'), 'isGitRepo', async () => { phones.delete(phoneId); return false; });
+    if (during) t.mock.method(require('../code-view.js'), 'takeSnapshot', async () => { phones.delete(phoneId); return { isGit: false }; });
     else phones.delete(phoneId);
     await finish(id);
     const d = await waitUntil(async () => { const s = await get(id); return s.queueHold && s; }, 3000);
@@ -1765,6 +2104,29 @@ test('四档权限逐家映射、不支持报错不偷换、禁止全部放开',
   assert.equal(ec1, 400);
   const [ec2] = await h2.post('/flow/code/session', { action: 'create', executor: 'codex', cwd: h2.proj, permMode: 'auto-edit' });
   assert.equal(ec2, 400);
+});
+
+test('并行的两个批准请求排队：批完一张亮下一张，不会卡在没卡可点的「等你批准」', async (t) => {
+  const h = setupHarness(t);
+  const [sc, sb] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, permMode: 'ask', text: '[PARALLEL_APPROVE]' });
+  assert.equal(sc, 200);
+  const get = async () => (await h.get('/flow/code/session', { id: sb.id }))[1];
+  // 两个请求都挂上以后才批第一张（不然只是一前一后、测不到并发）
+  await waitUntil(async () => (h.cs.approvalWaiters(sb.id) === 2 ? true : null));
+  const first = await get();
+  assert.ok(first.pendingApproval, '第一张卡要亮着');
+  const [ap1] = await h.post('/flow/code/session', { action: 'approve', id: sb.id, aid: first.pendingApproval.aid, decision: 'allow' });
+  assert.equal(ap1, 200);
+  const second = await waitUntil(async () => {
+    const d = await get();
+    return d.pendingApproval && d.pendingApproval.aid !== first.pendingApproval.aid ? d : null;
+  });
+  assert.equal(second.activity.state, 'waiting_approval');
+  const [ap2] = await h.post('/flow/code/session', { action: 'approve', id: sb.id, aid: second.pendingApproval.aid, decision: 'allow' });
+  assert.equal(ap2, 200);
+  const done = await waitUntil(async () => { const d = await get(); return !d.running ? d : null; });
+  assert.equal(done.pendingApproval, null);
+  assert.match(done.msgs.at(-1).text, /par:allow,allow/);
 });
 
 test('三家批准挂起绝不超时放行、本会话都允许与模型选择题问答', async (t) => {

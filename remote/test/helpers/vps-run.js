@@ -50,6 +50,7 @@ function fixture(t, scenario, hooks = {}) {
         }
         if (rest.includes('models')) { proc.stdout.write('deepseek/deepseek-flash\nopencode/a-free\nopencode/b-free\n'); return proc.emit('close', 0); }
         if (rest.includes('--list-models')) { proc.stdout.write('standard\nmini\n'); return proc.emit('close', 0); }
+        if (hooks.hold?.(proc, rest.includes('--copy-project') ? 'copy' : program === '/bin/bash' && !round ? 'base' : '')) return;
         if (rest.includes('--copy-project')) fs.copyFileSync(path.join(cwd, 'text'), path.join(wt, 'text'));
         else if (program === '/bin/bash' && hooks.verify) {
           const result = await hooks.verify(wt, round);

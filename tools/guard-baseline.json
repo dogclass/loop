@@ -20,7 +20,7 @@
       "remote/codex-mcp.js": 2,
       "remote/flow-chat.js": 2,
       "remote/flow-orphan.js": 2,
-      "remote/flow.js": 15,
+      "remote/flow.js": 14,
       "remote/ops.js": 15,
       "remote/sandbox.js": 2,
       "remote/workbench.js": 4,
@@ -148,6 +148,7 @@
       "local/public/login.js": 1,
       "local/public/wizard.js": 1
     },
+    "voice-isolation": {},
     "loop-innerhtml": {
       "local/public/loop/loop-code.js": 15,
       "local/public/loop/loop-composer.js": 4,

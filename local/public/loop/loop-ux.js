@@ -475,6 +475,12 @@ const LPUX = (() => {
     if (ACT_WAIT[s]) return { live: true, tone: 'queue', step: s === 'queued' && pace ? pace : ACT_WAIT[s], note: '', t0: 0, ms: 0, tools: 0 };
     if (ACT_BUSY[s] || s === 'running') {
       const prog = String(j.progress || '');
+      if (j.cancelRequested) return { live: true, tone: 'quiet', step: '正在停止…', note: '', t0: Number(j.startedAt) || 0, ms: 0, tools };
+      if (s === 'preparing' && j.verifyBaseAt) {
+        const cmd = j.verify || prog.replace(/^起点验收：/, '');
+        return { live: true, tone: 'run', step: '起点验收：' + oneLine(cmd, 120),
+          note: j.verifyAuto ? '自动检查最多跑 3 分钟，超时后继续开工' : '', t0: Number(j.verifyBaseAt), ms: 0, tools: 0 };
+      }
       // 旧节点没有 act：退回最近一行日志（「等你允许…」那句不算，开跑了就别再显示它）
       const step = ACT_BUSY[s] || (a && a.step) || (a && a.blind ? '在做，跑完才一次性交回结果' : prog && !/等你允许/.test(prog) ? prog : '正在启动…');
       const tone = /可能卡住/.test(pace) ? 'stuck' : /仍在运行/.test(pace) ? 'quiet' : 'run';

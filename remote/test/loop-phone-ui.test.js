@@ -1737,7 +1737,7 @@ test('M2 G 窄屏样式与按钮差异感：+ / @ / / 三键样式各异、不�
           else if (str[j] === '}') d--;
           j++;
         }
-        if (/^@(media|supports|layer)\b/.test(head)) sels.push(...collectSelectors(str.slice(idx + 1, j - 1)));
+        if (/^@(media|supports|layer|container)\b/.test(head)) sels.push(...collectSelectors(str.slice(idx + 1, j - 1)));
         else if (!head.startsWith('@keyframes')) sels.push(...splitSels(head));
         idx = j - 1;
       } else if (ch === ';') {

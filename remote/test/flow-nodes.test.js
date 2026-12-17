@@ -652,6 +652,50 @@ for (const form of ['redline','test','lesson']) test('节点规则逐条同意�
   assert.equal((await rule()).status, 'active'); assert.equal((await rule()).effectiveAt, a.f._t.jobs().find(j => j.id === apply.id).appliedAt);
 });
 
+test('控制面区分自动与手写的同名命令，展示节点起点验收的开始、跳过和取消', async t => {
+  const a = await setup(t), proto = require('../node-proto.js');
+  await a.post('hello', { ...hello, projects: [{ ...hello.projects[0], verifySuggest: [{ cmd: 'npm test', why: 'package.json' }] }] });
+  const job = await a.create({ needs_approval: true });
+  const [spec] = (await a.post('poll', poll)).jobs;
+  assert.equal(spec.verify, 'npm test'); assert.equal(spec.verifySource, 'auto');
+  // 旧节点不认识 verifySource，升级前已经批准的单也没签这个字段。
+  const { verifySource, ...legacy } = spec;
+  const verifyProof = require('../window-proof.js').windowVerifier(a.conf);
+  const approve = s => a.sign({ action: 'node-approve', id: s.id, specHash: proto.specHash(s) });
+  const check = (signed, s) => verifyProof({ ...signed, specHash: proto.specHash(s) });
+  check(approve(spec), legacy);
+  check(approve(legacy), spec);
+  assert.throws(() => check(approve(spec), { ...spec, verify: 'npm run other' }), /签名/);
+  assert.throws(() => check(approve(spec), { ...spec, timeouts: { ...spec.timeouts, verifyMs: 1 } }), /签名/);
+  const event = (s, verifyBase) => a.post('events', { v: 1, id: s.id, attempt: s.attempt, items: [
+    { kind: 'status', status: 'preparing', verifyBase, at: Date.now() },
+  ] });
+  await event(spec, 'running');
+  const d = await a.detail(job.id);
+  assert.ok(d.verifyBaseAt >= d.startedAt); assert.equal(d.verify, 'npm test');
+  const [, status] = await a.call('/flow/status', null, 'console');
+  const brief = status.jobs.find(j => j.id === job.id);
+  assert.equal(brief.verifyBaseAt, d.verifyBaseAt); assert.equal(brief.verify, 'npm test');
+  await event(spec, 'skipped');
+  const skipped = await a.detail(job.id);
+  assert.equal(skipped.verifyBaseAt, undefined); assert.equal(skipped.verifyBaseSkipped, true);
+  await a.post('result', { ...fixtureResult(spec), verifyBaseSkipped: true, verifies: [{ code: 0, at: Date.now(), out: '' }] });
+  assert.equal((await a.detail(job.id)).verifyBaseSkipped, true);
+  await a.action(job.id, 'reject');
+  const manual = await a.create({ verify: 'npm test', prompt: '手写验收' });
+  const [next] = (await a.post('poll', poll)).jobs;
+  assert.equal(next.id, manual.id);
+  assert.equal(next.verifySource, undefined);
+  await event(next, 'running');
+  const [code, stopping] = await a.action(manual.id, 'cancel');
+  assert.equal(code, 200); assert.equal(stopping.cancelRequested, true);
+  const key = { id: manual.id, attempt: next.attempt };
+  const stop = await a.post('poll', { v: 1, running: [key] });
+  assert.ok(stop.cancel.some(c => c.id === manual.id && c.attempt === next.attempt));
+  await a.post('result', { ...key, v: 1, status: 'cancelled', answer: '', rounds: 0, files: [], verifies: [] });
+  assert.equal((await a.detail(manual.id)).status, 'cancelled');
+});
+
 test('节点回报起点超时留在环境分诊，起点旧失败通过的单留下风险', async t => {
   const a = await setup(t); await a.post('hello',hello);
   for (const timeout of [true,false]) {

@@ -264,7 +264,7 @@ function resolveGitCmd(bin, args) {
   return [bin || 'git', args];
 }
 
-function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpawn = null } = {}) {
+function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpawn = null, signal } = {}) {
   const baseEnv = gitEnvOf(env);
   if (indexFile) baseEnv.GIT_INDEX_FILE = indexFile;
   const flags = [
@@ -277,20 +277,23 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
     '-c', 'log.showSignature=false',
   ];
   return async function git(args, input, callOpts = {}) {
+    signal?.throwIfAborted();
     if (typeof onGitSpawn === 'function') onGitSpawn(args);
+    signal?.throwIfAborted();
     const okCodes = Array.isArray(callOpts.okCodes) ? callOpts.okCodes : [0];
     const [exe, argv] = resolveGitCmd(bin, [...flags, ...args]);
     const opts = {
       cwd: root,
       env: baseEnv,
       windowsHide: true,
+      signal,
       timeout,
       maxBuffer: 32 << 20,
       encoding: 'buffer',
     };
     if (input !== undefined) {
       return new Promise((resolve, reject) => {
-        const p = spawn(exe, argv, { cwd: root, env: baseEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        const p = spawn(exe, argv, { cwd: root, env: baseEnv, windowsHide: true, signal, stdio: ['pipe', 'pipe', 'pipe'] });
         let settled = false;
         const timer = timeout > 0 ? setTimeout(() => {
           if (settled) return;
@@ -323,6 +326,7 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
       const { stdout } = await exec(exe, argv, { ...opts, windowsHide: true });
       return stdout;
     } catch (e) {
+      signal?.throwIfAborted();
       if (e && okCodes.includes(e.code)) return Buffer.isBuffer(e.stdout) ? e.stdout : Buffer.from(e.stdout || '');
       if (e && e.killed && timeout > 0) throw fault(504, 'Git 命令执行超时'); // 和带输入的那条路一样报 504，上层才认得出是超时、可以放宽再试
       throw e;
@@ -330,12 +334,60 @@ function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpaw
   };
 }
 
+// .git（包括 worktree 指针）只用来区分普通文件夹和需要提示的情况，不能替 Git 确认仓库。
+async function hasGitMarker(root) {
+  let dir = root;
+  for (;;) {
+    const dot = path.join(dir, '.git');
+    const st = await lstatStrict(dot);
+    // 父目录可能只有一个同名空目录。仓库损坏时 HEAD 和 objects 中可能只剩一个。
+    if (st && (dir === root || !st.isDirectory() || await lstatStrict(path.join(dot, 'HEAD')) || await lstatStrict(path.join(dot, 'objects')))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+// Git 的原文可能带本机路径、账户名和改全局配置的建议，只向会话说明原因。
+async function gitProbeWarning(root, err) {
+  const detail = String(err.stderr || err.message || '');
+  const ownership = /dubious ownership|safe\.directory/i.test(detail);
+  if (!ownership && !await hasGitMarker(root).catch(() => true)) return;
+  let reason = 'Git 没能识别这个文件夹或上级目录里的仓库';
+  if (err.code === 'ENOENT') reason = '找不到 Git 程序';
+  else if (ownership) reason = 'Git 无法确认仓库所有者，拒绝访问';
+  else if (/filesystem boundary|GIT_DISCOVERY_ACROSS_FILESYSTEM/i.test(detail)) reason = 'Git 没有跨文件系统查找上级仓库';
+  else if (/permission denied|access is denied/i.test(detail)) reason = 'Git 没有权限读取仓库';
+  return reason + '。可以继续聊天，但没有快照，无法一键撤销改动。';
+}
+
 // 识别 Git 仓库（单次 rev-parse 拿齐顶层与 common-dir，支持子目录及 worktree）
 async function resolveGitRoot(root, opts = {}) {
   let realRoot;
-  try { realRoot = resolveRealRoot(root); } catch { return { isGit: false, realRoot: '', gitTop: '', gitCommonDir: '', prefix: '' }; }
+  try { realRoot = resolveRealRoot(root); } catch (e) {
+    if (opts.snapshot) throw e;
+    return { isGit: false, realRoot: '', gitTop: '', gitCommonDir: '', prefix: '' };
+  }
   const git = makeGit(realRoot, opts);
-  const revRaw = await git(['rev-parse', '--show-toplevel', '--git-common-dir']).then((b) => b.toString('utf8').trim(), () => '');
+  // --revs-only 让还没提交过的仓库也能正常返回前三项。索引路径相对本次调用目录（含子目录 / worktree）。
+  const args = ['rev-parse', '--show-toplevel', '--git-common-dir'];
+  if (opts.snapshot) args.push('--git-path', 'index', '--revs-only', 'HEAD');
+  let revRaw;
+  try {
+    revRaw = (await git(args)).toString('utf8').trim();
+  } catch (err) {
+    opts.signal?.throwIfAborted();
+    const ctx = { isGit: false, realRoot, gitTop: '', gitCommonDir: '', prefix: '' };
+    if (opts.snapshot) {
+      // 同一次 rev-parse 先问顶层再取索引。已经返回顶层、命令超时或 I/O 出错仍按快照失败处理。
+      if (err.stdout?.length || (!Number.isInteger(err.code) && err.code !== 'ENOENT')) throw err;
+      ctx.gitWarning = await gitProbeWarning(realRoot, err);
+      opts.signal?.throwIfAborted();
+    }
+    return ctx;
+  }
+  opts.signal?.throwIfAborted();
+  if (opts.snapshot && revRaw === '') throw fault(500, 'Git 仓库信息不完整');
   if (!revRaw) return { isGit: false, realRoot, gitTop: '', gitCommonDir: '', prefix: '' };
   const revLines = revRaw.split(/\r?\n/);
   const topRaw = (revLines[0] || '').trim();
@@ -343,8 +395,12 @@ async function resolveGitRoot(root, opts = {}) {
   if (!topRaw) return { isGit: false, realRoot, gitTop: '', gitCommonDir: '', prefix: '' };
   let gitTop;
   try { gitTop = realNativeSync(path.resolve(topRaw)); }
-  catch { return { isGit: false, realRoot, gitTop: '', gitCommonDir: '', prefix: '' }; }
+  catch (e) {
+    if (opts.snapshot) throw e;
+    return { isGit: false, realRoot, gitTop: '', gitCommonDir: '', prefix: '' };
+  }
   if (!isInsideCanonical(realRoot, gitTop)) {
+    if (opts.snapshot) throw fault(500, '工作目录不在 Git 仓库中');
     return { isGit: false, realRoot, gitTop: '', gitCommonDir: '', prefix: '' };
   }
   const rel = path.relative(gitTop, realRoot).split(path.sep).join('/');
@@ -357,7 +413,13 @@ async function resolveGitRoot(root, opts = {}) {
     const absCommon = path.isAbsolute(commonRaw) ? commonRaw : path.resolve(realRoot, commonRaw);
     try { gitCommonDir = realNativeSync(absCommon); } catch { gitCommonDir = path.resolve(absCommon); }
   }
-  return { isGit: true, realRoot, gitTop, gitCommonDir, prefix };
+  const ctx = { isGit: true, realRoot, gitTop, gitCommonDir, prefix };
+  if (opts.snapshot) {
+    if (!revLines[2] || (revLines[3] && !SHA_RE.test(revLines[3]))) throw fault(500, 'Git 仓库信息不完整');
+    ctx.realIndex = path.resolve(realRoot, revLines[2]);
+    ctx.head = revLines[3] || '';
+  }
+  return ctx;
 }
 
 async function isGitRepo(root, opts = {}) {
@@ -380,142 +442,251 @@ async function emptyTreeHash(git) {
   return crypto.createHash(format === 'sha256' ? 'sha256' : 'sha1').update('tree 0\0').digest('hex');
 }
 
-// 在独立临时索引里把当前工作目录写成 Git tree：先复制用户 .git/index 保留 stat 缓存以提速，绝不修改用户索引；
-// 对有改动、换行或过滤器（autocrlf / .gitattributes / LFS 等）差异的文件改用 hash-object --no-filters 写原始字节，确保快照与还原字节级一致
+// 仅缓存最近几次工作区里的对象号。每轮仍重新列路径、核对真实路径和文件属性。
+// 同一个会话只留一份，切目录、切工作树或换会话都不能借用另一份索引。
+const snapshotCache = new Map();
+function cacheSnapshot(key, value) {
+  snapshotCache.delete(key);
+  if (value.files.size > FILE_TOTAL_CAP) return;
+  snapshotCache.set(key, value);
+  if (snapshotCache.size > 16) snapshotCache.delete(snapshotCache.keys().next().value);
+}
+
+function sameSnapshotFile(old, file) {
+  // 粗粒度文件系统上，同一时间刻内重写相同长度的内容，mtime 可能不动。
+  // 所以要看「记下这份缓存那一刻」离 mtime 是否已过 2 秒：记下时文件刚改过，之后再等长改写可能不动 mtime，这份缓存就不能复用。
+  return old && Number.isFinite(old.seenAt) && old.seenAt - old.mtimeMs >= 2000 && old.mtimeMs === file.mtimeMs
+    && old.size === file.size && old.ino === file.ino && old.statMode === file.statMode
+    && old.mode === file.mode && old.ctimeMs === file.ctimeMs;
+}
+
+function snapshotStat(st, seenAt) {
+  return { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, statMode: st.mode, seenAt };
+}
+
+// -t 的 ? 是新文件，C / R 是工作区改动 / 删除，其余索引行也保留模式。
+// --exclude 只排除未跟踪文件。依赖目录内已有跟踪项时，照旧补齐这个目录中的新文件。
+async function snapshotPaths(git, prefix) {
+  const scope = prefix ? ':(top,literal)' + prefix : '.';
+  const deps = sandbox.DEP_DIRS.map(d => toRepoRel(d, prefix));
+  const excludes = deps.map(d => '--exclude=/' + d.replace(/[*?\\[]/g, '\\$&'));
+  const raw = await git(['ls-files', '-t', '--stage', '--cached', '--modified', '--deleted',
+    '--others', '--exclude-standard', ...excludes, '-z', '--', scope]);
+  const trackedMode = new Map(), candidates = new Set();
+  let oidLength;
+  for (const row of raw.toString('utf8').split('\0')) {
+    if (!row) continue;
+    if (row.startsWith('? ')) { candidates.add(row.slice(2)); continue; }
+    const tab = row.indexOf('\t');
+    const [mode, oid] = row.slice(2, tab).split(' ');
+    if (tab < 0 || !SHA_RE.test(oid)) throw fault(500, 'Git 快照索引信息不完整');
+    const name = row.slice(tab + 1);
+    oidLength = oid.length;
+    trackedMode.set(name, mode);
+    if (row[0] === 'R' || row[0] === 'C') candidates.add(name);
+  }
+  const tracked = [...trackedMode.keys()];
+  const included = deps.filter(d => tracked.some(f => f === d || f.startsWith(d + '/')));
+  if (included.length) {
+    const others = await git(['ls-files', '--others', '--exclude-standard', '-z', '--',
+      ...included.map(d => ':(top,literal)' + d)]);
+    for (const name of others.toString('utf8').split('\0')) if (name) candidates.add(name);
+  }
+  return { scope, trackedMode, candidates, oidLength };
+}
+
+// 索引与工作区字节都没有变化时，沿用上次对换行和过滤器的判断。只记普通文件的属性，
+// 不假定 Git 认为「干净」就等于磁盘字节与索引相同（例如 eol=crlf）。
+async function checkRawFiles(git, gitTop, paths, previous, startedAt, signal) {
+  const { scope, trackedMode, candidates } = paths;
+  const clean = [...trackedMode.keys()].filter(f => trackedMode.get(f).startsWith('100') && !candidates.has(f));
+  const stats = new Map();
+  let check = clean;
+  if (clean.length <= FILE_TOTAL_CAP) {
+    await runPool(clean, 8, async name => {
+      signal?.throwIfAborted();
+      const st = await lstatStrict(path.resolve(gitTop, name));
+      if (!st?.isFile()) return;
+      const item = snapshotStat(st, startedAt);
+      stats.set(name, item);
+      const old = previous?.get(name);
+      if (sameSnapshotFile(old, item)) {
+        item.raw = old.raw;
+        if (item.raw) candidates.add(name);
+      }
+    });
+    check = clean.filter(name => stats.get(name)?.raw === undefined);
+  }
+  if (!check.length) return stats;
+  const eol = await git(['ls-files', '--eol', '-z', '--', scope]);
+  for (const row of eol.toString('utf8').split('\0')) {
+    const tab = row.indexOf('\t');
+    if (tab < 0) continue;
+    const m = /i\/(\S+)\s+w\/(\S+)/.exec(row.slice(0, tab));
+    if (m && m[2] !== 'none' && m[1] !== m[2]) candidates.add(row.slice(tab + 1));
+  }
+  const attrs = check.filter(name => !candidates.has(name));
+  if (attrs.length) {
+    const keys = ['filter', 'ident', 'working-tree-encoding'];
+    const attrTokens = (await git(['check-attr', '--stdin', '-z', ...keys],
+      Buffer.from(attrs.join('\0') + '\0'))).toString('utf8').split('\0');
+    if (attrTokens.length !== attrs.length * keys.length * 3 + 1) throw fault(500, 'Git 文件属性信息不完整');
+    for (let i = 0; i + 2 < attrTokens.length; i += 3) {
+      const val = attrTokens[i + 2];
+      if (val && val !== 'unspecified' && val !== 'unset') candidates.add(attrTokens[i]);
+    }
+  }
+  for (const [name, item] of stats) item.raw = candidates.has(name);
+  return stats;
+}
+
+// 引用可能已经被清理，不能把内存里的 oid 当作对象还在的证明。所有候选（含树）只查一遍。
+async function checkSnapshotObjects(git, oids) {
+  const found = new Set();
+  if (!oids.size) return found;
+  const lines = (await git(['cat-file', '--batch-check'], Buffer.from([...oids.keys()].join('\n') + '\n'))).toString('utf8').trim().split(/\r?\n/);
+  if (lines.length !== oids.size) throw fault(500, 'Git 快照对象核对失败');
+  let i = 0;
+  for (const [oid, type] of oids) {
+    const line = lines[i++];
+    if (line === oid + ' missing') continue;
+    if (!line?.startsWith(oid + ' ' + type + ' ')) throw fault(500, 'Git 快照对象核对失败');
+    found.add(oid);
+  }
+  return found;
+}
+
+async function hashSnapshotFiles(git, entries) {
+  const batchable = [], special = [];
+  for (const entry of entries) {
+    if (entry.oid) continue;
+    if (entry.mode === '120000' || /["\r\n\\]/.test(entry.repoRel)) special.push(entry);
+    else batchable.push(entry);
+  }
+  // 用 --no-filters 绕过 autocrlf / .gitattributes / LFS，写入工作区原始字节。
+  const BATCH = 500;
+  for (let i = 0; i < batchable.length; i += BATCH) {
+    const slice = batchable.slice(i, i + BATCH);
+    const out = (await git(
+      ['hash-object', '--no-filters', '-w', '--stdin-paths'],
+      Buffer.from(slice.map((e) => e.repoRel).join('\n') + '\n', 'utf8'),
+    )).toString('utf8').trim().split(/\r?\n/);
+    for (let j = 0; j < slice.length; j++) slice[j].oid = out[j];
+  }
+  for (const entry of special) {
+    const out = entry.mode === '120000'
+      ? await git(['hash-object', '-w', '--stdin'], Buffer.from(entry.linkTarget, 'utf8'))
+      : await git(['hash-object', '--no-filters', '-w', '--', entry.repoRel]);
+    entry.oid = out.toString('utf8').trim();
+  }
+  if (entries.some((e) => !SHA_RE.test(e.oid || ''))) throw fault(500, 'Git 写入快照文件失败');
+}
+
 async function snapshotTree(root, opts = {}) {
-  const ctx = await resolveGitRoot(root, opts);
+  const startedAt = Date.now();
+  const ctx = await resolveGitRoot(root, { ...opts, snapshot: true });
   if (!ctx.isGit) throw fault(400, '不是 git 仓库，git init 后才能快照');
-  const { realRoot, gitTop, prefix } = ctx;
+  return writeSnapshotTree(ctx, opts, startedAt);
+}
+
+// 在独立临时索引里把当前工作目录写成 Git tree，保留真实索引的 stat 缓存，绝不改用户索引。
+async function writeSnapshotTree(ctx, opts, startedAt) {
+  const { realRoot, gitTop, prefix, head, realIndex } = ctx;
+  const cacheKey = JSON.stringify([gitTop, prefix, opts.sessionId || '']);
+  const cached = snapshotCache.get(cacheKey);
   const tmpIndex = path.join(os.tmpdir(), `vpsc-code-idx-${process.pid}-${crypto.randomUUID()}`);
-  const gitBase = makeGit(gitTop, opts);
   const git = makeGit(gitTop, { ...opts, indexFile: tmpIndex });
   try {
-    const head = await gitBase(['rev-parse', '--verify', 'HEAD']).then((b) => b.toString('utf8').trim(), () => '');
-    const indexPathRaw = await gitBase(['rev-parse', '--git-path', 'index']).then((b) => b.toString('utf8').trim(), () => '');
-    const realIndex = indexPathRaw ? path.resolve(gitTop, indexPathRaw) : '';
-    const idxStat = realIndex ? await fsp.stat(realIndex).catch(() => null) : null;
-    let copiedIndex = false;
+    const idxStat = await fsp.stat(realIndex).catch((err) => { if (err.code !== 'ENOENT') throw err; });
+    if (idxStat && !idxStat.isFile()) throw fault(500, 'Git 索引不是普通文件');
+    let indexKey = head;
     if (idxStat?.isFile()) {
       await fsp.copyFile(realIndex, tmpIndex);
       await fsp.utimes(tmpIndex, idxStat.atime, idxStat.mtime).catch(() => { /* 保留原索引时间戳以维持 Git racily-clean 校验 */ });
-      copiedIndex = true;
+      // 比整个索引，包含当前会话子目录之外的暂存改动；只看 HEAD 或索引 mtime 都不够。
+      indexKey = crypto.createHash('sha256').update(await fsp.readFile(tmpIndex)).digest('hex');
+    } else {
+      await git(['read-tree', head || '--empty']);
     }
-    if (!copiedIndex) {
-      const base = head || await emptyTreeHash(git);
-      await git(['read-tree', base]);
-    }
-    const scopeTarget = prefix || '.';
-    const stageRaw = (await git(['ls-files', '--stage', '-z', '--', scopeTarget])).toString('utf8').split('\0').filter(Boolean);
-    const trackedMode = new Map();
-    for (const row of stageRaw) {
-      const tab = row.indexOf('\t');
-      if (tab < 0) continue;
-      const mode = row.slice(0, tab).split(' ')[0];
-      const name = row.slice(tab + 1);
-      if (name) trackedMode.set(name, mode);
-    }
-    const tracked = [...trackedMode.keys()];
-    const deps = sandbox.DEP_DIRS.filter((d) => {
-      const fullDep = prefix ? prefix + '/' + d : d;
-      return !tracked.some((f) => f === fullDep || f.startsWith(fullDep + '/'));
-    });
-    const pathArgs = ['--', scopeTarget, ...deps.map((d) => ':(top,exclude,literal)' + (prefix ? prefix + '/' + d : d))];
-    const rawChanged = (await git(['ls-files', '--modified', '--deleted', '--others', '--exclude-standard', '-z', ...pathArgs]))
-      .toString('utf8').split('\0').filter(Boolean);
-    const candidateSet = new Set(rawChanged);
+    const paths = await snapshotPaths(git, prefix);
+    const { trackedMode, candidates: candidateSet, oidLength } = paths;
+    const clean = await checkRawFiles(git, gitTop, paths, cached?.indexKey === indexKey ? cached.clean : null, startedAt, opts.signal);
 
-    // 核对受 core.autocrlf / .gitattributes / LFS 过滤器影响的已跟踪文件，确保索引中存的是工作区原始字节
-    if (tracked.length) {
-      const eolRaw = (await git(['ls-files', '--eol', '-z', '--', scopeTarget])).toString('utf8').split('\0').filter(Boolean);
-      for (const row of eolRaw) {
-        const tab = row.indexOf('\t');
-        if (tab < 0) continue;
-        const meta = row.slice(0, tab);
-        const name = row.slice(tab + 1);
-        const m = /i\/(\S+)\s+w\/(\S+)/.exec(meta);
-        if (m && m[2] !== 'none' && m[1] !== m[2]) {
-          candidateSet.add(name);
-        }
-      }
-      const attrTokens = (await git(
-        ['check-attr', '--stdin', '-z', 'filter', 'ident', 'working-tree-encoding'],
-        Buffer.from(tracked.join('\0') + '\0'),
-      )).toString('utf8').split('\0');
-      for (let i = 0; i + 2 < attrTokens.length; i += 3) {
-        const name = attrTokens[i];
-        const val = attrTokens[i + 2];
-        if (name && val && val !== 'unspecified' && val !== 'unset') {
-          candidateSet.add(name);
-        }
-      }
-    }
-
-    const deletedRepoNames = [];
-    const fileEntries = [];
-    const indexInfoLines = [];
-    for (const repoName of candidateSet) {
-      if (!repoName || repoName.endsWith('/')) continue;
+    const deleted = [], entries = [];
+    const candidates = await runPool([...candidateSet], 8, async (repoName) => {
+      opts.signal?.throwIfAborted();
+      if (!repoName || repoName.endsWith('/')) return;
       const localName = fromRepoRel(repoName, prefix);
-      if (!localName) continue;
+      if (!localName) return;
       let valid;
-      try { valid = safeRelPath(localName); } catch { continue; }
+      try { valid = safeRelPath(localName); } catch { return; }
       const full = path.resolve(realRoot, valid);
       const st = await lstatStrict(full); // 只有 ENOENT 才算不存在；EBUSY 等读盘错误整次快照失败
-      // platform.inside 会取真实路径（含父目录）；取不到（不是 ENOENT）直接抛错，整次快照失败，不跳过这个文件。
-      // 软链接只核对所在目录：链接本身悬空时 platform.inside 会报「路径链接无效」，不能让一个悬空链接拍不了整个快照
-      const isLink = Boolean(st && st.isSymbolicLink());
-      if (!platform.inside(isLink ? path.dirname(full) : full, realRoot)) continue;
+      // 每次都核对真实路径。悬空链接只核对所在目录，仍然跳过无效目标。
+      const isLink = st?.isSymbolicLink();
+      if (!platform.inside(isLink ? path.dirname(full) : full, realRoot)) return;
       const repoRel = toRepoRel(valid, prefix);
-      if (!st) {
-        if (trackedMode.has(repoRel)) deletedRepoNames.push(repoRel);
-        continue;
-      }
-      if (isLink) {
-        const real = await realNativeAsync(full).catch(() => null); // 悬空链接取不到真实路径：照旧跳过
-        if (!real || !platform.inside(real, realRoot)) continue;
-        const linkTarget = await fsp.readlink(full);
-        const oid = (await git(['hash-object', '-w', '--stdin'], Buffer.from(linkTarget, 'utf8'))).toString('utf8').trim();
-        if (SHA_RE.test(oid)) indexInfoLines.push(`120000 ${oid}\t${repoRel}`);
-        continue;
-      }
-      if (!st.isFile()) continue;
-      const mode = process.platform === 'win32'
+      if (!st) return trackedMode.has(repoRel) ? { deleted: repoRel } : null;
+      if (!st.isFile() && !isLink) return;
+      const mode = isLink ? '120000' : process.platform === 'win32'
         ? (trackedMode.get(repoRel) === '100755' ? '100755' : '100644')
         : ((st.mode & 0o111) ? '100755' : '100644');
-      fileEntries.push({ repoRel, mode });
-    }
-
-    // 用 hash-object --no-filters 绕过一切 autocrlf / .gitattributes / LFS 过滤器写入原始字节
-    const batchable = [];
-    const special = [];
-    for (const entry of fileEntries) {
-      if (/["\r\n\\]/.test(entry.repoRel)) special.push(entry);
-      else batchable.push(entry);
-    }
-    const BATCH = 500;
-    for (let i = 0; i < batchable.length; i += BATCH) {
-      const slice = batchable.slice(i, i + BATCH);
-      const out = (await git(
-        ['hash-object', '--no-filters', '-w', '--stdin-paths'],
-        Buffer.from(slice.map((e) => e.repoRel).join('\n') + '\n', 'utf8'),
-      )).toString('utf8').trim().split(/\r?\n/);
-      for (let j = 0; j < slice.length; j++) {
-        const oid = (out[j] || '').trim();
-        if (SHA_RE.test(oid)) indexInfoLines.push(`${slice[j].mode} ${oid}\t${slice[j].repoRel}`);
+      const entry = { ...snapshotStat(st, startedAt), repoRel, mode };
+      if (isLink) {
+        const real = await realNativeAsync(full).catch(() => null);
+        if (!real || !platform.inside(real, realRoot)) return;
+        entry.linkTarget = await fsp.readlink(full);
       }
+      return entry;
+    });
+    const wanted = new Map(), recheck = [];
+    let needsGitHash = false;
+    for (const entry of candidates) {
+      if (!entry) continue;
+      if (entry.deleted) { deleted.push(entry.deleted); continue; }
+      const old = cached?.files.get(entry.repoRel);
+      if (sameSnapshotFile(old, entry) && old.linkTarget === entry.linkTarget) {
+        entry.oid = old.oid;
+        wanted.set(old.oid, 'blob');
+      } else if (!needsGitHash && recheck.length < 32 && old?.mode === entry.mode && entry.mode !== '120000'
+          && trackedMode.has(entry.repoRel) && old.size === entry.size && old.mtimeMs === entry.mtimeMs && entry.size <= 256 * 1024) {
+        recheck.push({ entry, oid: old.oid });
+      } else needsGitHash = true;
+      entries.push(entry);
     }
-    for (const entry of special) {
-      const oid = (await git(['hash-object', '--no-filters', '-w', '--', entry.repoRel])).toString('utf8').trim();
-      if (SHA_RE.test(oid)) indexInfoLines.push(`${entry.mode} ${oid}\t${entry.repoRel}`);
+    // 刚检出的 CRLF 文件可能每轮都与索引不同。保护期内要重算原始字节，再批量确认对象还在。
+    // 只剩少量小文件时才值得省一次 hash-object，文件多或本来就得写入时交给 Git 批处理。
+    if (!needsGitHash && recheck.length) {
+      await runPool(recheck, 8, async ({ entry, oid }) => {
+        const bytes = await fsp.readFile(path.resolve(gitTop, entry.repoRel), { signal: opts.signal });
+        if (hashBlobBuffer(bytes, hashAlgoFromSha(oid)) === oid) {
+          entry.oid = oid;
+          wanted.set(oid, 'blob');
+        }
+      });
     }
 
-    if (deletedRepoNames.length) {
-      await git(['update-index', '--force-remove', '-z', '--stdin'], Buffer.from(deletedRepoNames.join('\0') + '\0'));
+    // 只有临时索引的输入完全相同，才连 update-index / write-tree 也一起省掉。
+    const sameTree = cached && cached.indexKey === indexKey && cached.files.size === entries.length
+      && entries.every((e) => e.oid) && deleted.length === cached.deleted.length && deleted.every((d, i) => d === cached.deleted[i]);
+    if (sameTree) wanted.set(cached.tree, 'tree');
+    const found = await checkSnapshotObjects(git, wanted);
+    if (sameTree && found.size === wanted.size) {
+      cached.clean = clean;
+      // 已经按字节重算过的文件也记下这次检查时间，否则刚检出的文件会一直重复读盘。
+      for (const { entry } of recheck) cached.files.set(entry.repoRel, entry);
+      return { tree: cached.tree, head, gitTop, prefix };
     }
-    if (indexInfoLines.length) {
-      await git(['update-index', '-z', '--index-info'], Buffer.from(indexInfoLines.join('\0') + '\0'));
-    }
+    for (const entry of entries) if (!found.has(entry.oid)) delete entry.oid;
+    await hashSnapshotFiles(git, entries);
+
+    // --index-info 的零模式表示删除，删除排在增加之前，文件与目录互换也只需一个进程。
+    const lines = deleted.map((name) => `0 ${'0'.repeat(oidLength)}\t${name}`);
+    for (const entry of entries) lines.push(`${entry.mode} ${entry.oid}\t${entry.repoRel}`);
+    if (lines.length) await git(['update-index', '-z', '--index-info'], Buffer.from(lines.join('\0') + '\0'));
     const tree = (await git(['write-tree'])).toString('utf8').trim();
+    if (!SHA_RE.test(tree)) throw fault(500, 'Git 写入快照树失败');
+    cacheSnapshot(cacheKey, { tree, indexKey, deleted, clean, files: new Map(entries.map((e) => [e.repoRel, e])) });
     return { tree, head, gitTop, prefix };
   } finally {
     await fsp.rm(tmpIndex, { force: true }).catch(() => { /* 临时索引已清理 */ });
@@ -531,12 +702,15 @@ async function takeSnapshot(root, sessionId, tag, opts = {}) {
     return takeSnapshotOnce(root, sessionId, tag, { ...opts, timeout: SNAP_RETRY_TIMEOUT });
   }
 }
-async function takeSnapshotOnce(root, sessionId, tag, { parentCommit, message, verifyPaths, bin = 'git', env, onGitSpawn, timeout } = {}) {
+async function takeSnapshotOnce(root, sessionId, tag, opts) {
+  const startedAt = Date.now();
+  const { parentCommit, message, verifyPaths, withBase, step } = opts;
   if (!SESSION_ID_RE.test(sessionId) || !TAG_RE.test(tag)) throw fault(400, '快照标识无效');
-  const ctx = await resolveGitRoot(root, { bin, env, onGitSpawn, timeout });
+  const ctx = await resolveGitRoot(root, { ...opts, snapshot: true });
   if (!ctx.isGit) {
-    return { isGit: false, ref: null, commit: null, tree: null };
+    return { isGit: false, ref: null, commit: null, tree: null, ...(ctx.gitWarning && { gitWarning: ctx.gitWarning }) };
   }
+  step?.(withBase ? '拍基线和轮前快照' : '拍轮前快照');
   if (Array.isArray(verifyPaths)) {
     // 存底前核对计划内文件：父目录必须是项目内的真实目录，文件读得到（读不了直接失败，不当作不存在）
     const dirCache = new Map();
@@ -549,16 +723,24 @@ async function takeSnapshotOnce(root, sessionId, tag, { parentCommit, message, v
       if (pCheck.parentsExist) await lstatStrict(path.resolve(ctx.realRoot, valid));
     }
   }
-  const { tree, head } = await snapshotTree(root, { bin, env, onGitSpawn, timeout });
-  const git = makeGit(ctx.gitTop, { bin, env, onGitSpawn, timeout });
-  const parent = parentCommit && SHA_RE.test(parentCommit) ? parentCommit : (head && SHA_RE.test(head) ? head : '');
-  const commitArgs = ['-c', 'user.name=vpsc-code', '-c', 'user.email=code@vpsc.local', 'commit-tree', tree];
-  if (parent) commitArgs.push('-p', parent);
-  commitArgs.push('-m', String(message || tag));
-  const commit = (await git(commitArgs)).toString('utf8').trim();
+  const { tree, head } = await writeSnapshotTree(ctx, { ...opts, sessionId }, startedAt);
+  const git = makeGit(ctx.gitTop, opts);
+  const commitTree = async (parent, msg) => {
+    const args = ['-c', 'user.name=vpsc-code', '-c', 'user.email=code@vpsc.local', 'commit-tree', tree];
+    if (parent) args.push('-p', parent);
+    const oid = (await git([...args, '-m', msg])).toString('utf8').trim();
+    if (!SHA_RE.test(oid)) throw fault(500, 'Git 创建快照提交失败');
+    return oid;
+  };
+  // 第一条消息直接开会话时，两份快照同一棵树。保留原来的提交链，两个引用一起更新。
+  const baseCommit = withBase ? await commitTree(head, 'session base') : '';
+  const commit = await commitTree(SHA_RE.test(parentCommit || '') ? parentCommit : baseCommit || head, String(message || tag));
   const ref = CODE_REF_PREFIX + sessionId + '/' + tag;
-  await git(['update-ref', '--no-deref', ref, commit]);
-  return { isGit: true, ref, commit, tree };
+  if (withBase) {
+    const baseRef = CODE_REF_PREFIX + sessionId + '/base';
+    await git(['update-ref', '--no-deref', '--stdin'], Buffer.from(`update ${baseRef} ${baseCommit}\nupdate ${ref} ${commit}\n`));
+  } else await git(['update-ref', '--no-deref', ref, commit]);
+  return { isGit: true, ref, commit, tree, ...(baseCommit && { baseCommit }) };
 }
 
 async function promoteUndoRef(root, sessionId, tempTag, commitSha, opts = {}) {
@@ -778,7 +960,9 @@ async function readSubdirWorkView(ctx, { bin = 'git', env, redact = redactStyle,
 async function readSessionView(root, session, { scope = 'session', turn, bin = 'git', env, redact = redactStyle, sensitive = () => false } = {}) {
   if (!['session', 'turn', 'work'].includes(scope)) throw fault(400, '查看范围无效，支持 session / turn / work');
   const realRoot = resolveRealRoot(root);
-  const ctx = await resolveGitRoot(realRoot, { bin, env });
+  const startedAt = Date.now();
+  const ctx = await resolveGitRoot(realRoot, { bin, env, snapshot: scope !== 'work' });
+  const current = () => writeSnapshotTree(ctx, { bin, env, sessionId: session?.id }, startedAt);
   const turnNum = scope === 'turn' ? Number(turn) : null;
   if (scope === 'turn' && (!Number.isInteger(turnNum) || turnNum < 1)) {
     throw fault(400, '请提供有效的轮次编号');
@@ -810,10 +994,10 @@ async function readSessionView(root, session, { scope = 'session', turn, bin = '
   }
   const git = makeGit(ctx.gitTop, { bin, env });
   if (scope === 'session') {
-    const { tree: liveTree } = await snapshotTree(realRoot, { bin, env });
+    const { tree: liveTree } = await current();
     const base = session?.baseCommit && SHA_RE.test(session.baseCommit)
       ? session.baseCommit
-      : (await git(['rev-parse', '--verify', 'HEAD']).then((b) => b.toString('utf8').trim(), () => '') || await emptyTreeHash(git));
+      : ctx.head || await emptyTreeHash(git);
     const diff = await diffBetween(realRoot, base, liveTree, { bin, env, redact, sensitive });
     return { scope: 'session', isGit: true, canRevert: true, ...diff, commits: [] };
   }
@@ -822,7 +1006,7 @@ async function readSessionView(root, session, { scope = 'session', turn, bin = '
   }
   const target = turnObj.endCommit && SHA_RE.test(turnObj.endCommit)
     ? turnObj.endCommit
-    : (await snapshotTree(realRoot, { bin, env })).tree;
+    : (await current()).tree;
   const diff = await diffBetween(realRoot, turnObj.startCommit, target, { bin, env, redact, sensitive });
   return { scope: 'turn', turn: turnNum, isGit: true, canRevert: true, ...diff, commits: [] };
 }
@@ -1083,7 +1267,7 @@ async function revertTurn(root, session, turnN, { bin = 'git', env } = {}) {
   if (!files.length) return { ok: true, turn: n, files: [] };
 
   // 整树 diff 后按集合取交集（不把几千个文件路径放进命令行 argv，绕开 Windows 32K 命令行上限）
-  const { tree: liveTree } = await snapshotTree(root, { bin, env });
+  const { tree: liveTree } = await snapshotTree(root, { bin, env, sessionId: session?.id });
   const filePathSet = new Set(files.map((f) => f.path));
   const afterHeader = await git([
     '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
@@ -1237,7 +1421,7 @@ async function revertFile(root, session, rawPath, { turn, bin = 'git', env } = {
     if (!allowed.has(rel)) {
       throw fault(403, `文件 ${rel} 不在第 ${n} 轮改动范围内，不能撤销`);
     }
-    const { tree: liveTree } = await snapshotTree(root, { bin, env });
+    const { tree: liveTree } = await snapshotTree(root, { bin, env, sessionId: session?.id });
     const pair = await findRenamePair(ctx, git, session, rel, { turnObj: t, liveTree, allowed });
     const targetPaths = pair ? [pair.from, pair.to] : [rel];
     for (const p of targetPaths) {
@@ -1309,7 +1493,7 @@ async function revertFile(root, session, rawPath, { turn, bin = 'git', env } = {
   if (!targetCommit || !SHA_RE.test(targetCommit)) {
     throw fault(409, '缺少该范围的基线快照');
   }
-  const { tree: liveTree } = await snapshotTree(root, { bin, env });
+  const { tree: liveTree } = await snapshotTree(root, { bin, env, sessionId: session?.id });
   const pair = await findRenamePair(ctx, git, session, rel, { liveTree, allowed });
   if (pair) {
     const targetPaths = [pair.from, pair.to];

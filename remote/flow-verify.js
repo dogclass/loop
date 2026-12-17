@@ -308,29 +308,71 @@ function baseResult(r) {
   const { parsed, fails } = tapList(r);
   return { code: r.code, fails, parsed, at: r.at };
 }
+const AUTO_BASE_MS = 3 * 60e3;
+const BASE_SKIPPED = '起点验收超时，已跳过，以轮末验收为准';
+// 取消等待中的单不能中止别人的验收，也不必等它跑完才收掉自己的副本。
+async function waitBase(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) throw Error('已取消');
+  let abort;
+  const stopped = new Promise((_, reject) => {
+    abort = () => reject(Error('已取消'));
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([promise, stopped]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
 function baseCache(now = Date.now) {
   const entries = new Map(), pending = new Map();
-  return async function get(parts, run, validate) {
+  return async function get(parts, run, opts = {}) {
     const [repo, commit, cmd, lock] = parts;
+    const { spec, signal, validate, onStart, onSkip } = opts;
+    const auto = spec?.verifySource === 'auto';
+    const timeout = auto ? Math.min(AUTO_BASE_MS, spec.timeouts.verifyMs) : spec?.timeouts.verifyMs;
     const key = JSON.stringify([repo, commit, cmd, [...(lock || [])].sort()]);
+    // 完整的结果可以共用，进行中的验收要按时限隔开，自动检查不能排在十分钟的手写命令后面。
+    const running = JSON.stringify([key, timeout]);
     for (const [k, v] of entries) if (now() - v.at >= 6 * 3600e3) entries.delete(k);
+    if (signal?.aborted) throw Error('已取消');
     if (entries.has(key)) return entries.get(key);
-    if (pending.has(key)) {
-      try { return await pending.get(key); }
-      catch (e) {
-        if (e.message !== '已取消') throw e;
-        return get(parts, run, validate);
+    const shared = pending.get(running);
+    const current = shared || { listeners: new Set() };
+    try {
+      // 只在命令真正启动后计时。共用同一份检查的单也能看到进度，命中历史缓存则不显示。
+      if (onStart) {
+        if (current.startedAt != null) onStart(current.startedAt);
+        else current.listeners.add(onStart);
       }
-    }
-    const result = Promise.resolve().then(run).then(r => {
-      if (r.timedOut) throw Error('起点验收超时');
-      const value = baseResult({ ...r, at: now() });
-      if (validate) validate(value);
-      entries.set(key, value);
-      return value;
-    }).finally(() => pending.delete(key));
-    pending.set(key, result);
-    return result;
+      if (shared) return await waitBase(shared.result, signal);
+      const started = () => {
+        current.startedAt = now();
+        for (const notify of current.listeners) notify(current.startedAt);
+        current.listeners.clear();
+      };
+      current.result = Promise.resolve().then(() => {
+        signal?.throwIfAborted();
+        return run(timeout, started);
+      }).then(r => {
+        signal?.throwIfAborted();
+        if (r.timedOut) throw Error('起点验收超时');
+        const value = baseResult({ ...r, at: now() });
+        validate?.(value);
+        entries.set(key, value);
+        return value;
+      }).catch(e => {
+        // throwIfAborted 也可能直接抛出取消原因（字符串）。共享的调用方据此接手。
+        if (signal?.aborted) throw Error('已取消');
+        throw e;
+      }).finally(() => pending.delete(running));
+      pending.set(running, current);
+      return await current.result;
+    } catch (e) {
+      if (signal?.aborted) throw Error('已取消');
+      if (shared && e?.message === '已取消') return get(parts, run, opts);
+      if (!auto || e?.message !== '起点验收超时') throw e;
+      onSkip?.(BASE_SKIPPED);
+      return undefined;
+    } finally { current.listeners.delete(onStart); }
   };
 }
 

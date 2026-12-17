@@ -308,6 +308,72 @@ test('节点会话一轮收发、流式事件去重、任务清单、/context �
   assert.equal(stoppedDetail.turns[1].status, 'stopped');
 });
 
+test('执行机轮前拍快照累积已等时间，停止后迟到的活动不再点亮桌面运行状态', async (t) => {
+  const h = setupControlPlane(t);
+  t.after(() => h.cleanup());
+  await h.registerNode('worker');
+  const [, start] = await h.post('/flow/code/session', {
+    action: 'send', env: 'node:worker', project: 'demo', executor: 'claude', text: '看一看',
+  });
+  const { id } = start;
+  const turn = { kind: 'code', sessionId: id, turnN: 1, seq: 1 };
+  await h.nodePost('worker', 'poll', { running: [] });
+  h.advance(7500);
+  await h.nodePost('worker', 'events', { ...turn, items: [
+    { evSeq: 1, at: h.clock(), op: 'activity', state: 'starting', label: '拍基线和轮前快照' },
+  ] });
+  const [, live] = await h.get('/flow/code/session', { id });
+  assert.equal(live.activity.label, '拍基线和轮前快照');
+  assert.equal(live.activity.startedAt, start.activity.startedAt);
+  const [, ack] = await h.post('/flow/code/session', { action: 'stop', id });
+  assert.equal(ack.running, false);
+  assert.equal(ack.status, 'stopped');
+  await h.nodePost('worker', 'events', { ...turn, items: [
+    { evSeq: 2, at: h.clock(), op: 'activity', state: 'thinking', label: '思考中' },
+  ] });
+  const [, stopped] = await h.get('/flow/code/session', { id });
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.activity, null);
+  const poll = await h.nodePost('worker', 'poll', { running: [], codeRunning: [{ sessionId: id, turnN: 1, seq: 1 }] });
+  assert.equal((poll.codeTurns || []).length, 0);
+  assert.equal(poll.codeCancel[0].sessionId, id);
+  await h.nodePost('worker', 'result', { ...turn, status: 'stopped', changedFiles: [] });
+});
+
+test('停止等待领取的轮次后立即重发，等旧轮落盘再下发，不把新消息暂停在草稿箱', async t => {
+  let release;
+  const settling = new Promise(resolve => { release = resolve; });
+  const h = setupControlPlane(t, { usage: { record: () => settling } });
+  t.after(() => h.cleanup());
+  await h.registerNode('worker');
+  const p = '/flow/code/session';
+  const [, { id }] = await h.post(p, {
+    action: 'send', env: 'node:worker', project: 'demo', executor: 'claude', text: '取消这轮',
+  });
+  await h.nodePost('worker', 'poll', { running: [] });
+  const [, stopped] = await h.post(p, { action: 'stop', id });
+  assert.equal(stopped.running, false);
+  const sending = h.post(p, { action: 'send', id, text: '重新开始' });
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  const [status, next] = await sending;
+  assert.equal(status, 200, next.error);
+  assert.equal(next.queueHold, false);
+  assert.equal(next.queue.length, 0);
+  const poll = await h.nodePost('worker', 'poll', { running: [] });
+  assert.equal(poll.codeTurns[0].turnN, 2);
+  assert.equal(poll.codeTurns[0].prompt, '重新开始');
+
+  // 节点收到任务后停在快照阶段，取消回执丢失也不能把「已停止」改成「断开」。
+  await h.nodePost('worker', 'poll', { running: [], codeRunning: [{ sessionId: id, turnN: 2, seq: 2 }] });
+  await h.post(p, { action: 'stop', id });
+  h.advance(95000);
+  await h.nodes.tick();
+  const [, done] = await h.get(p, { id });
+  assert.equal(done.status, 'stopped');
+  assert.equal(done.turns.at(-1).status, 'stopped');
+});
+
 test('节点掉线标节点断开保留历史不重放；重连后 sid 仍在续接、上下文已丢回明确提示', async (t) => {
   const h = setupControlPlane(t);
   t.after(() => h.cleanup());

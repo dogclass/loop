@@ -289,7 +289,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     if (lock) lock.running = true;
     const job = { id: c?.id, executor: 'claude', account: requested || (c && getCfg?.().chatAutoSwitch === false ? c.slot : ''), model };
     try {
-      const r = accounts && await accounts.select(job, { claim: true, current: c?.slot, keep: Boolean(c) });
+      const r = accounts && await accounts.select(job, { claim: true, current: c?.slot, keep: Boolean(c), stale: require('./flow-acct-cost.js').INTERACTIVE_STALE_MS });
       if (r && !r.slot) throw new Error(r.reason);
       const slot = r?.slot || c?.slot || requested || 'default';
       checkSlot(slot);

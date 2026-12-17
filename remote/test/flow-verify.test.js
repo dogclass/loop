@@ -254,6 +254,60 @@ test('一起等起点的单，前一单取消后仍能自己验收', async () =>
   assert.equal((await waiting).code,0);
 });
 
+test('复制验收副本时中止也只取消本单，等待同一起点的另一单接手验收', { timeout: 5000 }, async () => {
+  const cache = exam.baseCache(), key = ['repo', 'tree', 'npm test', []];
+  const ctrl = new AbortController();
+  const first = cache(key, async () => {
+    await new Promise(resolve => ctrl.signal.addEventListener('abort', resolve, { once: true }));
+    ctrl.signal.throwIfAborted();
+  }, { signal: ctrl.signal });
+  const second = cache(key, () => receipt('通过', 0));
+  await Promise.resolve();
+  ctrl.abort('用户取消');
+  await assert.rejects(first, /已取消/);
+  assert.equal((await second).code, 0);
+});
+
+test('同一起点共用命令的实际开始时间，复制时还不计时，复用结果时不显示开跑', async () => {
+  let now = 100, finish;
+  const cache = exam.baseCache(() => now), times = [], key = ['repo', 'tree', 'npm test', []];
+  const opts = { onStart: at => times.push(at) };
+  const first = cache(key, (timeout, started) => {
+    now = 200;
+    started();
+    return new Promise(resolve => { finish = resolve; });
+  }, opts);
+  const share = () => cache(key, () => assert.fail('重复开跑'), { onStart: at => times.push(at) });
+  const second = share();
+  assert.deepEqual(times, []);
+  await Promise.resolve();
+  now = 300;
+  const third = share();
+  finish(receipt('通过', 0));
+  await Promise.all([first, second, third]);
+  await share();
+  assert.deepEqual(times, [200, 200, 200]);
+});
+
+test('共用起点时等待者可单独中止，自动验收不会被手写长命令拖住', { timeout: 5000 }, async () => {
+  const cache = exam.baseCache(), key = ['repo', 'tree', 'npm test', []];
+  const spec = { timeouts: { verifyMs: 600000 } };
+  let release;
+  const running = cache(key, () => new Promise(resolve => { release = resolve; }), { spec });
+  const ctrl = new AbortController();
+  const stopped = cache(key, () => assert.fail('不该重复启动'), { spec, signal: ctrl.signal });
+  ctrl.abort();
+  await assert.rejects(stopped, /已取消/);
+  const notes = [];
+  const start = timeout => { assert.equal(timeout, 180000); return { timedOut: true }; };
+  const auto = { spec: { ...spec, verifySource: 'auto' }, onSkip: msg => notes.push(msg) };
+  assert.equal(await cache(key, start, auto), undefined);
+  assert.deepEqual(notes, ['起点验收超时，已跳过，以轮末验收为准']);
+  release(receipt('通过', 0));
+  assert.equal((await running).code, 0);
+  assert.equal((await cache(key, () => assert.fail('可复用完整结果'), auto)).code, 0);
+});
+
 test('同名失败多出一份也打回；新挂最多列 25 条，长名单不能挤掉锁定测试', async () => {
   const old = receipt(tap('not ok - 同名')), base = exam.baseResult(old);
   const duplicate = await exam.judgeRound(base,receipt(tap('not ok - 同名','not ok - 同名')),[]);

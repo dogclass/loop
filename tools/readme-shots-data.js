@@ -61,6 +61,32 @@ const P = [
   ]]]),
 ];
 const PATCH = P.map((p) => p.text).join('\n') + '\n';
+// 在跑的那单（j-r4）到这一刻已经改出来的部分：右边改动区边跑边看
+const LIVE = [
+  filePatch('src/lib/validate.js', 'A', [[0, 1, [
+    "+'use strict';",
+    '+// 创建待办的入参校验：title 必填，去掉首尾空格后 1–200 字',
+    '+function checkTodo(body) {',
+    "+  const title = typeof body?.title === 'string' ? body.title.trim() : '';",
+    "+  if (!title) return 'title 不能为空';",
+    "+  if (title.length > 200) return 'title 最多 200 字';",
+    '+  return null;',
+    '+}',
+    '+',
+    '+module.exports = { checkTodo };',
+  ]]]),
+  filePatch('src/routes/todos.js', 'M', [[1, 1, [
+    " const { paginate } = require('../lib/paginate');",
+    "+const { checkTodo } = require('../lib/validate');",
+    ' ',
+  ]], [22, 23, [
+    " router.post('/todos', async (req, res) => {",
+    '+  const bad = checkTodo(req.body);',
+    '+  if (bad) return res.status(400).json({ error: bad });',
+    '   const item = await db.todos.create(req.body);',
+  ]]]),
+];
+const LIVE_PATCH = LIVE.map((p) => p.text).join('\n') + '\n';
 const FILES = P.map((p) => p.file);
 const SHA = 'c0ffee'.padEnd(64, '7');
 // 一条逐行批注（存在浏览器本机 vpsc.flNotes.<单号>，flow.js 读）：挂在「size 写死上限」那行
@@ -90,8 +116,8 @@ function detail(id) {
     log: LOG[id] || '[13:20:01] 读取 src/routes/todos.js\n[13:24:40] 编辑 src/routes/todos.js\n[13:28:00] 验收通过',
     answer: live ? '' : id === 'j-a2' ? '加好了分页。`GET /todos?page=2&size=20` 返回 `{ items, total, page, size }`，size 最大 100。\n\n切页逻辑单独放在 `src/lib/paginate.js`，补了两条测试，`npm test` 14 条全过。' : '改好了，`npm test` 全过。',
     verify: 'npm test', verifyResult: live ? null : { code: 0, out: '14 passing' }, review: null, error: '', patchError: '', previewCut: false,
-    fileList: id === 'j-a2' ? FILES : live ? [] : [{ path: 'src/routes/todos.js', st: 'M', add: 6, del: 2, bin: false }],
-    patch: id === 'j-a2' ? PATCH : '', sha256: id === 'j-a2' ? SHA : '', tok: { in: live ? 21300 : 48210, out: live ? 2100 : 6120, cached: 120000 }, cost: live ? 0.12 : 0.41,
+    fileList: id === 'j-a2' ? FILES : id === 'j-r4' ? LIVE.map((p) => p.file) : live ? [] : [{ path: 'src/routes/todos.js', st: 'M', add: 6, del: 2, bin: false }],
+    patch: id === 'j-a2' ? PATCH : id === 'j-r4' ? LIVE_PATCH : '', sha256: id === 'j-a2' ? SHA : '', tok: { in: live ? 21300 : 48210, out: live ? 2100 : 6120, cached: 120000 }, cost: live ? 0.12 : 0.41,
     pick: { auto: true, why: '中档：改接口 + 测试' }, git: true, root: CWD, sid: '', revertFile: j.status === 'applied',
   };
 }
@@ -144,7 +170,7 @@ function codeSession() {
   return { msgs, turns };
 }
 const CODE = codeSession();
-const SESS = { id: 's1', title: '重构错误处理中间件', executor: 'claude', env: 'local', cwd: CWD, status: 'idle', running: false, pinned: false, upd: ago(15 * M), createdAt: ago(82 * M), hasPendingApproval: false, hasPendingQuestion: false, hasPendingPlan: false, dirMissing: false };
+const SESS = { id: 'cs-demo-errmw', title: '重构错误处理中间件', executor: 'claude', env: 'local', cwd: CWD, status: 'idle', running: false, pinned: false, upd: ago(15 * M), createdAt: ago(82 * M), hasPendingApproval: false, hasPendingQuestion: false, hasPendingPlan: false, dirMissing: false };
 
 // ---------------------------------------------------------------- 本机节点
 const PROJ = [{ id: 'todo-api', label: 'todo-api', path: CWD, verify: ['npm test'] }];
@@ -169,11 +195,35 @@ const TOOLS = { accounts: { claude: ['default'], codex: ['default'], agy: [] }, 
   { key: 'skill:changelog', kind: 'skill', name: 'changelog', dirName: 'changelog', cells: { claude: cell('have'), codex: cell('can'), agy: cell('na') } },
   { key: 'skill:test-first', kind: 'skill', name: 'test-first', dirName: 'test-first', cells: { claude: cell('have', { conflict: true }), codex: cell('have', { conflict: true }), agy: cell('can') } },
 ] };
-const CATALOG = { notice: '', items: [
-  { id: 'context7', name: 'context7', title: '查最新的库文档', description: '按版本取官方文档片段，写代码时少编 API', category: '文档', trust: 'official', kind: 'mcp' },
-  { id: 'sentry', name: 'sentry', title: '看线上报错', description: '按项目列最近的错误和堆栈', category: '运维', trust: 'official', kind: 'mcp' },
-  { id: 'sqlite', name: 'sqlite', title: '本机 SQLite', description: '查表结构、跑只读查询', category: '数据', trust: 'community', kind: 'mcp' },
-] };
+// 目录（⑥b 新版：带 taxonomy 才出左侧分类和「按场景找」；形状照 remote/tools-directory.js 的 listing()）
+// 不填 repo：图标用首字，截图时不去连 GitHub 取头像
+const { taxonomy: TAX } = require('../remote/tools-taxonomy.js');
+const ce = (id, title, description, kind, cats, channel, x = {}) => ({ id, name: id, title, description, kind, cat: cats[0], cats, channel, trust: channel === 'official' ? 'official' : 'community',
+  status: 'listed', flags: [], setup: {}, scope: 'public', scores: { default: x.s || 50 }, category: TAX.find((t) => t.id === cats[0]).name, ...x });
+const CAT_ITEMS = [
+  ce('github', 'GitHub 仓库与 PR', '查 issue、开 PR、看 CI 结果', 'mcp', ['dev'], 'official', { transport: 'http', s: 98, top: 1, setup: { needsLogin: true } }),
+  ce('context7', '查最新的库文档', '按版本取官方文档片段，写代码时少编 API', 'mcp', ['dev', 'search'], 'popular', { s: 95, top: 1 }),
+  ce('playwright', '操作浏览器', '打开网页、点按钮、截图，测前端很顺手', 'mcp', ['web', 'dev'], 'official', { s: 93, top: 1 }),
+  ce('frontend-design', '前端设计', '做页面时按一套设计规范出稿，少一点模板味', 'skill', ['design', 'dev'], 'official', { s: 88, top: 1 }),
+  ce('test-first', '先写测试', '改代码前先补一条会失败的测试，再动手', 'skill', ['dev', 'method'], 'pro', { s: 80 }),
+  ce('sentry', '看线上报错', '按项目列最近的错误和堆栈', 'mcp', ['cloud', 'dev'], 'official', { transport: 'http', s: 84, top: 1, setup: { needsLogin: true } }),
+  ce('sqlite', '本机 SQLite', '查表结构、跑只读查询', 'mcp', ['data'], 'popular', { s: 70 }),
+  ce('markitdown', '文档转 Markdown', 'PDF、Word、PPT 转成文字再交给 AI', 'mcp', ['docs'], 'official', { s: 86, top: 1 }),
+  ce('changelog', '写更新日志', '按提交记录整理成给人看的更新说明', 'skill', ['write', 'dev'], 'pro', { s: 66 }),
+  ce('figma', '读 Figma 设计稿', '按设计稿的尺寸和颜色写页面', 'mcp', ['design'], 'official', { transport: 'http', s: 82, setup: { needsLogin: true } }),
+];
+function catalog(q) {
+  const side = (e) => e.trust;
+  // 左栏各类的条数照真目录的量级给（只摆了十来条卡片，按卡片数会一排 0，看着像空目录）
+  const N = { dev: [16, 31], web: [9, 18], search: [11, 14], docs: [8, 15], data: [10, 17], work: [12, 9], design: [6, 11], cloud: [14, 12], media: [5, 13], think: [3, 9], write: [4, 12], method: [2, 10], finance: [4, 3], maps: [3, 2], misc: [6, 15] };
+  const split = ([o, c]) => ({ mcp: { official: Math.ceil(o * 0.7), community: Math.ceil(c * 0.6) }, skill: { official: Math.floor(o * 0.3), community: Math.floor(c * 0.4) }, set: { official: 0, community: 0 } });
+  const counts = Object.fromEntries(TAX.map((c) => [c.id, split(N[c.id] || [0, 0])]));
+  const countsAll = split([82, 158]); // 一条能挂几类，「全部」比各类相加少
+  const top = q.get('top') === '1', cats = (q.get('cat') || '').split(',').filter(Boolean), kind = q.get('kind'), sd = q.get('side'), text = (q.get('q') || '').trim().toLowerCase();
+  const items = CAT_ITEMS.filter((e) => (!top || e.top) && (!cats.length || cats.some((c) => e.cats.includes(c))) && (!kind || kind === 'all' || kind === e.kind) && (!sd || sd === side(e))
+    && (!text || [e.id, e.title, e.description].some((v) => v.toLowerCase().includes(text)))).sort((a, b) => b.scores.default - a.scores.default);
+  return { notice: '', items, total: items.length, offset: 0, counts, countsAll, taxonomy: TAX, updatedAt: NOW - 3 * 36e5, scanPending: 0 };
+}
 
 function initial() { return { fresh: true, log: [] }; }
 
@@ -194,8 +244,8 @@ function route(state, method, p, q, body) {
   if (p === '/api/features') return FEATURES;
   if (p === '/api/state') return { edition: 'loop', loggedIn: true, control: 'local', connectionRevision: 1, workDir: '~', tunnel: { state: 'up', ready: true, hasError: false, rtt: 3, hist: [] }, stream: { available: false }, route: {} };
   if (p === '/api/connection') return { tunnelError: '', serverLabel: '本机' };
-  if (p === '/api/update/state') return { enabled: false, current: '1.2.9', available: false, dl: { state: 'idle' }, checkedAt: 0 };
-  if (p === '/api/hello') return { app: 'vps-console', edition: 'loop', version: '1.2.9' };
+  if (p === '/api/update/state') return { enabled: false, current: '1.2.30', available: false, dl: { state: 'idle' }, checkedAt: 0 };
+  if (p === '/api/hello') return { app: 'vps-console', edition: 'loop', version: '1.2.30' };
   if (p === '/api/notify') return {};
   if (p === '/api/agy-flow') return { linked: false };
   if (p === '/api/local-node' && method === 'POST' && body && body.action === 'add-project') {
@@ -207,6 +257,21 @@ function route(state, method, p, q, body) {
     return body.action === 'approve' ? { ok: true } : localNode(state);
   }
   if (p === '/api/local-node') return method === 'POST' && body && body.action === 'gateway' ? { state: 'unconfigured' } : localNode(state);
+  // 需求单看板（board.js 读 list）：示范项目没建需求单
+  if (p === '/api/vps/board/tickets' && method === 'GET') return { list: [] };
+  // 账号列表（形状照 remote/ai.js 的 list()；opencode 回的是自带 Key 的三家，照 ai.js 的 providerCards）
+  if (p === '/api/vps/ai/accounts' && method === 'GET') {
+    const tool = q.get('tool');
+    if (tool === 'opencode') return { providers: [
+      { provider: 'deepseek', loggedIn: true, defaultModel: 'deepseek/deepseek-flash', models: ['deepseek/deepseek-flash'], balance: null },
+      { provider: 'zhipuai', loggedIn: false, defaultModel: 'zhipuai/glm-5.3-flash', models: ['zhipuai/glm-5.3-flash', 'zhipuai/glm-5.3'], balance: null },
+      { provider: 'moonshotai-cn', loggedIn: false, defaultModel: 'moonshotai-cn/kimi-k3', models: ['moonshotai-cn/kimi-k3'], balance: null }] };
+    const on = EXEC.some((e) => e.id === tool);
+    return { tool, installed: on, current: 'default', accounts: on ? [{ slot: 'default', dir: '~', added: ago(30 * 864e5), loggedIn: true, email: null, plan: tool === 'codex' ? 'plus' : null, current: true }] : [] };
+  }
+  // 额度（loop-pages.js 的 wins() 换算）：Codex 回 five_hour / weekly 的已用百分比，Claude 走 /usage 回 utilization
+  if (p === '/api/vps/ai/quota' && method === 'GET') return { at: NOW, data: { plan: 'plus', five_hour: { percent: 22, resetsAt: NOW + 160 * M }, weekly: { percent: 41, resetsAt: NOW + 3 * 864e5 } } };
+  if (p === '/api/vps/usage' && method === 'GET') return { at: NOW, data: { five_hour: { utilization: 18, resets_at: new Date(NOW + 130 * M).toISOString() }, seven_day: { utilization: 35, resets_at: new Date(NOW + 4 * 864e5).toISOString() } } };
   if (flow === null) return undefined;
   if (flow === 'cloud') {
     const cs = state.cloud || (state.cloud = { mode: 'out', posts: [] });
@@ -239,7 +304,7 @@ function route(state, method, p, q, body) {
   switch (flow) {
     case 'status': return { localExec: false, defaultNode: 'local-pc', isolation: { ok: true, nodeOnly: true }, executors: EXEC, retries: 1, chatAuto: true, patrolEnabled: false, cooling: [], verify: {}, jobs };
     case 'job': return detail(q.get('id'));
-    case 'nodes': return { list: [{ name: 'local-pc', online: true, platform: 'win32', version: '1.2.9', lastSeen: ago(10e3), running: jobs.filter((j) => j.status === 'running').length, queued: 0, concurrency: 2, requiresApproval: true, issues: [], executors: [{ id: 'claude' }, { id: 'codex' }], projects: projects(state) }] };
+    case 'nodes': return { list: [{ name: 'local-pc', online: true, platform: 'win32', version: '1.2.30', lastSeen: ago(10e3), running: jobs.filter((j) => j.status === 'running').length, queued: 0, concurrency: 2, requiresApproval: true, issues: [], executors: [{ id: 'claude' }, { id: 'codex' }], projects: projects(state) }] };
     case 'summary': {
       const aw = jobs.filter((j) => j.status === 'awaiting'), live = jobs.filter((j) => j.status === 'running');
       return { needs: aw.map((j) => ({ kind: 'approve', id: j.id, title: j.title, executor: j.executor, why: '等你看改动', at: j.endedAt })), recent: [], live: live.length, awaiting: aw.length, scheds: 0,
@@ -254,6 +319,14 @@ function route(state, method, p, q, body) {
     case 'verify-suggest': return { list: [{ cmd: 'npm test', why: 'package.json 里有 test' }] };
     case 'masters': return { list: [{ id: 'claude', available: true }, { id: 'agy', available: false }] };
     case 'config': return { textModel: 'off' };
+    // 下一单用哪个号（remote/flow.js：accounts.select 的结果 + 挑号开关）
+    case 'account-rank': return { slot: 'default', reason: '只有一个号', on: false, current: 'default' };
+    // 模型清单（app.js modelList 读 list：id / name / desc / efforts）；Claude 的 CLI 不报清单，给空
+    case 'models': return { at: NOW, error: '', list: q.get('tool') === 'codex' ? [
+      { id: 'gpt-5-codex', name: 'gpt-5-codex', desc: '写代码用，默认', efforts: ['low', 'medium', 'high'] },
+      { id: 'gpt-5', name: 'gpt-5', desc: '通用', efforts: ['minimal', 'low', 'medium', 'high'] }] : [] };
+    // 网关（gateway.js gwLoopPanel 读 caps）：没配转发，每单上限都用默认
+    case 'gateway': return { state: 'unconfigured', caps: { amount: { light: null, mid: null, heavy: null }, tokens: { light: null, mid: null, heavy: null, defaults: {} } } };
     case 'acct-pick': return { codex: { on: true, current: 'default' }, claude: { on: false, current: 'default' }, agy: { on: false, current: 'default' } };
     case 'chats': return { list: state.fresh ? [] : [CHAT] };
     case 'chat': { const after = Number(q.get('after')) || 0; return { ...CHAT, terminal: false, queueHold: false, cost: 0.12, ctx: 42000, ctxMax: 200000, msgs: CHAT_MSGS.filter((m) => m.n > after) }; }
@@ -262,8 +335,11 @@ function route(state, method, p, q, body) {
       pendingApproval: null, pendingQuestion: null, pendingPlan: null, context: { used: 38000, max: 200000 }, hasMoreMsgs: false, totalMsgs: CODE.msgs.length, backgroundTasks: [], turns: CODE.turns, msgs: CODE.msgs };
     case 'code/caps': return { executors: [{ id: 'claude', name: 'Claude Code', protocol: 'claude-stream', available: true, terminal: true, permModes: { ask: { supported: true }, 'auto-edit': { supported: true }, auto: { supported: true }, plan: { supported: true } } }], permModes: ['ask', 'auto-edit', 'auto', 'plan'] };
     case 'code/envs': return { list: [{ id: 'local', kind: 'local', name: '本机', online: true, supported: true, platform: 'win32' }], hasRemoteNodes: false };
-    case 'tools': return TOOLS;
-    case 'tools/catalog': return CATALOG;
+    case 'tools': return { ...TOOLS, node: q.get('node') || 'vps' }; // 回包带上是哪台电脑的表，页面要核对
+    case 'tools/catalog': return catalog(q);
+    case 'tools/catalog/policy': return { rules: [] };
+    case 'tools/catalog/changes': case 'tools/catalog/overrides': return [];
+    case 'tools/nominations': return q.get('count') === '1' ? { mine: 0, review: 0, reports: 0 } : [];
     case 'tools/catalog/icons': return { v: '1', icons: {} };
     case 'code/commands': return { executor: 'claude', commands: [], termCommands: [] };
     default: return undefined;
@@ -295,18 +371,26 @@ const SHOTS = [
   } },
   { name: 'running', async go(c) {
     c.state.fresh = false;
-    await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-r4' }), () => document.querySelector('#lp-pad'));
+    await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-r4' }), () => document.querySelector('#lp-pad .lp-change [data-lpt="ws"]'));
+    // 这张看的是「几单并排跑」：收起右边改动区，让进度和左栏几单都宽松地摆开（输入框也不挤折行）
+    await c.run(() => document.querySelector('#lp-pad .lp-change [data-lpt="ws"]').click());
+    await c.until(() => document.querySelector('#lp-pad .lp-change [data-lpt="ws"][aria-expanded="false"]'), '改动区收起');
+    await c.wait(300);
     await c.shot('running'); hero.push({ png: await c.shot('', 0.6), ms: 1400 });
   } },
   { name: 'review', async go(c) {
     c.state.fresh = false;
     await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-a2' }), () => document.querySelector('.fl-diff, .jv-diff, [class*="diff"]'));
+    // 批准条在回复末尾，第一屏放不下：把对话滚到底，让「批准并合并」露出来
+    await c.until(() => document.querySelector('.lp-change [data-a="approve"]'), '批准按钮');
+    await c.run(() => { const p = document.getElementById('lp-pad'); p.scrollTop = p.scrollHeight; });
     await c.shot('review'); hero.push({ png: await c.shot('', 0.6), ms: 1800 });
   } },
   { name: 'annotate', async go(c) {
     c.state.fresh = false;
-    await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-a2', 'vpsc.flNotes.j-a2': JSON.stringify(NOTES['j-a2']) }), () => document.querySelector('[class*="note"]'));
-    await c.run(() => { const n = document.querySelector('.fl-note, [class*="note"]'); if (n) n.scrollIntoView({ block: 'center' }); });
+    await open(c, flowLs({ 'lp.mode': 'task', 'lp.job': 'j-a2', 'vpsc.flNotes.j-a2': JSON.stringify(NOTES['j-a2']) }), () => document.querySelector('.fl-note'));
+    // 右边改动区把批注那行滚到中间（上面是「已写 1 条 · 带着批注返工」）；左边对话和上一张一样滚到底，露出批准条
+    await c.run(() => { document.querySelector('.fl-note').scrollIntoView({ block: 'center' }); const p = document.getElementById('lp-pad'); p.scrollTop = p.scrollHeight; });
     await c.shot('annotate'); hero.push({ png: await c.shot('', 0.6), ms: 2200 });
   } },
   { name: 'chat-rail', async go(c) {
@@ -330,15 +414,23 @@ const SHOTS = [
   } },
   { name: 'code', async go(c) {
     c.state.fresh = false;
-    await open(c, { 'lp.appMode': 'code', 'lp.codeSess': 's1', 'lp.codeGuide': '1' }, () => document.querySelector('#cm-pad .lp-msg'));
+    await open(c, { 'lp.appMode': 'code', 'lp.codeSess': SESS.id, 'lp.codeGuide': '1' }, () => document.querySelector('#cm-pad .lp-msg'));
     console.log('    Code 会话：', await c.run(() => ({ asks: document.querySelectorAll('#cm-pad .lp-ask.lp-msg[data-n]').length, ticks: document.querySelectorAll('.lp-rail .lp-tick').length })));
-    await c.shot('code');
+    // 打开时离底还差一截（最后一张改动卡片被输入框压住一半）：滚到底，最后一轮整张露出来
+    await c.run(() => { const p = document.getElementById('cm-pad'); p.scrollTop = p.scrollHeight; });
+    await c.wait(300);
+    // 动图最后一帧接 Code 会话：「两种用法一个窗口」
+    await c.shot('code'); hero.push({ png: await c.shot('', 0.6), ms: 2000 });
   } },
   { name: 'tools', async go(c) {
     c.state.fresh = false;
     await open(c, flowLs({ 'lp.mode': 'new' }));
     await c.run(() => window.LPT.showPage('tools'));
-    await c.wait(1200);
+    // 点「按场景找」里的「写代码」：一次列出写代码、设计两类，已装的标「已装」
+    await c.until(() => document.querySelector('.lptl-scn [data-v="scn:code"]') && document.querySelector('.lptl-grid .lptl-row:not(.lptl-hd)'), '目录和对照表读出来');
+    await c.run(() => document.querySelector('.lptl-scn [data-v="scn:code"]').click());
+    await c.until(() => document.querySelector('.lptl-scn [data-v="scn:code"][aria-pressed="true"]') && document.querySelectorAll('.lptl-cm2 .lptl-card').length > 3, '「写代码」这一场景列出来');
+    await c.wait(600);
     await c.shot('tools');
   } },
   { name: 'settings', async go(c) {
@@ -546,7 +638,7 @@ const WALK = [
     await c.run(() => document.getElementById('walk-card').remove());
   }],
   ['Code 会话：第一次进先出一次性引导（弹着时 Ctrl+F 不接），点「知道了」关掉并记住；跳点器出现，Ctrl+F 能找、Esc 只关查找条', async (c) => {
-    await open(c, { 'lp.appMode': 'code', 'lp.codeSess': 's1' }, () => document.querySelector('#cm-pad .lp-msg') && document.querySelector('.lp-rail .lp-tick'));
+    await open(c, { 'lp.appMode': 'code', 'lp.codeSess': SESS.id }, () => document.querySelector('#cm-pad .lp-msg') && document.querySelector('.lp-rail .lp-tick'));
     // open() 清了本地记录，所以这是「第一次进 Code」：引导是模态框，开着时查找不接（loop-find.js：弹着确认框时不接）
     await c.until(() => document.querySelector('#cm-guide[open]'), '第一次进 Code 的引导');
     await ctrlF(c); await c.wait(300);

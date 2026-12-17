@@ -159,3 +159,28 @@ test('结束测量不挡同号下一单：名额立刻让出，前一单的结�
   await acct.select(c, { claim: true }); await acct.select(d, { claim: true });
   used = 30; assert.equal(await acct.finish(c), null); assert.equal(await acct.finish(d), null);
 });
+
+test('人在等的会话（Code 会话 / 主控对话）用半小时内的读数挑号不等，普通派单过了 5 分钟照旧等', async (t) => {
+  const s = fakeAi(t), base = Date.now();
+  const acct = makeAccounts({ file: '', getAi: () => s.ai, beat() {} });
+  const first = { executor: 'agy', mode: 'write' };
+  await acct.select(first, { claim: true });
+  await acct.finish(first, false);
+  assert.equal(s.calls, 1);
+  t.mock.method(Date, 'now', () => base + 20 * MIN);
+  s.hold = true;
+  const chat = { executor: 'agy', role: 'master' };
+  const quick = acct.select(chat, { claim: true, stale: makeAccounts.INTERACTIVE_STALE_MS });
+  assert.ok(await settled(quick), '20 分钟前的读数：会话挑号不等');
+  assert.equal((await quick).slot, 'default');
+  await until(() => s.calls === 2);
+  assert.equal(s.waiting.length, 1, '后台在重查');
+  await acct.finish(chat, false);
+  // 后台那次还卡着：普通派单不接受 20 分钟前的读数，要等这次查询
+  const job = { executor: 'agy', mode: 'write' };
+  const slow = acct.select(job, { claim: true });
+  assert.equal(await settled(slow), false, '普通派单：读数太旧要等');
+  s.release();
+  assert.equal((await slow).slot, 'default');
+  await acct.finish(job, false);
+});

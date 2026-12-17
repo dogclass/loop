@@ -129,7 +129,7 @@ function dispatchFixture(t, options = {}) {
     assert.equal(cmd, '/usr/bin/git', '不应启动执行者');
     return require('node:child_process').spawn('git', args, opts);
   }) };
-  require('vm').runInNewContext(fs.readFileSync(source, 'utf8'), { module: mod, __dirname: path.dirname(source), Buffer, process, console, URL, URLSearchParams,
+  require('vm').runInNewContext(fs.readFileSync(source, 'utf8'), { module: mod, __dirname: path.dirname(source), Buffer, process, console, URL, URLSearchParams, AbortController,
     __filename: source, fetch: options.fetch || assert.fail, setInterval, clearInterval, setTimeout, clearTimeout, require: id => id === 'child_process' ? child : load(id) });
   const flow = mod.exports({ HOME: f.home, CONF_DIR: conf, getAi: options.getAi || (() => ({ list: async () => ({ accounts: [{ slot: 'default', loggedIn: Boolean(options.spawn) }] }) })) }, { noTimers: true, offlineExecutors: options.offline !== false, sizeProviders: options.providers, idleFetch: options.idleFetch });
   const post = async (p, b, who) => {

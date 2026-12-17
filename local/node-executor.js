@@ -55,7 +55,6 @@ function spawnRun(bin, args, { cwd, env = cleanEnv(), signal, awake, timeout = 3
     }
     const p = spawn(bin, args, { cwd, env, windowsHide: true, detached: platform.processGroup, windowsVerbatimArguments: rawCmd,
       stdio: ['pipe','pipe','pipe'] });
-    if (p.pid) onSpawn?.(p.pid);
     if (lowerPriority && p.pid) {
       try { os.setPriority(p.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* 程序已退出或系统不支持。 */ }
     }
@@ -82,6 +81,8 @@ function spawnRun(bin, args, { cwd, env = cleanEnv(), signal, awake, timeout = 3
     };
     timer = setTimeout(deadline, Math.min(timeout, 2147483647));
     signal?.addEventListener('abort', cancel, { once: true });
+    // 拿到 PID 的回调可能立即中止。先挂好取消处理，确保整棵进程树一起停。
+    if (p.pid) onSpawn?.(p.pid);
     function consume(s) {
       const rows = (buffer + s).split('\n'); buffer = rows.pop();
       for (const row of rows) {

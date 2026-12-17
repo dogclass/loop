@@ -286,12 +286,12 @@ async function setupE2E(t) {
   const postToCtrl = transport(reg.token, 17690, { createConnection: () => connect(srv) });
 
   const workers = [];
-  const startWorker = () => {
+  const startWorker = (onReply) => {
     const w = agent({
       dir: nodeDir,
       token: reg.token,
       owner: nodeHome,
-      post: postToCtrl,
+      post: onReply ? async (...args) => onReply(await postToCtrl(...args)) : postToCtrl,
       inspect: async () => ({
         claude: { installed: true, loggedIn: true, version: '2.1.331' },
         agy: { installed: true, loggedIn: true, version: '1.5.27' },
@@ -319,6 +319,34 @@ async function setupE2E(t) {
 
   return { root, nodeDir, nodeHome, projDir, fakeBins, sidStoreFile, invokeLogFile, nodes, cs, startWorker, get, post };
 }
+
+test('节点收到取消就中止快照，不等同批的仓库清理，也不再启动执行者', async t => {
+  const e = await setupE2E(t);
+  const w = e.startWorker(reply => reply.codeCancel?.length ? { ...reply, retainedJobs: [] } : reply);
+  await w.step();
+  let signal, stoppedBeforePrune;
+  t.mock.method(require('../../remote/code-view.js'), 'takeSnapshot', async (cwd, sid, tag, opts) => {
+    signal = opts.signal;
+    await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  t.mock.method(require('../../local/node-apply.js'), 'pruneJobs', async () => { stoppedBeforePrune = signal.aborted; });
+  const run = t.mock.method(w.codeSessions._t.driver, 'runTurn', async () => ({}));
+  const [code, start] = await e.post('/flow/code/session', {
+    action: 'send', env: 'node:worker-e2e', project: 'demo', executor: 'codex', text: '只等快照',
+  });
+  assert.equal(code, 200, start.error);
+  await w.step();
+  await waitUntil(() => signal);
+  await w.step();
+  const [, stopped] = await e.post('/flow/code/session', { action: 'stop', id: start.id });
+  assert.equal(stopped.running, false);
+  await w.step();
+  await Promise.all(w.codeSessions.tasks());
+  assert.equal(stoppedBeforePrune, true);
+  assert.equal(run.mock.callCount(), 0);
+  const [, done] = await e.get('/flow/code/session', { id: start.id });
+  assert.equal(done.turns[0].status, 'stopped');
+});
 
 test('真实 node-agent 三家执行者（Claude / 反重力 / Codex）端到端收发、批准往返不超时、文件预览与 /context', async (t) => {
   const e = await setupE2E(t);
@@ -558,10 +586,10 @@ test('节点侧独立校验：序号去重（重发与重启后均不重跑）�
   assert.equal(calls.length, 1, '同一序号重复领取及重启后绝不能重跑第二遍');
 
   // 2. 节点侧独立目录与符号链接安全校验
-  assert.throws(() => runner._t.resolveProjectDir(cfg, 'unregistered', ''), /项目未登记/);
-  assert.throws(() => runner._t.resolveProjectDir(cfg, 'demo', '../outside'), /subdir/);
-  assert.throws(() => runner._t.resolveProjectDir(cfg, 'demo', '%2e%2e'), /subdir/);
-  assert.throws(() => runner._t.resolveProjectDir(cfg, 'demo', 'escape-link'), /超出已登记项目范围/);
+  await assert.rejects(runner._t.resolveProjectDir(cfg, 'unregistered', ''), /项目未登记/);
+  await assert.rejects(runner._t.resolveProjectDir(cfg, 'demo', '../outside'), /subdir/);
+  await assert.rejects(runner._t.resolveProjectDir(cfg, 'demo', '%2e%2e'), /subdir/);
+  await assert.rejects(runner._t.resolveProjectDir(cfg, 'demo', 'escape-link'), /超出已登记项目范围/);
 
   // 重启后再领同一序号：不重跑，但要补交失败结果，免得控制面一直重发、会话卡在运行中
   assert.ok(posted.some((p) => p.route === 'result' && p.body.turnN === 1 && p.body.status === 'failed' && /不再重跑/.test(p.body.errText)), '去重命中且没有缓存结果时要回失败结果');

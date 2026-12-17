@@ -698,6 +698,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       if (window) { j.idle = false; log(j, window.priced ? window.why : '闲时单开跑：' + window.why); }
       delete j.lost;
       if (j.nodeAttempt > 1 && j.execMs !== undefined) j.priorExecMs = j.execMs;
+      delete j.verifyBaseAt; delete j.verifyBaseSkipped;
       j.status = 'preparing'; j.startedAt = j.leaseAt = now(); j.waitNode = false;
     }
     for (const j of applying) j.applyLeaseAt = now();
@@ -1228,6 +1229,10 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
         if (i.kind === 'log') log(j, i.text);
         if (i.kind === 'status') {
           if (j.status === 'settling') continue;
+          if (i.verifyBase === 'running' && j.mode === 'write' && j.verify)
+            j.verifyBaseAt = Math.max(j.startedAt, Math.min(i.at, now()));
+          else delete j.verifyBaseAt;
+          if (i.verifyBase === 'skipped' && j.verifySource === 'auto') j.verifyBaseSkipped = true;
           // 用轮号去重；旧节点按验收后的 running 事件识别下一轮。
           const last = j.segs?.at(-1);
           const nextRound = i.round ?? (j.status === 'verifying' && last && i.at > last.at ? last.round + 1 : last?.round || 1);

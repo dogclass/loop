@@ -16,11 +16,11 @@ const { capsOf, numericVersion, reportedCaps } = require('./executor-caps.js');
 /** @typedef {Assignment & {items:Item[]}} Events */
 /** @typedef {{patch:string,sha256:string}} Patch */
 /** @typedef {{key:string,at:number,nonce:string,signature:string}} StartApproval */
-/** @typedef {Assignment & {project:string,subdir:string,mode:'read'|'write',executor:string,gateway?:{group:string,sensitive:boolean,long:boolean,mins:number,tokenBudget:number,amountBudget:number|null},model:string,effort:string,account:string,accountSlot?:string,taint?:boolean,prompt:string,board?:{ticket:string,parent?:string,index?:number,root?:string},retryPrompt?:{rules:string,remind:string,impact:string},verify:string,lock?:string[],redVerify?:string[],redSha256?:string,impactSha256?:string,retries:number,budget?:{mins?:number,tok?:number,amount?:number,hardMs:number,warnMs:number,base?:RunUsage},switching?:{account:boolean,model:boolean,sensitive:boolean,level:string},timeouts:{runMs:number,verifyMs:number,idleMs?:number},carry?:Patch,title:string,approval?:StartApproval}} Spec */
+/** @typedef {Assignment & {project:string,subdir:string,mode:'read'|'write',executor:string,gateway?:{group:string,sensitive:boolean,long:boolean,mins:number,tokenBudget:number,amountBudget:number|null},model:string,effort:string,account:string,accountSlot?:string,taint?:boolean,prompt:string,board?:{ticket:string,parent?:string,index?:number,root?:string},retryPrompt?:{rules:string,remind:string,impact:string},verify:string,verifySource?:'auto',lock?:string[],redVerify?:string[],redSha256?:string,impactSha256?:string,retries:number,budget?:{mins?:number,tok?:number,amount?:number,hardMs:number,warnMs:number,base?:RunUsage},switching?:{account:boolean,model:boolean,sensitive:boolean,level:string},timeouts:{runMs:number,verifyMs:number,idleMs?:number},carry?:Patch,title:string,approval?:StartApproval}} Spec */
 /** @typedef {{code:number,out:string,at:number,base?:{code:number,n:number},newFails?:string[],sandboxSkipped?:number,stillFail?:number,fallback?:boolean}} Verify */
 /** @typedef {{st:string,path:string,from?:string,add:number,del:number,bin:boolean}} FileChange */
 /** @typedef {{ms:number,tokens:number,warned:boolean}} RunUsage */
-/** @typedef {Assignment & {handoff?:boolean,gatewayUsageAttempt?:number,runUsage?:RunUsage,runSlot?:string,failure?:{kind:string,until?:number,deactivated?:boolean,summary?:string},gateway?:object,status:'ok'|'failed'|'cancelled',error?:string,answer:string,rounds:number,verifies:Verify[],verifyBase?:{code:number,fails:string[],parsed:boolean,at:number},verifyBaseMs?:number,redResults?:{cmd:string,rule:string,code:number|null,out:string,sandboxSkipped?:number}[],redChecks?:string[],files:FileChange[],base?:string,sha256?:string,patchSize?:number,patch?:string,tok?:Record<string,number>,sid?:string,carryFailed?:boolean,midErr?:string,partialError?:string,hasTests?:boolean,tok1?:Record<string,number>}} Result */
+/** @typedef {Assignment & {handoff?:boolean,gatewayUsageAttempt?:number,runUsage?:RunUsage,runSlot?:string,failure?:{kind:string,until?:number,deactivated?:boolean,summary?:string},gateway?:object,status:'ok'|'failed'|'cancelled',error?:string,answer:string,rounds:number,verifies:Verify[],verifyBase?:{code:number,fails:string[],parsed:boolean,at:number},verifyBaseMs?:number,verifyBaseSkipped?:boolean,redResults?:{cmd:string,rule:string,code:number|null,out:string,sandboxSkipped?:number}[],redChecks?:string[],files:FileChange[],base?:string,sha256?:string,patchSize?:number,patch?:string,tok?:Record<string,number>,sid?:string,carryFailed?:boolean,midErr?:string,partialError?:string,hasTests?:boolean,tok1?:Record<string,number>}} Result */
 /** @typedef {Assignment & Patch & {commitMsg:string,base?:string,project?:string}} ApplySpec */
 /** @typedef {Assignment & {ok:boolean,commit?:string,conflict?:boolean,error?:string}} Applied */
 const V = 1, ACCEPT = Object.freeze([1]);
@@ -486,6 +486,10 @@ function checkEvents(x) {
     if (i.kind === 'log' || i.kind === 'answer') str(i.text, 'text', EVENT_TEXT_MAX[i.kind]);
     if (i.kind === 'status') {
       one(i.status, 'status', ['preparing','running','verifying','settling']);
+      if (i.verifyBase !== undefined) {
+        need(i.status === 'preparing', 'verifyBase');
+        one(i.verifyBase, 'verifyBase', ['running', 'done', 'skipped']);
+      }
       if (i.ranAt !== undefined) num(i.ranAt, 'ranAt');
       if (i.execMs !== undefined) num(i.execMs, 'execMs');
       if (i.round !== undefined) num(i.round, 'round', 1, 4);
@@ -508,6 +512,7 @@ function checkSpec(x) {
   message(x); assignment(x); id(x.project, 'project'); subdir(x.subdir);
   one(x.mode, 'mode', ['read','write']); id(x.executor, 'executor');
   for (const k of ['model','effort','account','prompt','verify','title']) str(x[k], k);
+  if (x.verifySource !== undefined) one(x.verifySource, 'verifySource', ['auto']);
   num(x.retries, 'retries', 0, 3); obj(x.timeouts, 'timeouts');
   for (const k of ['runMs','verifyMs']) num(x.timeouts[k], k, 1);
   if (x.timeouts.idleMs !== undefined) num(x.timeouts.idleMs, 'idleMs', 1);
@@ -712,6 +717,7 @@ function checkResult(x, totalMs) {
     arr(b.fails, 'fails'); b.fails.forEach(s => str(s, 'fails'));
   }
   if (x.verifyBaseMs !== undefined) num(x.verifyBaseMs, 'verifyBaseMs');
+  if (x.verifyBaseSkipped !== undefined) bool(x.verifyBaseSkipped, 'verifyBaseSkipped');
   for (const r of x.verifies) {
     obj(r, 'verifies'); num(r.code, 'code', -2147483648); str(r.out, 'out', 6000); num(r.at, 'at');
     if (r.base !== undefined) { obj(r.base, 'base'); num(r.base.code, 'code', -2147483648); num(r.base.n, 'n'); }
@@ -1067,6 +1073,7 @@ function fixPrompt(verify, code, out) {
 function startFields(s) {
   const { id, project, subdir, mode, executor, model, effort, prompt, verify, retries } = s;
   const { runMs, verifyMs } = s.timeouts;
+  // verifySource 只影响起点验收等多久。和旧节点一样签验收命令和原定时限。
   // taint 只在为 true 时进签名：普通单的签名哈希与升级前一致，外部单改动 taint 仍会签名不符
   return { id, project, subdir, mode, executor, model, effort, prompt, verify, retries, ...(s.accountSlot && { accountSlot: s.accountSlot }), ...(s.taint === true ? { taint: true } : {}),
     ...(s.board && { board: s.board }), ...(s.gateway && { gateway: s.gateway }), ...(s.lock?.length && { lock: s.lock }),
@@ -1279,6 +1286,7 @@ function checkCodeEvents(x) {
     if (i.op === 'sys') {
       str(i.text, 'text', 8000);
       if (i.err !== undefined) bool(i.err, 'err');
+      if (i.gitWarning !== undefined) bool(i.gitWarning, 'gitWarning');
       if (i.contextLost !== undefined) bool(i.contextLost, 'contextLost');
     }
     if (i.op === 'step_start') {

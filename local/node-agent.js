@@ -669,7 +669,9 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       const emit = item => {
         if (item.kind === 'act' && !controlAct) return;
         if (sensitive(JSON.stringify(item))) return;
-        j.events.push({ ...item, at: Date.now() });
+        // 共享起点验收时，命令可能在这单加入前就已启动。
+        const at = item.verifyBase === 'running' && Number.isSafeInteger(item.at) ? item.at : Date.now();
+        j.events.push({ ...item, at });
         if (item.kind === 'status' && item.status === 'settling') {
           j.settling = true;
           if (link) j.gatewayFinish ||= leases.finish(s);
@@ -925,6 +927,17 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       await Promise.allSettled(obsolete);
       return;
     }
+    // 先把停止信号送到本机所有对应进程，再做可能费时的引用清理、配置检查和回执。
+    if (Array.isArray(reply.codeCancel) && reply.codeCancel.length) {
+      codeSessions.cancelTurns(reply.codeCancel);
+    }
+    const missingStops = [];
+    for (const c of reply.cancel) {
+      proto.checkStop(c);
+      const j = active.get(c.id);
+      if (j?.key.attempt === c.attempt) j.abort.abort(c.reason);
+      else missingStops.push(c);
+    }
     if (Array.isArray(reply.retainedJobs) && reply.retainedJobs.every(id => typeof id === 'string')) {
       try { await require('./node-apply.js').pruneJobs(dir, cfg, reply.retainedJobs); lastRefSweep = now(); }
       catch { log('隐藏引用清理未完成'); lastRefSweep = now() - 864e5 + 3600000; }
@@ -942,11 +955,8 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     if (!hello) await checkExecutors();
     if (closing) return;
     state.lastSeen = Date.now(); if (!state.online) log('已连上控制面'); state.online = true;
-    for (const c of reply.cancel) {
-      proto.checkStop(c);
-      const j = active.get(c.id);
-      if (j?.key.attempt === c.attempt) j.abort.abort(c.reason);
-      else await post('result', failure({ id: c.id, attempt: c.attempt }, '已取消', 'cancelled'), abort.signal);
+    for (const c of missingStops) {
+      await post('result', failure({ id: c.id, attempt: c.attempt }, '已取消', 'cancelled'), abort.signal);
     }
     for (const s of reply.apply) {
       // 服务端可在收到 result 后立即唤醒 poll，HTTP 回执此时可能仍在路上。
@@ -1047,9 +1057,6 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       try { missing = await missingLock(project, dir, check.lock, abort.signal); }
       catch { /* 项目已撤下或不能读取时，控制面拒绝派单 */ }
       await post('lock-check', { v: 1, id: check.id, missing }, abort.signal);
-    }
-    if (Array.isArray(reply.codeCancel) && reply.codeCancel.length) {
-      codeSessions.cancelTurns(reply.codeCancel);
     }
     if (Array.isArray(reply.codeDecisions) && reply.codeDecisions.length) {
       codeSessions.applyDecisions(reply.codeDecisions);

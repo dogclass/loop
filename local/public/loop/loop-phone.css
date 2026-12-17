@@ -82,6 +82,18 @@ html.lp-narrow .lp-ib.lp-menu {
   width: 44px;
   height: 44px;
 }
+/* 抽屉里左上角是 44px 的菜单键（比宽屏的收起键宽 16px）：顶上一排比 loop.css 里的同样几步再早一点让位 */
+@container (max-width: 247px) {
+  html.lp-narrow .lp-mode svg { display: none; }
+  html.lp-narrow .lp-mode { padding: 0 6px; }
+}
+@container (max-width: 281px) {
+  html.lp-narrow:not([data-app="code"]) .lp-mode svg { display: none; }
+  html.lp-narrow:not([data-app="code"]) .lp-mode { padding: 0 6px; }
+}
+@container (max-width: 241px) {
+  html.lp-narrow:not([data-app="code"]) .lp-brand .lp-wm { display: none; }
+}
 html.lp-narrow .lp-crumb {
   display: block !important;
   flex: 1;

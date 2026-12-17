@@ -8,6 +8,9 @@ const single = { list: async () => [{ slot: 'default', current: true, loggedIn: 
 // 取 5 分钟：是常规缓存（60 秒）的 5 倍，账号页开着时缓存基本总是热的；5 小时窗口在 5 分钟里一般只动几个百分点，
 // 本进程自己派的单另有预留顶着，漏算的只有外面直接用这个号的部分；真用光了照样走报错换号、冷却那条路。
 const STALE_MS = 5 * 60e3;
+// 人在等的会话（Code 会话、主控对话）：有半小时内的额度读数就先用它挑号、后台重查，不让人干等现场查额度
+// （12-17 本机实测：反重力查一次额度 15–16 秒、Codex 约 5 秒，读数一过 5 分钟每句话都要先等这一下）
+const INTERACTIVE_STALE_MS = 30 * 60e3;
 function windowOf(w, hours) {
   const used = w?.percent ?? w?.utilization;
   if (!Number.isFinite(used)) return null;
@@ -69,7 +72,7 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
     }
     try { return await adapters[j.executor].windows(slot, j.model, force, j.role, stale); } catch { return {}; }
   }
-  async function select(j, { claim = false, current, preferred, fallback = 'default', keep = false, exclude = [], wait = false, step } = {}) {
+  async function select(j, { claim = false, current, preferred, fallback = 'default', keep = false, exclude = [], wait = false, step, stale = STALE_MS } = {}) {
     const adapter = Object.hasOwn(adapters, j.executor) && adapters[j.executor];
     if (!adapter) throw new Error('没有这个执行者');
     const rowsOnNode = nodeRows?.(j);
@@ -97,7 +100,7 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
       if (dup[a.slot] && list.some((b) => b.slot === dup[a.slot])) return { slot: a.slot, disabled: '和 ' + dup[a.slot] + ' 是同一个号（重复添加）' };
       const disabled = a.loggedIn === false && !(pinned && j.executor === 'claude') ? '账号没登录' : '';
       // 有 5 分钟内的读数就直接挑（后台重查）；读数旧时 cached 为真，下面按读数时刻判断这单能不能干净地量用量
-      return { slot: a.slot, disabled, ...(!disabled && await read(j, a.slot, claim, STALE_MS)) };
+      return { slot: a.slot, disabled, ...(!disabled && await read(j, a.slot, claim, stale)) };
     }));
     step?.('预留额度');
     // 查询可以并发；从读取预留到登记新单之间没有 await。
@@ -210,4 +213,5 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
   return { select, finish, releaseExecution, estimate, windows, warm, inUse, forget, release: job => active.delete(job) };
 };
 module.exports.quotaWindows = quotaWindows;
+module.exports.INTERACTIVE_STALE_MS = INTERACTIVE_STALE_MS;
 module.exports.windowOf = windowOf;

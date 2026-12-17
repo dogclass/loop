@@ -466,6 +466,19 @@ function waitExit(p) {
   return new Promise((resolve) => { p.once('exit', resolve); p.once('error', resolve); });
 }
 
+// 只让被停止的这一轮退出等待。别的会话可能还在等同一次探测。
+async function waitStartup(promise, signal) {
+  if (!signal) return promise;
+  let cancel;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      cancel = () => reject(signal.reason);
+      if (signal.aborted) cancel();
+      else signal.addEventListener('abort', cancel, { once: true });
+    })]);
+  } finally { signal.removeEventListener('abort', cancel); }
+}
+
 function createCodeDriver({
   HOME = os.homedir(),
   CONF_DIR = '',
@@ -1206,8 +1219,14 @@ function createCodeDriver({
     const { bin, reason } = resolveBinInfo(executor);
     if (!bin) throw fault(400, reason || '本机未找到 Claude Code，请先安装并登录');
     const turnImages = loadTurnImages(images);
-    const cbUrl = await ensurePermServer();
-    const toolsProbe = await probeClaudeDefaultTools(executor, bin);
+    let cbUrl, toolsProbe;
+    try {
+      cbUrl = await waitStartup(ensurePermServer(), ctx.startupSignal);
+      ctx.startupSignal?.throwIfAborted();
+      toolsProbe = await waitStartup(probeClaudeDefaultTools(executor, bin), ctx.startupSignal);
+    } catch (e) {
+      if (!run.stopped) throw e;
+    }
     if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '' };
 
     const permBridgeConfig = {
@@ -2381,6 +2400,7 @@ function createCodeDriver({
 
 module.exports = {
   createCodeDriver,
+  waitStartup,
   toolOutputText,
   stepExtras,
   claudeCommandList,

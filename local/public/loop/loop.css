@@ -1420,7 +1420,14 @@ html[data-app="code"] .lp-flow-only { display: none !important; }
 html:not([data-app="code"]) .lp-code-only { display: none !important; }
 .lp-modes { display: inline-flex; flex-wrap: nowrap; flex: none; gap: 2px; padding: 2px; border-radius: 9px; background: var(--panel2); }
 .lp-mode { flex: none; justify-content: center; display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 7px; border: 0; border-radius: 7px; background: none; color: var(--muted); font: inherit; font-size: var(--fs-small); white-space: nowrap; cursor: pointer; }
-@container (max-width: 205px) { .lp-mode svg { display: none; } .lp-mode { padding: 0 6px; } }
+/* 左栏顶上一排（.lp-brand 是容器）放不下时依次让：先去掉 Code / Flow 的小图标，再把图标按钮收到 24px，最后藏起「回环」字样。
+   Flow 比 Code 多一个搜索按钮，同样几步要早 34px 开始（12-17：默认 260 宽时 Flow 最右的按钮被切掉半个） */
+@container (max-width: 231px) { .lp-mode svg { display: none; } .lp-mode { padding: 0 6px; } }
+@container (max-width: 197px) { .lp-brand .lp-ib { width: 24px; } }
+@container (max-width: 185px) { .lp-brand .lp-wm { display: none; } }
+@container (max-width: 265px) { html:not([data-app="code"]) .lp-mode svg { display: none; } html:not([data-app="code"]) .lp-mode { padding: 0 6px; } }
+@container (max-width: 225px) { html:not([data-app="code"]) .lp-brand .lp-ib { width: 24px; } }
+@container (max-width: 207px) { html:not([data-app="code"]) .lp-brand .lp-wm { display: none; } }
 .lp-mode:hover { color: var(--text); }
 .lp-mode[aria-pressed="true"] { background: var(--card); color: var(--text); box-shadow: 0 1px 2px #0000001f; }
 .lp-mode svg { width: 14px; height: 14px; }

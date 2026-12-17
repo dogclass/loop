@@ -17,6 +17,22 @@ test('目录按分隔符比较，缺少的平台函数立即报错', t => {
   assert.equal(confDir(root), path.join(root, '.config', 'vpsc'));
   assert.throws(() => require('../platform/index.js').spawnTree, /平台未实现/);
 });
+test('并发复制时上级目录在两次检查之间被建好，照样判在项目内', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-paths-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, '答案'), orig = fs.realpathSync.native;
+  let raced = false;
+  // 模拟另一个复制任务：解析这一级目录报 ENOENT 的同时，它刚好被建出来
+  t.mock.method(fs.realpathSync, 'native', p => {
+    if (!raced && path.resolve(p) === dir) {
+      raced = true; fs.mkdirSync(dir);
+      throw Object.assign(Error('ENOENT: ' + p), { code: 'ENOENT' });
+    }
+    return orig(p);
+  });
+  assert.ok(inside(path.join(dir, '原件.docx'), root));
+  assert.ok(raced);
+});
 test('Windows 临时目录 8.3 短名和长名指向同一个项目', { skip: process.platform !== 'win32' && '8.3 短名只在 Windows 文件系统上产生' }, t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'Board Six Project-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

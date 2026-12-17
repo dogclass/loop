@@ -2823,7 +2823,148 @@ test('M2 补修 ①b 手机点发送立刻有气泡与发送中、禁连点、�
   assert.doesNotMatch(dStream.innerHTML, /data-cm-sending="1"/);
 });
 
-test('电脑窗口点发送立刻出气泡和「正在启动…」（先于模型清单检查和请求），成功无缝换成正式那条，失败撤气泡、字回输入框', async () => {
+test('电脑启动气泡跟随真实阶段累计已等秒数，新会话没拿到编号也能停，已写的下一句保留', async () => {
+  const gate = deferred(), calls = [], intervals = [];
+  let now = 120000, phase = '选账号';
+  const h = code((key, body) => {
+    if (body?.action === 'send') { calls.push(body); return gate.promise; }
+    if (body?.action === 'stop') { calls.push(body); return { id: s1, running: false, status: 'stopped' }; }
+    if (key.startsWith('session?startKey=')) {
+      assert.equal(new URLSearchParams(key.split('?')[1]).get('startKey'), calls[0].startKey);
+      return { id: s1, startedAt: 120000, label: phase };
+    }
+  }, { Date: class extends Date { static now() { return now; } }, setInterval(fn, ms) { if (ms === 1000) intervals.push(fn); } });
+  const pad = h.add('cm-pad'), t = editor(h, '', '第一句');
+  const btn = h.elements.get('cm-stop');
+  h.CM.envs = envs; h.CM.caps = caps; h.CM.capsEnv = 'local'; h.CM.capsAt = now;
+  const sent = h.send();
+  assert.equal(btn.hidden, false);
+  assert.ok(calls[0].startKey && !calls[0].id);
+  now += 2000;
+  for (const tick of intervals) tick();
+  await pause();
+  assert.match(pad.innerHTML, /选账号.*已等 2 秒/);
+  phase = '拍基线和轮前快照'; now += 3000;
+  for (const tick of intervals) tick();
+  await pause();
+  assert.match(pad.innerHTML, /拍基线和轮前快照.*已等 5 秒/);
+  t.value = '下一句'; t.dispatchEvent();
+  const stop = h.stop();
+  assert.match(pad.innerHTML, /正在停止/);
+  await stop;
+  assert.equal(calls[1].action, 'stop');
+  assert.equal(calls[1].startKey, calls[0].startKey);
+  assert.match(pad.innerHTML, /已停止/);
+  gate.resolve({ id: s1, running: false, status: 'stopped', unsent: true });
+  await sent;
+  assert.equal(btn.hidden, true);
+  assert.doesNotMatch(pad.innerHTML, /正在启动|正在停止|拍基线/);
+  assert.equal(t.value, '第一句\n\n下一句');
+});
+
+test('刚点发送就中止，停止请求先到时自动重试同一个编号', async () => {
+  const gate = deferred(), keys = [];
+  let sentKey;
+  const stopped = { id: s1, running: false, status: 'stopped', unsent: true };
+  const h = code((key, body) => {
+    if (body?.action === 'send') { sentKey = body.startKey; return gate.promise; }
+    if (body?.action === 'stop') {
+      keys.push(body.startKey);
+      if (keys.length === 1) throw Object.assign(Error('还没登记发送'), { status: 409 });
+      return stopped;
+    }
+  }, { setTimeout(fn) { return setImmediate(fn); } });
+  h.add('cm-pad');
+  const t = editor(h, '', '点错了');
+  h.CM.envs = envs; h.CM.caps = caps; h.CM.capsEnv = 'local'; h.CM.capsAt = Date.now();
+  const sent = h.send();
+  await h.stop();
+  assert.ok(sentKey);
+  assert.deepEqual(keys, [sentKey, sentKey]);
+  assert.equal(t.value, '点错了');
+  assert.equal(h.elements.get('cm-stop').hidden, true);
+  gate.resolve(stopped); await sent;
+});
+
+test('停止已确认消息没发出就能马上重发，上一条的迟到回包不会解锁或撤掉新气泡', async () => {
+  const old = deferred(), retry = deferred(), calls = [];
+  const stopped = { id: s1, status: 'stopped', running: false, unsent: true };
+  const h = code((key, body) => {
+    if (body?.action === 'send') {
+      calls.push(body);
+      return calls.length === 1 ? old.promise : retry.promise;
+    }
+    if (body?.action === 'stop') return stopped;
+  });
+  const pad = h.add('cm-pad'), t = editor(h, '', '可以重发');
+  h.CM.envs = envs; h.CM.caps = caps; h.CM.capsEnv = 'local'; h.CM.capsAt = Date.now();
+  const first = h.send();
+  await h.stop();
+  assert.equal(t.value, '可以重发');
+  assert.equal(h.elements.get('cm-send').disabled, false);
+  const second = h.send();
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0].startKey, calls[1].startKey);
+  old.resolve(stopped);
+  await first;
+  assert.match(pad.innerHTML, /可以重发/);
+  assert.equal(t.value, '');
+  assert.equal(h.elements.get('cm-stop').hidden, false);
+  retry.resolve(stopped);
+  await second;
+  assert.equal(t.value, '可以重发');
+});
+
+test('已有会话重发后，迟到的上轮停止应答不覆盖执行机启动阶段和计时', async () => {
+  const old = deferred(), ack = deferred();
+  const stopped = { id: s1, status: 'stopped', running: false, unsent: true };
+  let n = 0;
+  const current = () => n < 2 ? detail(s1, stopped) : detail(s1, {
+    running: true, status: 'running', env: 'node:pc:proj',
+    msgs: [{ n: 1, turnN: 1, role: 'user', text: '再试一次' }],
+    turns: [{ n: 1, status: 'running', startedAt: 91000 }],
+    activity: { state: 'starting', label: '拍轮前快照', startedAt: 90000 },
+  });
+  const h = code((key, body) => {
+    if (body?.action === 'send') return ++n === 1 ? old.promise : current();
+    if (body?.action === 'stop') return ack.promise;
+    if (key.startsWith('session?')) return current();
+  }, { Date: class extends Date { static now() { return 100000; } } });
+  h.add('cm-pad'); h.add('cm-stream'); h.add('cm-request');
+  const t = editor(h, s1, '再试一次');
+  h.CM.envs = envs; h.CM.caps = caps; h.CM.capsEnv = 'local'; h.CM.capsAt = 100000;
+  const first = h.send(), stopping = h.stop();
+  old.resolve(stopped);
+  await first; await pause();
+  assert.equal(t.value, '再试一次');
+  await h.send();
+  assert.equal(h.CM.sess.running, true);
+  ack.resolve(stopped);
+  await stopping;
+  assert.equal(h.CM.sess.running, true);
+  assert.match(h.streamHtml(h.CM.sess), /拍轮前快照.*已等 10 秒/);
+});
+
+test('电脑等待模型清单时按中止，清单回来也不会发消息', async () => {
+  const capsGate = deferred(), bodies = [];
+  const h = code((key, body) => {
+    if (body) bodies.push(body);
+    if (key === 'caps') return capsGate.promise;
+  });
+  h.add('cm-pad'); h.add('cm-stream'); h.add('cm-request');
+  const t = editor(h, s1, '暂时不发');
+  const sent = h.send();
+  assert.equal(h.elements.get('cm-stop').hidden, false);
+  await h.stop();
+  assert.equal(t.value, '暂时不发');
+  assert.equal(h.elements.get('cm-send').disabled, false);
+  capsGate.resolve(caps);
+  await sent;
+  assert.deepEqual(bodies, []);
+  assert.equal(h.elements.get('cm-stop').hidden, true);
+});
+
+test('电脑窗口点发送立刻出气泡和启动阶段（先于模型清单检查和请求），成功无缝换成正式那条，失败撤气泡、字回输入框', async () => {
   let caps = null, gate = null, failNext = null;
   const sent = [], msgs = new Map();
   const h = code((k, body) => {
@@ -2856,7 +2997,7 @@ test('电脑窗口点发送立刻出气泡和「正在启动…」（先于模�
   assert.equal(h.elements.get('cm-send').disabled, true);
   assert.equal(bubbles(stream.innerHTML), 1, '读模型清单前就出气泡');
   assert.match(stream.innerHTML, /看看日志/);
-  assert.match(stream.innerHTML, /正在启动…/);
+  assert.match(stream.innerHTML, /核对模型/);
   assert.equal(sent.length, 0, '此时还没发请求');
   caps.resolve({ executors: [{ id: 'codex', available: true }] }); caps = null;
   await pause();
@@ -2866,7 +3007,7 @@ test('电脑窗口点发送立刻出气泡和「正在启动…」（先于模�
   await p1;
   assert.equal(bubbles(stream.innerHTML), 0, '成功后撤掉发送中气泡');
   assert.equal((stream.innerHTML.match(/看看日志/g) || []).length >= 1, true, '正式那条显示出来');
-  assert.doesNotMatch(stream.innerHTML, /正在启动…/);
+  assert.doesNotMatch(stream.innerHTML, /核对模型/);
   assert.equal(h.ux.draftGet('code:' + s1), '');
 
   // 2) 失败：撤气泡、字回输入框、提示原因
@@ -2889,7 +3030,7 @@ test('电脑窗口点发送立刻出气泡和「正在启动…」（先于模�
   assert.equal(t.value, '');
   assert.equal(bubbles(pad.innerHTML), 1, '新建页立刻出气泡');
   assert.match(pad.innerHTML, /新会话第一句/);
-  assert.match(pad.innerHTML, /正在启动…/);
+  assert.match(pad.innerHTML, /等待接收/);
   assert.doesNotMatch(pad.innerHTML, /今天处理什么/, '不再停在空白新建页');
   const seen = [];
   gate.resolve(); gate = null;

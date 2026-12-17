@@ -16,6 +16,7 @@
   const put = (k, v) => { try { localStorage.setItem(k, v); } catch { /* 存不了就只管这一次 */ } };
   const ic = (d) => `<svg aria-hidden="true" viewBox="0 0 24 24">${d}</svg>`;
   const I = {
+    stop: ic('<rect x="7" y="7" width="10" height="10" rx="1.5"/>'),
     x: ic('<path d="M18 6 6 18M6 6l12 12"/>'), panel: ic('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/>'),
     clock: ic('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
     up: ic('<path d="m5 12 7-7 7 7M12 19V5"/>'), plus: ic('<path d="M5 12h14M12 5v14"/>'),
@@ -218,6 +219,7 @@
         <textarea id="lp-input" rows="${kind === 'new' ? 4 : 2}" aria-label="${kind === 'new' ? '任务说明' : kind === 'chat' ? '和主控说' : '对这一单补充要求'}"></textarea>
         <div class="lp-bar">${attach}${ins}${more}
           ${chips}<span class="lp-hint" id="lp-hint"></span>${ring}
+          ${kind === 'task' ? `<button type="button" class="lp-send cm-stop" id="lp-task-stop" data-act="fl-do" data-a="cancel" aria-label="停止这一单" title="停止这一单（Ctrl+.）" hidden>${I.stop}</button>` : ''}
           <button class="lp-send" data-lpt="send" aria-label="发送">${I.up}</button></div>
       </div>${kind === 'new' ? `<div class="lp-under">
         <button type="button" class="lp-pick" data-lpt="pk" data-v="proj" id="lp-pk-proj" aria-haspopup="menu" aria-expanded="false" title="在哪个项目里做；没有就在菜单里添加本地项目">${I.folder}<span class="lp-pk-t">项目</span>${I.chev}</button>
@@ -285,9 +287,17 @@
     pGate(input, canSendFollow);
     const sendBtn = sec.querySelector('[data-lpt="send"]');
     pGate(sendBtn, canSendFollow);
+    const stopBtn = $id('lp-task-stop'), stopping = busy && (d?.cancelRequested || j?.cancelRequested);
+    const canStop = busy && s !== 'awaiting-impact' && pCan('POST', '/flow/action', 'cancel');
+    if (stopBtn) {
+      stopBtn.dataset.id = id;
+      stopBtn.hidden = !canStop;
+      stopBtn.disabled = Boolean(stopping);
+    }
+    if (sendBtn) sendBtn.hidden = canStop;
     // 在跑也能写（#1）：草稿留在这一单，做完再发；不自动发（发出去就是接着改，会替换还没看的改动）
-    input.placeholder = !canSendFollow ? '这一步要到电脑上做' : busy ? '还在做：可以先写下一句，草稿留在这一单，做完再发；要停就点右上「取消」' : (canRework ? '对这一单补充要求，在这一单上接着改（@ 引用文件，/ 命令）……  ' : '对这一单补充要求，同样的设置再做一次（@ 引用文件，/ 命令）……  ') + UX.keyHint(sendKey());
-    document.getElementById('lp-hint').textContent = busy ? '做完再发' : canRework ? '接着改' : '再做一次';
+    input.placeholder = !canSendFollow ? '这一步要到电脑上做' : busy ? '可以先写下一句，草稿留在这一单，做完再发。' : (canRework ? '对这一单补充要求，在这一单上接着改（@ 引用文件，/ 命令）……  ' : '对这一单补充要求，同样的设置再做一次（@ 引用文件，/ 命令）……  ') + UX.keyHint(sendKey());
+    document.getElementById('lp-hint').textContent = stopping ? '正在停止…' : busy ? '做完再发' : canRework ? '接着改' : '再做一次';
     if (j || d) { const b = d || j; lockCarry(`${exName(b.executor)}${b.model ? ' · ' + String(b.model).split('/').pop() : ''} · ${b.mode === 'write' ? '可改文件' : '只读'} · ${short(b.cwd || '')}`, busy, b.cwd || ''); }
     updateUnrelated(input, d || j);
     window.lpPhone?.sync?.();
@@ -356,6 +366,7 @@
     const v = d && d.id ? jvVerdict(d, stName) : { head: stName(s), text: '' };
     const files = (d && d.fileList) || [];
     const vr = d && d.verifyResult;
+    const checkingBase = s === 'preparing' && (b.verifyBaseAt || j?.verifyBaseAt);
     // 下方确实有确认按钮（本机开跑确认 / 敏感目录放行）才叫人往下看；还没读到时说在读，别让新手对着空白找
     const startUi = d && (d.start || b.sensitiveToolsBlock);
     const waitingForMe = s === 'awaiting-start' ? (startUi ? '等你允许开跑，请看下方的确认说明。' : '等你允许开跑：确认说明还在读取，稍等几秒；一直不出来就点「重新读取」。') :s === 'awaiting-impact' ? '等你确认会改到哪些地方，请看下方说明再决定。' : '';
@@ -367,7 +378,7 @@
     const top = [];
     if (j && j.offPeakAt && typeof flOffPeak === 'function') top.push(`<span class="muted" title="闲时单避开高峰价">已排到 ${esc(flOffPeak(j.offPeakAt))}（低谷价）</span>`);
     if (j && (j.held || j.offPeakAt) && pCan('POST', '/flow/action', 'urgent')) top.push(`<button class="btn sm" data-act="fl-do" data-a="urgent" data-id="${esc(id)}">现在就跑</button>`);
-    if (live(s) && s !== 'awaiting-impact' && pCan('POST', '/flow/action', 'cancel')) top.push(`<button class="btn sm" data-act="fl-do" data-a="cancel" data-id="${esc(id)}">取消</button>`);
+    if (live(s) && s !== 'awaiting-impact' && !b.cancelRequested && !j?.cancelRequested && pCan('POST', '/flow/action', 'cancel')) top.push(`<button class="btn sm" data-act="fl-do" data-a="cancel" data-id="${esc(id)}">取消</button>`);
     // 交棒（第 8 批）：在跑的放顶上（先收手再交），结束了的放底下那排
     const handoff = typeof flCanHandoff === 'function' && flCanHandoff(b) && pCan('POST', '/flow/action', 'handoff') ? `<button class="btn sm" data-act="fl-handoff" data-id="${esc(id)}" title="换一家或换个模型接着做">交棒</button>` : '';
     if (handoff && live(s)) top.push(handoff);
@@ -438,14 +449,16 @@
       if (pInPhone() && !pCan('POST', '/api/local-node')) c += '<p class="lp-phone-block">首次允许开跑要在电脑上确认</p>';
     }
     if (d.error && String(d.error).trim() && v.from !== 'error') c += `<div class="notice warn">${esc(d.error)}</div>`;
+    if (d.verifyBaseSkipped || j?.verifyBaseSkipped) c += '<div class="notice warn">起点验收超时，已跳过，以轮末验收为准</div>';
     c += fin;
     if (d.answer && !shownConcat) c += `<div class="lp-answer lp-msg">${answerHtml(d.answer)}${msgActs('a:' + id, d.answer, { quote: true })}</div>`;
     // 运行状态行（UX-C ④ D）：最近一步 · 用时（每秒走，clocks() 填）· token
     if (live(s) && !waitingForMe) {
       const tk = UX.tokSum(d.tok), t0 = (j && j.startedAt) || b.startedAt || 0;
       const liveText = s === 'queued' ? pace || '排队等开跑' : videoJob || !progress ? pace || '正在处理…' : '正在做 ' + progress;
-      // 执行者进度卡：家图标 + 最近一步 + 用时（每秒走）+ 工具次数，活着 / 卡住那句在第二行（模板单照旧走百分比那行）
-      if (s !== 'queued' && !videoJob) c += `<div class="lp-status lp-status-act"><span class="lp-spin" aria-hidden="true"></span>${UX.actCard({ ...b, ...(j || {}), status: s, startedAt: t0 }, { esc, exName })}${tk ? `<span class="lp-act-tok">${UX.kTok(tk)} tokens</span>` : ''}</div>`;
+      // 模板平时显示百分比，起点验收和中止时也要让人看清正在等什么。
+      const showStage = !videoJob || b.cancelRequested || j?.cancelRequested || checkingBase;
+      if (s !== 'queued' && showStage) c += `<div class="lp-status lp-status-act"><span class="lp-spin" aria-hidden="true"></span>${UX.actCard({ ...b, ...(j || {}), status: s, startedAt: t0 }, { esc, exName })}${tk ? `<span class="lp-act-tok">${UX.kTok(tk)} tokens</span>` : ''}</div>`;
       else c += `<div class="lp-status" role="status"><span class="lp-spin" aria-hidden="true"></span><span class="t">${esc(liveText)}</span>${pace && liveText !== pace ? `<span>${esc(pace)}</span>` : ''}${t0 ? `<span class="lp-clock" data-t0="${t0}" data-pre="用时 "></span>` : ''}${tk ? `<span>${UX.kTok(tk)} tokens</span>` : ''}</div>`;
     } else if (d.answer || files.length) {
       // 完成印章（UX-B #10）：用时 · 花费 · 改了几个文件
@@ -475,9 +488,13 @@
     }
     // 改动卡片：文件数、验收 / 预审 / 风险、批准
     const chips = [];
-    if (d.verify) chips.push(!vr ? `<span class="badge">自动检查 <code>${esc(d.verify)}</code> 还没跑</span>` : vr.code === 0 ? `<span class="badge ok">${I.check}自动检查通过</span><code class="lp-cmd">${esc(d.verify)}</code>` : `<span class="badge off">自动检查没过（退出码 ${esc(vr.code)}），点上面「检查」看哪里报错</span><code class="lp-cmd">${esc(d.verify)}</code>`);
+    if (d.verify && !checkingBase) {
+      if (s === 'verifying') chips.push(`<span class="badge">正在做轮末验收 <code>${esc(d.verify)}</code></span>`);
+      else if (!vr) chips.push(`<span class="badge">轮末验收 <code>${esc(d.verify)}</code> 还没跑</span>`);
+      else chips.push(vr.code === 0 ? `<span class="badge ok">${I.check}自动检查通过</span><code class="lp-cmd">${esc(d.verify)}</code>` : `<span class="badge off">自动检查没过（退出码 ${esc(vr.code)}），点上面「检查」看哪里报错</span><code class="lp-cmd">${esc(d.verify)}</code>`);
+    }
     // N1 ④ 找不到测试：标「未自动检查」，不算风险项；留着冲突标记才算
-    else { const hint = flUnchecked(d); if (hint) chips.push(hint); }
+    if (!d.verify) { const hint = flUnchecked(d); if (hint) chips.push(hint); }
     if (d.verifyAuto && d.verify) chips.push(`<span class="small muted">自动认出：${esc(d.verifyAuto)}</span>`);
     if (d.review) chips.push(d.review.dropped ? '<span class="badge">预审没做成</span>' : !d.review.verdict ? '<span class="badge warn">预审中</span>' : `<span class="badge ${d.review.verdict === '通过' ? 'ok' : 'off'}" title="${esc(d.review.summary || '')}">预审${esc(d.review.verdict)}</span>`);
     const badge = flRiskBadge(d);

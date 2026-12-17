@@ -8,6 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const crypto = require('node:crypto');
 
 const { fixture } = require('./helpers/vps-run.js');
+const vpsOnly = { skip: process.platform !== 'linux' && '本机控制面通过 Linux /proc 固定副本目录' };
 // board-5 的完整日志基线，时间和随机单号在比较前归一化。
 const ended = 'Cursor 结束（退出码 0）', checking = '验收：fixture-check', rejected = '验收没通过（退出码 1）';
 const approved = ['验收通过', '等你批准：派单时要求先给你看'];
@@ -24,9 +25,60 @@ const cases = {
   retry: ['running','verifying','running','verifying','settling','awaiting'], cascade: ['running','verifying','settling','awaiting','rejected'],
   partial: ['running','settling','failed'], cancel: ['running','cancelled']
 };
+for (const stage of ['copy', 'base', 'auto']) test('VPS 准备中可取消复制、起点验收，自动命令超时仍做轮末验收：' + stage,
+  vpsOnly, async t => {
+    const auto = stage === 'auto';
+    let pending, stopped = 0, expire;
+    const { list, post, cwd, prompts, recorded } = fixture(t, 'write', {
+      hold(proc, phase) {
+        if (phase !== (auto ? 'base' : stage)) return false;
+        pending = proc;
+        proc.kill = () => { stopped++; proc.emit('close', 143); };
+        return true;
+      },
+    });
+    if (auto) {
+      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+      const timer = global.setTimeout;
+      t.mock.method(global, 'setTimeout', (fn, ms, ...args) => {
+        if (ms === 180000) expire = fn;
+        return timer(fn, ms, ...args);
+      });
+    }
+    const [code, data] = await post('jobs', { executor: 'cursor', model: 'manual', cwd, prompt: '整理文件',
+      mode: 'write', ...(auto ? {} : { verify: 'fixture-check' }), needs_approval: true, retries: 0 });
+    assert.equal(code, 200, data.error);
+    const j = list[0], end = Date.now() + 8000;
+    while (!pending && !recorded.has(j.id) && Date.now() < end) await delay(5);
+    try {
+      assert.ok(pending, j.log); assert.equal(j.status, 'preparing'); assert.equal(j.proc, pending);
+      assert.equal(Boolean(j.verifyBaseAt), stage !== 'copy');
+      if (auto) {
+        assert.equal(j.verify, 'npm test'); assert.equal(typeof expire, 'function');
+        expire();
+      } else {
+        assert.equal((await post('action', { id: j.id, action: 'cancel' }))[0], 200);
+      }
+      assert.equal(stopped, 1);
+    } finally { if (pending && !stopped) pending.emit('close', 143); }
+    while (!recorded.has(j.id) && Date.now() < end) await delay(5);
+    assert.ok(recorded.has(j.id), j.log); assert.equal(j.verifyBaseAt, undefined);
+    assert.equal(prompts.length, auto ? 1 : 0, j.log);
+    assert.equal(j.status, auto ? 'awaiting' : 'cancelled', j.log);
+    if (auto) {
+      assert.equal(j.verifyBaseSkipped, true); assert.equal(j.verifyBase, undefined);
+      assert.match(j.log, /起点验收超时，已跳过，以轮末验收为准[\s\S]*验收：npm test[\s\S]*验收通过/);
+    }
+  });
+
 for (const [name, sequence] of Object.entries(cases)) test('本机协议往返保留状态、日志和补丁：' + name,
-  { skip: process.platform !== 'linux' && '本机控制面通过 Linux /proc 固定副本目录' }, async t => {
-    const { states, prompts, cwd, post, list, recorded, cancel, f } = fixture(t, name);
+  vpsOnly, async t => {
+    let readCopy;
+    const { states, prompts, cwd, post, list, recorded, cancel, f } = fixture(t, name, name === 'read' ? {
+      execute(wt) {
+        readCopy = ['work/.git/HEAD', 'base.git', 'client.git'].map(file => fs.existsSync(path.join(path.dirname(wt), file)));
+      },
+    } : {});
     const [code, result] = await post('jobs', { executor: 'cursor', model: 'manual', cwd, title: '回归', prompt: '回归',
       mode: name === 'read' ? 'read' : 'write', verify: 'fixture-check', save_verify: true, needs_approval: true, retries: 1 });
     assert.equal(code, 200, result.error);
@@ -45,7 +97,10 @@ for (const [name, sequence] of Object.entries(cases)) test('本机协议往返�
     const prefix = ['模型：manual（指定模型）', '自动挑 cursor 账号 default：额度未知，按默认估算'];
     if (name !== 'read') prefix.push('起点验收：fixture-check', '附上了开工前须知：验收命令、长命令');
     assert.deepEqual(normalized.split('\n'), [...prefix, 'Cursor（manual） 开始', ...endings[name]]);
-    if (name === 'read') assert.doesNotMatch(prompts[0], /ffmpeg -nostdin/);
+    if (name === 'read') {
+      assert.deepEqual(readCopy, [true, false, false], '只读单只建一份供执行者查询的 Git 元数据');
+      assert.doesNotMatch(prompts[0], /ffmpeg -nostdin/);
+    }
     else assert.match(prompts[0], /本单连续 15 分钟没输出[\s\S]*ffmpeg -nostdin/);
     for (const extra of prompts.slice(1)) assert.doesNotMatch(extra, /ffmpeg -nostdin|分钟没输出/);
     if (name === 'retry') assert.match(prompts[1], /^验收命令 `fixture-check` 没通过（退出码 1）/);
