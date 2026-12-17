@@ -1,0 +1,54 @@
+{
+  "_说明": "执行者真实报错样本。src=jobs 表示从 VPS flow/jobs.json 里抄的原文；src=log 表示 11-27～28 的进展 / 冷却记录、代码注释里记下的原文。供应商改了文案、出现新样子的报错，就把原文加进来，expect 写它应该被认成什么（'' = 认不出，应记 unclassified）。",
+  "cases": [
+    { "src": "jobs", "executor": "codex", "free": false, "expect": "codex_quota", "text": "unexpected status 402 Payment Required: {\"detail\":{\"code\":\"deactivated_workspace\"}}" },
+    { "src": "jobs", "executor": "codex", "free": false, "expect": "codex_quota", "text": "Codex 中途出错停了，改动可能不完整：Your workspace is out of credits. Ask your workspace owner to refill in order to continue." },
+    { "src": "log", "executor": "codex", "free": false, "expect": "codex_quota", "text": "{\"type\":\"error\",\"message\":\"You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Nov 28th, 2026 1:29 AM.\"}" },
+    { "src": "log", "executor": "codex", "free": false, "expect": "codex_quota", "text": "stream error: usage_limit_exceeded" },
+    { "src": "log", "executor": "opencode", "free": false, "expect": "pay", "text": "AI_APICallError: Insufficient Balance (HTTP 402)" },
+    { "src": "log", "executor": "opencode", "free": false, "expect": "pay", "text": "OpenCode 出错（退出码 1）：Error: 402 Payment Required" },
+    { "src": "log", "executor": "opencode", "free": true, "expect": "free_limit", "text": "AI_APICallError: Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day (HTTP 429)" },
+    { "src": "log", "executor": "opencode", "free": true, "expect": "free_limit", "text": "{\"error\":{\"message\":\"All providers are rate limited or exhausted\",\"type\":\"server_error\"}}" },
+    { "src": "log", "executor": "opencode", "free": true, "expect": "free_limit", "text": "Too Many Requests" },
+    { "src": "log", "executor": "codex", "free": false, "expect": "auth", "text": "Codex 出错（退出码 1）：Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again." },
+    { "src": "log", "executor": "grok", "free": false, "expect": "auth", "text": "Error: 401 Unauthorized" },
+    { "src": "log", "executor": "opencode", "free": true, "expect": "infra", "text": "{\"type\":\"server_error\",\"message\":\"Upstream request failed: Model is unavailable.\"}" },
+    { "src": "log", "executor": "codex", "free": false, "expect": "infra", "text": "stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses)" },
+    { "src": "log", "executor": "cursor", "free": false, "expect": "infra", "text": "Error: connect ETIMEDOUT 104.18.20.1:443" },
+    { "src": "jobs", "executor": "codex", "free": false, "expect": "", "text": "真目录在这期间改过，补丁合不进去：error: patch failed: local/update.js:59；error: local/update.js: patch does not apply" },
+    { "src": "log", "executor": "opencode", "free": true, "expect": "infra", "text": "AI_APICallError: 503 Service Unavailable" },
+    { "src": "log", "executor": "grok", "free": false, "expect": "infra", "text": "request failed with status code 502" },
+    { "src": "log", "executor": "codex", "free": false, "expect": "", "text": "Codex 出错（退出码 1）：TypeError: Cannot read properties of undefined (reading 'map') at render (src/list.js:559:12)" },
+    { "src": "log", "executor": "opencode", "free": false, "expect": "", "text": "有一步要人工确认（rm -rf build），后台跑没人点同意被自动拒绝，任务就停了" },
+    { "src": "log", "executor": "codex", "free": false, "expect": "", "text": "Codex 出错（退出码 2）：error: unexpected argument '--frobnicate' found" },
+    { "src": "log", "executor": "agy", "free": false, "expect": "executor", "text": "反重力要跑的命令被拦下后没有换办法接着做，整轮作废（没有给出结论）。只读单不让反重力跑命令：换个执行者，或把档位调高（轻档模型被拦后常直接收工）再试" }
+  ],
+  "_chatModel说明": "对话里主控 Claude「这个模型用不了」的原文，抄自 VPS 会话记录里的接口报错；CHAT_MODEL_RE 要全认出来。",
+  "chatModel": [
+    "Fable 5.2 requires usage credits. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.",
+    "There's an issue with the selected model (fable-5.2). It may not exist or you may not have access to it. Run --model to pick a different model."
+  ],
+  "_verifyEnv说明": "验收命令输出里的环境类失败原文（node / npm / curl / ssh 的标准报错格式）；VERIFY_ENV_RE 要全认出来，verifyCode 里的代码类失败一条都不能认。",
+  "verifyEnv": [
+    "Error: connect ECONNREFUSED 127.0.0.1:5432\n    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1555:16)",
+    "npm ERR! code E429\nnpm ERR! 429 Too Many Requests - GET https://registry.npmjs.org/left-pad",
+    "Error: getaddrinfo EAI_AGAIN registry.npmjs.org",
+    "curl: (6) Could not resolve host: api.example.com",
+    "ssh: connect to host 10.0.0.2 port 22: Connection timed out",
+    "Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}} status code 429"
+  ],
+  "verifyCode": [
+    "not ok 5 - 额度查询限流退避\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal",
+    "FAIL src/quota.test.ts > shows remaining quota",
+    "not ok 2 - 超时自动降级"
+  ],
+  "gateway": [
+    { "status": 400, "body": "credit balance is too low", "type": "balance" },
+    { "status": 429, "body": "", "type": "rate" },
+    { "status": 502, "body": "Too Many Requests", "type": "rate" },
+    { "status": 403, "body": "", "type": "auth" },
+    { "status": 529, "body": "", "type": "overload" },
+    { "status": 502, "body": "new upstream error message", "type": "other" },
+    { "status": 400, "body": "invalid field", "type": "client" }
+  ]
+}

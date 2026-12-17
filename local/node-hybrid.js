@@ -1,0 +1,253 @@
+'use strict';
+// 混合存底（N1 ②）：以音视频为主的文件夹（几十上百 GB 素材）派单时——
+//   小文件（脚本、字幕、工程文件、配置）照旧存底：进 Git、复制到副本、审阅、可恢复；
+//   超过阈值的音视频、压缩包不进存底、不复制，执行者直接读原文件夹里的原片；
+//   原片在这一单跑的期间只读：Windows 上给原片加拒绝写入 / 删除 / 改名的权限项（目录加拒绝删除子项），
+//   Linux 上去掉写权限（bwrap 隔离时原文件夹只读挂载）。由系统拦，不靠提示词。
+//   所有输出写到 输出/<单号>/，几单并行互不覆盖；「恢复原样」= 小文件恢复 + 删掉这一单的输出文件夹。
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const { MEDIA } = require('./project-map.js');
+
+const OUT_DIR = '输出';
+const ARCHIVE = /\.(?:zip|rar|7z|tar|gz|tgz|bz2|xz|iso|dmg)$/i;
+const BIG = 50 * 1024 ** 2; // 其他类型超过 50 MB 也不进存底
+const MARK = 'loop-hybrid'; // .git 里有这个文件 = 回环建的混合存底
+const HEAVY = new Set(['node_modules', '.venv', 'venv', '__pycache__', '.cache', '.git']);
+const SCAN_CAP = 200000;
+
+const isMedia = (name, size) => MEDIA.test(name) || ARCHIVE.test(name) || size > BIG;
+const posix = rel => rel.split(path.sep).join('/');
+
+// 找出不进存底的大文件（相对路径，/ 分隔）：音视频、压缩包、超过 50 MB 的；输出文件夹不算
+async function bigFiles(root) {
+  const list = [];
+  let seen = 0;
+  async function walk(dir) {
+    let entries; try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (++seen > SCAN_CAP) return;
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (HEAVY.has(e.name) || dir === root && e.name === OUT_DIR) continue;
+        await walk(abs); continue;
+      }
+      if (!e.isFile()) continue;
+      let size = 0; try { size = (await fsp.stat(abs)).size; } catch { continue; }
+      if (isMedia(e.name, size)) list.push(posix(path.relative(root, abs)));
+    }
+  }
+  await walk(root);
+  return list;
+}
+
+// 这一单该不该走混合存底：回环建过混合存底的直接认；还没存底的，按项目地图的判断（以音视频为主）
+async function detect(root) {
+  if (fs.existsSync(path.join(root, '.git'))) return fs.existsSync(path.join(root, '.git', MARK));
+  // 以音视频为主，或大到没法整个存底（大头是大文件）：都只给小文件存底
+  const { describe, SNAP_BYTES } = require('./project-map.js');
+  const d = await describe(root, false);
+  return d.kind === 'video' || d.bytes > SNAP_BYTES;
+}
+
+// 大文件写进 .git/info/exclude（按文件逐条，不动用户文件夹里的 .gitignore）；之后新加的素材每单开跑前补进去
+function writeExclude(root, big) {
+  const file = path.join(root, '.git', 'info', 'exclude');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const have = new Set(old.split(/\r?\n/));
+  const esc = rel => '/' + rel.replace(/([[\]*?!#\\ ])/g, '\\$1');
+  const head = have.has('# 回环混合存底：音视频和大文件不进存底') ? [] : ['', '# 回环混合存底：音视频和大文件不进存底', '/' + OUT_DIR + '/',
+    ...[...HEAVY].filter(n => n !== '.git').map(n => n + '/'), '*.log', 'Thumbs.db', '.DS_Store'];
+  const add = big.map(esc).filter(line => !have.has(line));
+  if (head.length || add.length) fs.appendFileSync(file, [...head, ...add].join('\n') + '\n');
+}
+
+// 准备混合存底：没存过底就建（git init + 只提交小文件），存过就补上新出现的大文件。返回 { root, big } 或 null（不是混合存底）
+async function prepare(project, dir, { log = () => {}, git, gitBinary } = {}) {
+  const root = require('./node-config.js').folderRoot(project.path, dir);
+  if (!await detect(root)) return null;
+  const big = await bigFiles(root);
+  if (fs.existsSync(path.join(root, '.git'))) { writeExclude(root, big); return { root, big }; }
+  try { gitBinary(); } catch { throw Error('处理视频文件夹需要本机装 Git：回环用它给脚本、字幕这些小文件存底，不满意能恢复原样。装好 Git（git-scm.com）后再派'); }
+  log(`第一次处理这个视频文件夹：脚本、字幕这些小文件先存一份底（${big.length} 个音视频和大文件不复制、不存底，直接读原文件，跑的时候只读）`);
+  try {
+    await git(root, ['init', '-q']);
+    fs.writeFileSync(path.join(root, '.git', MARK), 'v1\n'); // guard:ok 混合存底标记，内容固定
+    writeExclude(root, big);
+    await git(root, ['add', '-A']);
+    await git(root, ['-c', 'user.name=回环', '-c', 'user.email=loop@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '--no-verify', '-m', '回环：第一次处理前的存底（只含小文件）']);
+  } catch (e) {
+    try { fs.rmSync(path.join(root, '.git'), { recursive: true, force: true }); } catch { /* 删不掉就留着，下次认出来接着用 */ }
+    throw Object.assign(Error('给小文件存底失败，文件夹没被改动：' + e.message), { detail: e.detail });
+  }
+  return { root, big };
+}
+
+function outDir(root, id) {
+  if (!/^[\w-]{1,80}$/.test(id)) throw Error('单号无效');
+  return path.join(root, OUT_DIR, id);
+}
+
+// 接力单会把自己的输出目录交给 AI 写，逐层确认没有被链接到别处。
+async function ensureOut(root, id) {
+  const out = outDir(root, id);
+  for (const dir of [path.dirname(out), out]) {
+    await fsp.mkdir(dir, { recursive: true });
+    if (!(await fsp.lstat(dir)).isDirectory()) throw Error('输出文件夹不能是链接');
+  }
+  return out;
+}
+
+// ---- 原片只读 ----
+function lockFile(dir, id) { return path.join(dir, 'hybrid-locks', id + '.json'); }
+let sidCache = null;
+function userSid(run) {
+  if (sidCache && run === defaultRun) return sidCache;
+  const out = run(sys('whoami'), ['/user', '/fo', 'csv', '/nh']);
+  const sid = /"(S-1-[\d-]+)"/.exec(out)?.[1];
+  if (!sid) throw Error('读不到当前用户编号，原片无法设为只读');
+  if (run === defaultRun) sidCache = sid;
+  return sid;
+}
+// 用系统自带的 whoami / icacls：PATH 里排在前面的 Git 自带 whoami 不认 /user
+const sys = name => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', name + '.exe');
+function defaultRun(cmd, args) {
+  return require('child_process').execFileSync(cmd, args, { windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+const DENY_FILE = '(WD,AD,WEA,WA,DE)', DENY_DIR = '(DC)';
+function stampOf(abs) { try { const s = fs.statSync(abs); return s.size + '/' + Math.round(s.mtimeMs); } catch { return 'missing'; } }
+
+// 别的单还锁着的记录（并行时几单读同一批原片）：解锁时跳过它们还占着的文件，原始权限沿用最早那份记录
+function heldBy(dir, self) {
+  const locks = path.join(dir, 'hybrid-locks');
+  let names = []; try { names = fs.readdirSync(locks); } catch { return []; }
+  const list = [];
+  for (const name of names) {
+    if (!name.endsWith('.json') || name === path.basename(self)) continue;
+    try { list.push(JSON.parse(fs.readFileSync(path.join(locks, name), 'utf8'))); } catch { /* 记录坏了就不算 */ }
+  }
+  return list;
+}
+
+// 开跑前锁住原片，返回 release()（跑完解锁并核对原片有没有被动过）。锁的记录先落盘，节点中途退出也能在下次启动时解开。
+// 几单并行锁同一批文件时按记录计数：最后一单跑完才真正解开（N1 ③）。
+async function protect({ dir, root, big, id, platform = process.platform, run = defaultRun }) {
+  const files = [...new Set(big.map(rel => path.join(root, ...rel.split('/'))))];
+  const dirs = [...new Set(files.map(f => path.dirname(f)))];
+  const before = Object.fromEntries(files.map(f => [f, stampOf(f)]));
+  const record = { root, files, dirs, platform, modes: {} };
+  const others = heldBy(dir, lockFile(dir, id));
+  const { writeJson } = require('../remote/jsonfile.js');
+  fs.mkdirSync(path.dirname(lockFile(dir, id)), { recursive: true });
+  if (platform === 'win32') {
+    record.sid = userSid(run);
+    if (!writeJson(lockFile(dir, id), record)) throw Error('原片只读记录保存失败');
+    try {
+      for (const f of files) run(sys('icacls'), [f, '/deny', '*' + record.sid + ':' + DENY_FILE, '/q']);
+      for (const d of dirs) run(sys('icacls'), [d, '/deny', '*' + record.sid + ':' + DENY_DIR, '/q']);
+    } catch (e) { release(record, run, others); fs.rmSync(lockFile(dir, id), { force: true }); throw Error('原片设为只读失败，这一单没开跑：' + (e.stderr || e.message)); }
+  } else {
+    const earlier = Object.assign({}, ...others.map(r => r.modes || {}).reverse()); // 已被别的单锁着的，原始权限认那份记录
+    for (const f of files) { try { record.modes[f] = earlier[f] ?? (fs.statSync(f).mode & 0o7777); } catch { /* 文件不见了就跳过 */ } }
+    if (!writeJson(lockFile(dir, id), record)) throw Error('原片只读记录保存失败');
+    for (const f of Object.keys(record.modes)) fs.chmodSync(f, record.modes[f] & ~0o222);
+  }
+  return {
+    files,
+    release() {
+      release(record, run, heldBy(dir, lockFile(dir, id)));
+      fs.rmSync(lockFile(dir, id), { force: true });
+      return files.filter(f => stampOf(f) !== before[f]).map(f => posix(path.relative(root, f)));
+    },
+  };
+}
+function release(record, run = defaultRun, others = []) {
+  const held = new Set(others.flatMap(r => [...(r.files || []), ...(r.dirs || [])]));
+  if (record.platform === 'win32') {
+    for (const p of [...record.files, ...record.dirs]) { if (held.has(p)) continue; try { run(sys('icacls'), [p, '/remove:d', '*' + record.sid, '/q']); } catch { /* 文件已不在 */ } }
+  } else {
+    for (const [f, mode] of Object.entries(record.modes || {})) { if (held.has(f)) continue; try { fs.chmodSync(f, mode); } catch { /* 文件已不在 */ } }
+  }
+}
+// 节点启动时调用：上次中途退出没解开的锁全部解开
+function recover(dir, run = defaultRun) {
+  const locks = path.join(dir, 'hybrid-locks');
+  let names = []; try { names = fs.readdirSync(locks); } catch { return 0; }
+  let n = 0;
+  for (const name of names.filter(x => x.endsWith('.json'))) {
+    try { release(JSON.parse(fs.readFileSync(path.join(locks, name), 'utf8')), run); n++; } catch { /* 记录坏了就丢掉 */ }
+    fs.rmSync(path.join(locks, name), { force: true });
+  }
+  return n;
+}
+
+// 这一单的产出：输出/<单号>/ 里的文件（相对 输出/<单号>/，带大小），最多列 200 个
+async function outputs(out) {
+  const list = [];
+  async function walk(d) {
+    let entries; try { entries = await fsp.readdir(d, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (list.length >= 200) return;
+      const abs = path.join(d, e.name);
+      if (e.isDirectory()) await walk(abs);
+      else if (e.isFile()) list.push({ path: posix(path.relative(out, abs)), size: (await fsp.stat(abs).catch(() => ({ size: 0 }))).size });
+    }
+  }
+  await walk(out);
+  return list;
+}
+
+// 「恢复原样」：删掉这一单的 输出/<单号>/。只删回环建的这一层，链接只拆链接不跟进去
+async function dropOutputs(dir, config, drop) {
+  try {
+    if (!drop || typeof drop.id !== 'string' || typeof drop.project !== 'string') throw Error('请求格式无效');
+    const project = (config.projects || []).find(p => p.id === drop.project);
+    if (!project) throw Error('这台电脑上没有这个项目');
+    const root = require('./node-config.js').folderRoot(project.path, dir);
+    const out = outDir(root, drop.job);
+    const st = fs.lstatSync(out, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) fs.unlinkSync(out);
+    else if (st) await fsp.rm(out, { recursive: true, force: true, maxRetries: 3 });
+    return { id: drop.id, ok: true };
+  } catch (e) { return { id: drop?.id, ok: false, error: '删输出失败：' + e.message }; }
+}
+
+// 从项目根核对整个路径。单独检查文件本身会漏掉中间目录的链接。
+function isProjectFile(root, abs) {
+  if (!abs.startsWith(root + path.sep)) return false;
+  try {
+    return fs.lstatSync(abs).isFile() && fs.realpathSync(abs) === path.join(fs.realpathSync(root), path.relative(root, abs));
+  } catch { return false; } // 文件已移走或无法读取
+}
+
+// 下游单的输入（N1 ③）：上游各单 输出/<上游单号>/ 里列出的文件。只认那一层里真实存在的普通文件，最多 200 个；
+// 返回 { rel（相对原文件夹，/ 分隔）, abs }，跑的时候跟原片一起设为只读。
+// 拼接核对时用 { job, file, abs }，找不到的文件 abs 为 null，沿用清单顺序。
+function inputFiles(root, inputs, { includeMissing = false } = {}) {
+  const list = [];
+  for (const it of Array.isArray(inputs) ? inputs : []) {
+    let base; try { base = outDir(root, it.job); } catch { continue; }
+    for (const rel of Array.isArray(it.files) ? it.files : []) {
+      if (list.length >= 200) return list;
+      if (typeof rel !== 'string' || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) continue;
+      const abs = path.join(base, ...rel.split('/'));
+      if (!abs.startsWith(base + path.sep)) continue;
+      const file = isProjectFile(root, abs);
+      // 普通下游仍只看存在的文件。拼接要逐项核对，保留单号，不能靠同名文件反推来自哪一单。
+      if (includeMissing) list.push({ job: it.job, file: rel, abs: file ? abs : null });
+      else if (file) list.push({ rel: posix(path.relative(root, abs)), abs });
+    }
+  }
+  return list;
+}
+
+function promptNote(root, out, inputs = []) {
+  return '\n\n---\n（视频文件夹）这一单在副本里只放了脚本、字幕、工程文件这些小文件；音视频原片没有复制，直接读原文件夹：' + root +
+    '\n原片是只读的（改写、删除、改名都会失败），加特效、降噪、剪辑一律读原片、写新文件。' +
+    '\n所有输出文件写到：' + out + '（已建好；别写到别处，几单并行时各写各的）。' +
+    (inputs.length ? '\n上一步的输出（这一单的输入）在：\n' + inputs.map(p => '- ' + p).join('\n') : '');
+}
+
+module.exports = { prepare, detect, bigFiles, writeExclude, outDir, ensureOut, protect, recover, outputs, dropOutputs, isProjectFile, inputFiles, promptNote, OUT_DIR, MARK };

@@ -1,0 +1,54 @@
+# 完成门禁：推到 master 和每个合并请求都跑守卫规则 + 单元测试。零依赖，不用 npm install。
+# Node 18 是 VPS 上的版本，22 是本机的版本，两边都要过。
+#
+# 省额度（12-14）：私有仓库每月免费额度有限，12 月 8 天就用完、之后检查全部没跑。所以：
+# - 只在 master 的推送和合并请求上跑（工作分支推送不跑，免得和合并请求重复跑两遍）
+# - 同一分支有新推送就取消还没跑完的旧一轮
+# - 只改了测试不会读的文件（验收文档、排期、界面草稿、发版说明、手机 App 工程）时不跑；手机页外壳 product/mobile/shell/ 测试要读，照跑
+#   （用 paths 加 ! 排除再放回，后写的优先；paths-ignore 不能放回）
+# - Windows 单价是 Linux 的近两倍，只留本机在用的 Node 22；Node 18 只在 Linux（VPS 的组合）上跑
+name: 检查
+on:
+  push:
+    branches: [master]
+    paths:
+      - '**'
+      - '!docs/acceptance/**'
+      - '!docs/benchmark-schedule.md'
+      - '!docs/loop-ui-mock/**'
+      - '!product/notes/**'
+      - '!product/mobile/**'
+      - 'product/mobile/shell/**' # 手机页外壳测试会读，改了要跑
+      - '!.github/workflows/mobile.yml'
+  pull_request:
+    paths: # 和上面那份保持一致
+      - '**'
+      - '!docs/acceptance/**'
+      - '!docs/benchmark-schedule.md'
+      - '!docs/loop-ui-mock/**'
+      - '!product/notes/**'
+      - '!product/mobile/**'
+      - 'product/mobile/shell/**' # 手机页外壳测试会读，改了要跑
+      - '!.github/workflows/mobile.yml'
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    # ubuntu + windows 两边都绿才算过（docs/windows-native-plan.md 第 3 节）；Windows 上不适用的测试在测试里跳过并写明原因
+    runs-on: ${{ matrix.os }}
+    # Windows 跑全量测试比 Linux 慢好几倍（Linux 4–6 分钟），15 分钟不够会被掐掉算「取消」
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 15 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 18 }
+          - { os: ubuntu-latest, node: 22 }
+          - { os: windows-latest, node: 22 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test

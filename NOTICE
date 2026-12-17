@@ -1,0 +1,115 @@
+回环 (Loop)
+Copyright 2026 dog
+
+本产品以 Apache License 2.0 发布（见 LICENSE）。
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+======================================================================
+一、商标声明 / Trademarks
+======================================================================
+
+「回环」「Loop（回环）」名称和回环图标是我们的标识，不随 Apache License 2.0
+授出（参见该许可证第 6 条）。你可以按许可证使用、修改和再分发代码；但发布修改版
+或衍生产品时，请换用你自己的名称和图标，不要让人误以为是官方版本。
+
+"回环" / "Loop (回环)" and the Loop icon are not licensed under the Apache
+License 2.0 (see Section 6 of the License). Forks and derivative works must
+use their own name and icon.
+
+Claude、Claude Code 是 Anthropic 的商标；Codex 是 OpenAI 的商标；Antigravity
+（反重力）是 Google 的商标；其他产品名称归各自所有者。回环与这些公司没有关联，
+只是调用用户自己安装、登录的官方程序。
+
+回环与 Anthropic、OpenAI、Google 无关联；内置萌宠为同人风格原创形象，相关名称和
+商标归各自所有者。
+Loop is not affiliated with Anthropic, OpenAI or Google. The built-in desktop
+pets are original fan-style characters; the related names and trademarks
+belong to their respective owners.
+
+内置萌宠形象（local/public/loop/pet/packs/ 下 claude-genki、claude-quiet、
+gemini-twin、gemini-cat 四套）和回环名称、图标一样，属于回环的品牌形象，
+© 湖北省狗子课堂教育科技有限责任公司，不随 Apache License 2.0 授出：可以随本
+仓库原样分发、在回环及其未改名的构建中使用；发布修改版或衍生产品时请移除或换成
+你自己的形象，也不要单独拿去用作别的产品或商品。generic 占位形象随代码按
+Apache-2.0 授出。codex-zzp 一套另有协议，见下文第二节第 3 条。
+
+The built-in pet artwork in local/public/loop/pet/packs/ (claude-genki,
+claude-quiet, gemini-twin, gemini-cat) is part of the Loop brand, like the
+name and icon, and is NOT licensed under the Apache License 2.0. You may
+redistribute it unmodified with this repository and use it in Loop builds;
+forks and derivative works must remove or replace it and must not use it for
+other products or merchandise. The generic placeholder pet is Apache-2.0.
+The codex-zzp pack has its own license (see section 2, item 3).
+
+======================================================================
+二、随源码分发的第三方内容
+======================================================================
+
+1. Noto Sans SC 字体子集
+   位置：local/public/loop/fonts/
+   协议：SIL Open Font License 1.1，全文见 local/public/loop/fonts/OFL.txt
+   出处：Google Noto 字体项目
+
+2. Rust 依赖（编译桌面窗口 product/window 和手机 App product/mobile 时由 cargo
+   下载，不在本仓库中，编进可执行文件）
+   绝大多数为 MIT 或 MIT/Apache-2.0 双许可，另有 BSD-3-Clause、ISC、Zlib、
+   Apache-2.0 WITH LLVM-exception。需要特别说明的：
+
+   - MPL-2.0（文件级弱 copyleft）：cssparser、cssparser-macros、dtoa-short、
+     selectors、option-ext。我们没有修改这些 crate；它们的源码可从 crates.io
+     获取。若你修改了这些 crate 本身的文件，需按 MPL-2.0 公开那些文件。
+   - Unicode-3.0：icu_* 系列、zerovec 等（含 Unicode 数据）。按协议要求保留其
+     版权和许可声明，原文随各 crate 源码提供，见 https://www.unicode.org/license.txt
+   - r-efi 为 MIT OR Apache-2.0 OR LGPL-2.1-or-later，我们选用 MIT。
+
+   发行安装包时，完整的逐 crate 许可证清单可用 `cargo about` 等工具从
+   Cargo.lock 生成。
+
+3. Codex 萌宠形象（动作包 codex-zzp）
+   位置：local/public/loop/pet/packs/codex-zzp/
+   版权：© ZipZipPipe（CrossPet / lokicorvus 二创）
+   协议：CC BY-NC-SA 4.0，经作者授权随本仓库分发，不随 Apache-2.0 授出；
+         他人使用需遵守 CC BY-NC-SA 4.0 或另行取得作者授权。
+         全文见 local/public/loop/pet/packs/codex-zzp/LICENSE.txt
+   The Codex pet artwork is © ZipZipPipe (derivative of CrossPet / lokicorvus),
+   licensed under CC BY-NC-SA 4.0 and distributed here with the author's
+   permission. It is NOT licensed under the Apache License 2.0.
+
+======================================================================
+三、运行时按需下载的组件（不随源码或安装包分发）
+======================================================================
+
+以下语音组件只在用户于设置里主动下载时，从上游发布地址（或其镜像）
+下载到本机，并核对大小和哈希。回环不对这些模型做修改。
+
+1. sherpa-onnx 运行时（npm 包 sherpa-onnx-node 及对应平台插件）
+   出处：k2-fsa/sherpa-onnx  https://github.com/k2-fsa/sherpa-onnx
+   协议：Apache-2.0
+
+2. Fun-ASR-Nano 语音识别模型（sherpa-onnx 转换版 int8）
+   上游：FunAudioLLM/Fun-ASR-Nano-2512
+   协议：Apache-2.0（以上游模型卡为准；sherpa-onnx 转换仓库未另行声明）
+
+3. Qwen3-ASR 0.6B 语音识别模型（sherpa-onnx 转换版 int8，「高精度」档）
+   上游：Qwen/Qwen3-ASR-0.6B（阿里巴巴通义千问团队）
+   协议：Apache-2.0
+
+4. MeloTTS 中英朗读模型（vits-melo-tts-zh_en）
+   上游：myshell-ai/MeloTTS，Copyright (c) 2024 MyShell.ai
+   协议：MIT（模型包内附 LICENSE）；分词词典来自 jieba（MIT）
+
+5. silero VAD 断句模型（silero_vad.onnx）
+   上游：snakers4/silero-vad
+   协议：MIT
+
+6. CT-Transformer 标点模型（可选下载）
+   文件：sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8
+   上游：FunASR 项目（阿里巴巴达摩院 / 通义实验室）发布的 CT-Transformer
+         标点模型，由 k2-fsa/sherpa-onnx 转换为 ONNX
+         https://github.com/modelscope/FunASR
+   协议：FunASR 模型协议（FunASR MODEL_LICENSE），要求注明出处：
+         使用、修改、分享时须注明模型来源和作者，并保留模型名称。
+         该协议不同于 Apache-2.0，请在下载前自行阅读上游协议全文。
+
+云端语音识别（阿里云百炼 qwen3-asr-flash）和云端朗读（qwen3-tts-flash）为 API 调用，使用用户自己的 Key，
+受阿里云服务条款约束，不涉及模型分发。

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>回环 · 手机接力</title>
+<link rel="stylesheet" href="/m.css">
+<script src="/m-channel.js" defer></script>
+<script src="/m-media.js" defer></script>
+<script src="/m-loader.js" defer></script>
+<script src="/m.js" defer></script>
+<script src="/m-push.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <button type="button" class="back" id="b-back" hidden aria-label="返回看板">‹ 看板</button>
+  <h1 id="title">回环</h1>
+  <span id="connection" role="status">正在连接…</span><span class="dot" id="dot" aria-hidden="true"></span>
+</header>
+<p class="banner" id="banner" role="status" hidden></p>
+<p class="banner" id="simple" role="status" hidden></p>
+<p class="toast" id="toast" role="status" hidden></p>
+
+<main>
+  <div class="actions"><button type="button" id="b-push" class="ghost" hidden>开启提醒</button></div>
+  <section id="v-pair" hidden>
+    <h2>手机接力</h2>
+    <p id="pair-msg">在电脑上打开回环 → 设置 → 手机接力 → 配对手机，用手机相机扫二维码。</p>
+    <progress id="loading" aria-label="正在取电脑上的界面" max="100" hidden></progress>
+    <p class="hint">改动经回环云端转发，全程加密，云端看不到内容。</p>
+  </section>
+
+  <section id="v-board" hidden>
+    <div id="needs-wrap">
+      <h2>需要你处理 <span class="count" id="needs-n"></span></h2>
+      <ul class="list" id="needs"></ul>
+    </div>
+    <h2>最近的任务 <span class="count" id="runs-n"></span></h2>
+    <ul class="list" id="runs"></ul>
+    <div id="tickets-wrap" hidden>
+      <h2>看板</h2>
+      <ul class="list" id="tickets"></ul>
+    </div>
+    <p class="hint" id="board-at"></p>
+  </section>
+
+  <section id="v-job" hidden>
+    <p class="status" id="j-status" role="status"></p>
+    <p class="err" id="j-error" hidden></p>
+    <p class="block" id="j-block" hidden></p>
+    <p class="block" id="j-check" hidden></p>
+    <p class="block" id="j-cut" hidden></p>
+    <p class="status" id="j-pending" role="status" hidden></p>
+    <div class="actions" id="j-actions">
+      <button type="button" class="ghost" id="b-retry" hidden>重新读取</button>
+      <button type="button" id="b-approve" hidden>批准合入</button>
+      <button type="button" class="ghost" id="b-rework" hidden>打回</button>
+      <button type="button" class="danger" id="b-cancel" hidden>中止</button>
+    </div>
+    <details id="j-verify-box" hidden><summary id="j-verify-sum">检查结果</summary><pre id="j-verify"></pre></details>
+    <details id="j-answer-box" hidden><summary>执行者的回复</summary><pre id="j-answer"></pre></details>
+    <h3 id="j-files-h">改动</h3>
+    <div id="j-diff"></div>
+    <details id="j-log-box"><summary>日志</summary><pre id="j-log"></pre></details>
+  </section>
+</main>
+<!--ICP-->
+</body>
+</html>

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPS 控制台 · 登录</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('vpsc-theme')||'minimal';if(localStorage.getItem('vpsc-auto-dark')==='1'&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="style.css">
+<script src="titlebar.js"></script>
+<link rel="stylesheet" href="setup.css">
+</head>
+<body class="solo">
+<div class="auth">
+  <section class="auth-side">
+    <img src="icon.svg" alt="" width="46" height="46">
+    <h1>VPS 控制台</h1>
+    <p>把一台 Linux 服务器变成你的云端工作站。登录一次，按步骤自动搭好，之后在这一个窗口里用。</p>
+    <ul class="auth-feat">
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-6v2h3v2H7v-2h3v-2H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 2v9h14V6z"/></svg><div><b>远程桌面</b><span>带 Chrome 和拼音输入法，画面随窗口大小走</span></div></li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 2v12h16V6zm2.3 2.3 4 3.7-4 3.7-1.4-1.4L7.6 12 4.9 9.7zM12 15h6v2h-6z"/></svg><div><b>网页终端</b><span>tmux 会话常驻，断网重连不丢</span></div></li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-7l-5 4v-4H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm1 2v10h4v2l2.5-2H19V5zm2 2h10v2H7zm0 4h7v2H7z"/></svg><div><b>Claude / Codex 工作台</b><span>多账号切换、额度和上下文一眼可见</span></div></li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5zm0 2.1L6 6.4V11c0 3.9 2.5 7.4 6 8.9 3.5-1.5 6-5 6-8.9V6.4z"/></svg><div><b>只走 SSH</b><span>所有服务只监听服务器的 127.0.0.1，不在公网开端口</span></div></li>
+    </ul>
+    <div class="auth-foot" id="foot"></div>
+  </section>
+
+  <section class="auth-main">
+    <div class="banner" id="cur-banner" hidden>
+      <div class="grow" id="cur-text"></div>
+      <a class="btn primary" href="/">回到控制台</a>
+    </div>
+
+    <section id="saved-sec" hidden>
+      <h2>已保存的服务器</h2>
+      <div class="srv-list" id="srv-list"></div>
+    </section>
+
+    <section>
+      <h2 id="form-title">登录服务器</h2>
+      <form class="login-card" id="f" autocomplete="off">
+        <div class="g2">
+          <label class="field">服务器 IP 或域名<input name="host" required placeholder="例如 203.0.113.10" spellcheck="false"></label>
+          <label class="field">SSH 端口<input name="port" value="22" inputmode="numeric"></label>
+        </div>
+        <label class="field">用户名<input name="user" value="root" spellcheck="false"></label>
+        <div class="seg" id="seg"><button type="button" data-auth="password" class="on">密码登录</button><button type="button" data-auth="key">已有私钥</button></div>
+        <label class="field" id="row-pass">密码<input name="password" type="password"></label>
+        <div id="row-key" hidden>
+          <label class="field">私钥文件<input name="keyPath" placeholder="C:\Users\你的用户名\.ssh\id_ed25519" spellcheck="false"></label>
+          <label class="field">私钥口令（没设口令就留空；从备份恢复就填备份口令）<input name="passphrase" type="password"></label>
+          <label class="chk"><input type="checkbox" name="adopt"><span><b>设为本机密钥</b><br><span class="small">从「备份密钥」恢复时勾上：以后进这些服务器直接点「进入」。原来的本机密钥会改名留底。</span></span></label>
+        </div>
+        <label class="field">备注名（可选，显示在列表里）<input name="label" placeholder="例如 洛杉矶 4G"></label>
+        <div class="note"><b>密码只用这一次</b>：用来查看服务器情况、自动装一把本机生成的登录密钥，以及以管理员身份安装组件。它只在内存里，不会写进电脑；以后进这台服务器直接点「进入」。</div>
+        <div class="row">
+          <button class="btn primary lg" type="submit" id="btn-login">登录</button>
+          <span class="msg" id="msg"></span>
+        </div>
+      </form>
+    </section>
+  </section>
+</div>
+<script src="hostkey.js"></script>
+<script src="login.js"></script>
+</body>
+</html>

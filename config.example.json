@@ -1,0 +1,11 @@
+{
+  "control": "ssh",
+  "host": "你的 VPS IP",
+  "user": "dev",
+  "port": 22,
+  "identityFile": "~/.ssh/id_ed25519",
+  "uiPort": 3900,
+  "local": { "agent": 17690, "ttyd": 17681, "novnc": 16080 },
+  "workDir": "~/work",
+  "kiwivm": { "veid": "", "apiKey": "" }
+}

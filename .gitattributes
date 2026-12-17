@@ -1,0 +1,7 @@
+*.sh text eol=lf
+remote/* text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+remote/web/* text eol=lf
+docs/catalog-policy.md text eol=lf
+cloud/deploy/*.logrotate text eol=lf

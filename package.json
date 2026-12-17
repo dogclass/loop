@@ -1,0 +1,10 @@
+{
+  "name": "vps-console",
+  "private": true,
+  "description": "VPS 控制台。零依赖：这里不加 dependencies，只放检查命令",
+  "scripts": {
+    "test": "node tools/guard.js && node tools/run-tests.js",
+    "guard": "node tools/guard.js",
+    "check": "node tools/deploy.js --check"
+  }
+}

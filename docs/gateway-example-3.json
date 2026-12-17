@@ -1,0 +1,59 @@
+{
+  "providers": [
+    {
+      "id": "deepseek",
+      "kind": "openai",
+      "baseURL": "https://api.deepseek.com",
+      "keyFile": "deepseek-api.key",
+      "models": ["deepseek-flash", "deepseek-v4-pro"],
+      "prices": {
+        "deepseek-flash": { "input": 1, "cacheRead": 0.02, "output": 4 },
+        "deepseek-v4-pro": { "input": 4.5, "cacheRead": 0.15, "output": 13.5 }
+      }
+    },
+    {
+      "id": "glm",
+      "kind": "openai",
+      "baseURL": "https://open.bigmodel.cn/api/coding/paas/v4",
+      "keyFile": "glm-coding-plan.key",
+      "models": ["glm-5.4", "glm-5.3", "glm-5.3-flash"],
+      "maxJobs": 2,
+      "plan": {
+        "unit": "积分",
+        "window5h": 2000,
+        "weekly": 10000,
+        "perJob": 800,
+        "offPeakMult": 0.5,
+        "rate": {
+          "glm-5.4": { "input": 4.6, "cacheRead": 1.1, "output": 16 },
+          "glm-5.3": { "input": 6.9, "cacheRead": 1.7, "output": 24 },
+          "glm-5.3-flash": { "input": 1.15, "cacheRead": 0.28, "output": 4 }
+        }
+      }
+    },
+    {
+      "id": "kimi",
+      "kind": "openai",
+      "baseURL": "https://api.moonshot.cn/v1",
+      "keyFile": "kimi-api.key",
+      "models": ["kimi-k3.1-pro"],
+      "prices": { "kimi-k3.1-pro": { "input": 13, "cacheRead": 1.3, "cacheWrite": 13, "output": 68 } },
+      "longOnly": true,
+      "maxJobs": 1,
+      "daily": { "amount": 1.5 }
+    }
+  ],
+  "groups": {
+    "light": ["deepseek/deepseek-flash", "glm/glm-5.3-flash", "kimi/kimi-k3.1-pro"],
+    "mid": ["glm/glm-5.4", "deepseek/deepseek-flash", "kimi/kimi-k3.1-pro"],
+    "heavy": ["glm/glm-5.4", "deepseek/deepseek-v4-pro", "kimi/kimi-k3.1-pro"]
+  },
+  "peaks": {
+    "glm": { "days": [1, 2, 3, 4, 5], "hours": [[14, 18]], "mult": 1, "avoid": true },
+    "deepseek": { "days": [1, 2, 3, 4, 5], "hours": [[9, 12], [14, 18]], "mult": 2, "avoid": false }
+  },
+  "_note": "金额为人民币，价目按每百万 token 填低谷价。DeepSeek 高峰时段与倍率以官网为准。",
+  "rateWaitMax": 20,
+  "slotWaitMax": 120,
+  "longTokens": 120000
+}

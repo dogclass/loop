@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPS 控制台 · 搭建向导</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('vpsc-theme')||'minimal';if(localStorage.getItem('vpsc-auto-dark')==='1'&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="style.css">
+<script src="titlebar.js"></script>
+<link rel="stylesheet" href="setup.css">
+</head>
+<body class="solo">
+<header class="wz-top">
+  <img src="icon.svg" alt="" width="28" height="28">
+  <div class="t grow"><b>搭建向导</b><small id="top-host">—</small></div>
+  <button class="btn sm" id="btn-reprobe">重新检查</button>
+  <button class="btn sm" id="btn-logout">换服务器</button>
+</header>
+<div class="wz">
+  <aside class="wz-side">
+    <ol class="steps-v" id="steps"></ol>
+    <div class="sum">
+      <div class="small" id="sum-text"></div>
+      <div class="wz-bar"><i id="sum-bar" style="width:0"></i></div>
+      <button class="btn primary lg" id="btn-all">一键搭建剩下的步骤</button>
+      <p class="small" style="margin-top:10px">每一步都可以反复运行；已经装好的部分会自动跳过。中途断网不要紧，VPS 上的安装会继续，重连后接着显示。</p>
+    </div>
+  </aside>
+  <main class="wz-main">
+    <div class="warns" id="warns"></div>
+    <div class="card" id="srv-card"><h3>服务器</h3><dl class="kv srv-kv" id="srv-kv"></dl>
+      <p class="small">可以在服务商控制台核对服务器指纹。 <button class="link" id="btn-hostkey">重新核对指纹</button></p>
+    </div>
+    <div class="card finish" id="finish" hidden>
+      <h2>搭建完成 <span class="badge ok">可以用了</span></h2>
+      <p class="desc">控制台服务已经在 VPS 上跑起来了。进入后建议先做这几件事：</p>
+      <ol>
+        <li>「Claude 账号」页：在终端里运行 <code>claude</code> 登录你的 Claude 账号</li>
+        <li>「远程桌面」页：点「启动桌面」，远程 Chrome 可以用来登录各类网站</li>
+        <li>「设置」页：点「打开密钥所在文件夹」，把登录密钥备份到安全的地方</li>
+      </ol>
+      <div class="row"><button class="btn primary lg" id="btn-enter">进入控制台</button><span class="msg" id="enter-msg"></span></div>
+    </div>
+    <div class="card" id="step-card">
+      <h2><span id="sc-title">—</span><span class="badge" id="sc-badge"></span></h2>
+      <p class="desc" id="sc-desc"></p>
+      <div class="opts" id="sc-opts"></div>
+      <div class="warns" id="sc-warn" style="margin-top:10px"></div>
+      <div class="row wrap">
+        <button class="btn primary" id="btn-run">开始这一步</button>
+        <button class="btn" id="btn-skip" hidden>跳过</button>
+        <button class="btn" id="btn-next" hidden>下一步 →</button>
+        <span class="msg" id="sc-msg"></span>
+      </div>
+      <pre class="wz-log" id="log"></pre>
+    </div>
+  </main>
+</div>
+<script src="hostkey.js"></script>
+<script src="wizard.js"></script>
+</body>
+</html>

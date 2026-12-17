@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160">
+  <title>通用 占位形象</title>
+  <ellipse cx="80" cy="148" rx="40" ry="6" fill="#000000" opacity=".12"/>
+  <ellipse cx="60" cy="137" rx="13" ry="8" fill="#bdbab2" stroke="#9d9a92" stroke-width="2.5"/>
+  <ellipse cx="100" cy="137" rx="13" ry="8" fill="#bdbab2" stroke="#9d9a92" stroke-width="2.5"/>
+  <circle cx="80" cy="84" r="54" fill="#d6d3cc" stroke="#9d9a92" stroke-width="3"/>
+  
+  <ellipse cx="62" cy="78" rx="6.5" ry="8.5" fill="#2b2630"/>
+  <ellipse cx="98" cy="78" rx="6.5" ry="8.5" fill="#2b2630"/>
+  <circle cx="64.5" cy="74.5" r="2.4" fill="#ffffff"/>
+  <circle cx="100.5" cy="74.5" r="2.4" fill="#ffffff"/>
+  <ellipse cx="48" cy="94" rx="7.5" ry="4.5" fill="#ff9fb4" opacity=".75"/>
+  <ellipse cx="112" cy="94" rx="7.5" ry="4.5" fill="#ff9fb4" opacity=".75"/>
+  <path d="M72 95q8 7 16 0" fill="none" stroke="#2b2630" stroke-width="3" stroke-linecap="round"/>
+  <rect x="36" y="110" width="88" height="22" rx="11" fill="#ffffff" stroke="#9d9a92" stroke-width="2"/>
+  <text x="80" y="126" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#2b2630">通用</text>
+</svg>

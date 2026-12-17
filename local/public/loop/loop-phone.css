@@ -1,0 +1,2022 @@
+/* 手机与窄屏适配（M1 C 单）：
+ * 所有规则一律挂在 html.lp-narrow 下，宽屏（≥761px 且无 data-phone="1"）不生效，零像素变化。
+ * 配色全部走暖纸 / 夜墨变量，动效尊重 prefers-reduced-motion，安全区适配 env(safe-area-inset-*)。
+ */
+
+/* ---- 基础防横滚与安全区壳层 ---- */
+html.lp-narrow,
+html.lp-narrow body {
+  overflow-x: hidden;
+  max-width: 100%;
+}
+
+html.lp-narrow .lp-split,
+html.lp-narrow .lp-split-side,
+html.lp-narrow .lp-split-ws,
+html.lp-narrow .lp-brand .lp-side-off,
+html.lp-narrow .lp-side-on,
+html.lp-narrow .lp-rail {
+  display: none !important;
+}
+
+/* 抽屉式左栏（兼顾 ≤760px 与大屏 data-phone="1"） */
+html.lp-narrow .lp-side {
+  display: flex;
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: min(300px, 86vw);
+  z-index: 50;
+  transform: translateX(-100%);
+  visibility: hidden;
+  transition: transform .2s ease, visibility .2s ease;
+  border-right: 1px solid var(--line);
+  padding-top: max(10px, env(safe-area-inset-top, 0px));
+  padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  padding-left: max(8px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow.has-tbar .lp-side {
+  top: var(--tbh, 0px);
+}
+html.lp-narrow.lp-open .lp-side {
+  transform: translateX(0);
+  visibility: visible;
+}
+html.lp-narrow.lp-open .lp-right::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  background: color-mix(in srgb, #000 32%, transparent);
+}
+html.lp-narrow .lp-side .lp-row,
+html.lp-narrow .lp-side .lp-new,
+html.lp-narrow .lp-side .lp-ib,
+html.lp-narrow .lp-side .lp-mode {
+  min-height: 44px;
+}
+html.lp-narrow .lp-side .lp-new kbd {
+  display: none;
+}
+
+html.lp-narrow .lp-right {
+  margin: 0 !important;
+  border: 0;
+  border-radius: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* 顶栏：所有页面常驻菜单按钮 + 当前位置 + 窄屏快捷入口 */
+html.lp-narrow .lp-head {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+  min-height: calc(48px + env(safe-area-inset-top, 0px));
+  height: auto;
+  padding: env(safe-area-inset-top, 0px) max(10px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+html.lp-narrow .lp-ib.lp-menu {
+  display: grid;
+  width: 44px;
+  height: 44px;
+}
+html.lp-narrow .lp-crumb {
+  display: block !important;
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+}
+html.lp-narrow .lp-phone-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+html.lp-narrow .lp-phone-head[hidden] {
+  display: none;
+}
+html.lp-narrow .lp-ph-hbtn {
+  min-height: 44px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+html.lp-narrow .lp-ph-hnew {
+  background: var(--lp-accent);
+  border-color: var(--lp-accent);
+  color: var(--on-accent);
+  font-weight: 500;
+}
+
+/* 手机模式隐藏电脑端专用按钮（打开电脑文件夹 / 电脑播放器 / 首次开跑电脑签名） */
+html.lp-narrow.lp-phone-no-media-open [data-lpm="folder"],
+html.lp-narrow.lp-phone-no-media-open [data-view="system"] {
+  display: none !important;
+}
+html.lp-narrow.lp-phone-no-local-node [data-act="node-approve"],
+html.lp-narrow.lp-phone-no-local-node [data-act="node-allow-run"] {
+  display: none !important;
+}
+
+/* ---- U9：手机首屏状态卡片流 ---- */
+html.lp-narrow .lp-ph {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--panel);
+}
+html.lp-narrow .lp-ph-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px max(12px, env(safe-area-inset-right, 0px)) 16px max(12px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .lp-ph-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+html.lp-narrow .lp-ph-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+html.lp-narrow .lp-ph-title h1 {
+  margin: 0;
+  font: 600 18px/1.3 var(--serif);
+  color: var(--text);
+}
+html.lp-narrow .lp-ph-pill-n {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn-text);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+html.lp-narrow .lp-ph-ref {
+  min-height: 44px;
+  padding: 0 12px;
+}
+
+html.lp-narrow .lp-ph-sec {
+  margin-bottom: 14px;
+}
+html.lp-narrow .lp-ph-sech {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px 8px;
+  list-style: none;
+  cursor: default;
+}
+html.lp-narrow .lp-ph-running > .lp-ph-sech {
+  cursor: pointer;
+  min-height: 44px;
+  padding: 4px 4px;
+  border-radius: var(--radius-control);
+}
+html.lp-narrow .lp-ph-running > .lp-ph-sech::-webkit-details-marker {
+  display: none;
+}
+html.lp-narrow .lp-ph-sech h2 {
+  margin: 0;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--text-2);
+}
+html.lp-narrow .lp-ph-cnt {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--panel2);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+html.lp-narrow .lp-ph-cnt-warn {
+  background: var(--warn);
+  color: var(--on-accent);
+}
+html.lp-narrow .lp-ph-toggle-tip {
+  margin-left: auto;
+  font-size: var(--fs-small);
+  color: var(--muted);
+}
+
+html.lp-narrow .lp-ph-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+html.lp-narrow .lp-ph-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-box);
+  background: var(--card);
+  color: var(--text);
+  text-align: left;
+  box-sizing: border-box;
+}
+html.lp-narrow .lp-ph-card.lp-ph-tone-wait {
+  border-left: 3px solid var(--warn);
+}
+html.lp-narrow .lp-ph-card.lp-ph-tone-bad {
+  border-left: 3px solid var(--bad);
+}
+html.lp-narrow .lp-ph-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-height: 44px;
+}
+html.lp-narrow .lp-ph-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+html.lp-narrow .lp-ph-t {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .lp-ph-why {
+  font-size: var(--fs-small);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .lp-ph-block {
+  font-size: var(--fs-small);
+  color: var(--warn-text);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+html.lp-narrow .lp-ph-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+html.lp-narrow .lp-ph-card.lp-ph-sliding {
+  flex-wrap: wrap;
+}
+html.lp-narrow .lp-ph-card.lp-ph-sliding .lp-ph-acts {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+}
+html.lp-narrow .lp-ph-slide-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+html.lp-narrow .lp-ph-slide-row .lp-slide {
+  flex: 1 1 auto;
+}
+html.lp-narrow .lp-ph-slide-cancel {
+  flex: none;
+  padding: 0 10px;
+}
+html.lp-narrow .lp-ph-btn {
+  min-height: 44px;
+  padding: 0 12px;
+  white-space: nowrap;
+  font-size: var(--fs-ui);
+}
+html.lp-narrow .lp-ph-pc {
+  font-size: var(--fs-small);
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 4px 6px;
+}
+html.lp-narrow .lp-ph-run-card {
+  cursor: pointer;
+  min-height: 52px;
+}
+html.lp-narrow .lp-ph-run-card:hover {
+  background: var(--hover);
+}
+html.lp-narrow .lp-ph-go {
+  flex: none;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+/* 待处理较多（≥4 条）时切紧凑行，确保第一屏无需滚动看到所有待处理单 */
+html.lp-narrow .lp-ph-compact .lp-ph-list {
+  gap: 5px;
+}
+html.lp-narrow .lp-ph-compact .lp-ph-card {
+  flex-wrap: nowrap;
+  padding: 4px 10px;
+  border-radius: var(--radius-card);
+}
+/* 紧凑行里点了「批准」展开滑轨：仍要换行，不然标题被整行宽的滑轨挤没，看不出是哪一单 */
+html.lp-narrow .lp-ph-compact .lp-ph-card.lp-ph-sliding {
+  flex-wrap: wrap;
+}
+html.lp-narrow .lp-ph-compact .lp-ph-main {
+  min-height: 44px;
+  gap: 8px;
+}
+html.lp-narrow .lp-ph-compact .lp-ph-t {
+  font-size: 13.5px;
+}
+html.lp-narrow .lp-ph-compact .lp-ph-why {
+  font-size: 11.5px;
+}
+html.lp-narrow .lp-ph-compact .lp-ph-btn {
+  min-height: 44px;
+  padding: 0 10px;
+  font-size: var(--fs-small);
+}
+
+html.lp-narrow .lp-ph-empty {
+  margin: 24px 0;
+  padding: 24px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-box);
+  background: var(--card);
+  text-align: center;
+}
+html.lp-narrow .lp-ph-empty h2 {
+  margin: 0 0 8px;
+  font: 500 18px/1.4 var(--serif);
+}
+html.lp-narrow .lp-ph-empty p {
+  margin: 0 0 16px;
+  font-size: var(--fs-ui);
+  color: var(--muted);
+  line-height: 1.6;
+}
+html.lp-narrow .lp-ph-empty-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+html.lp-narrow .lp-ph-cta {
+  min-height: 44px;
+  padding: 0 18px;
+}
+html.lp-narrow .lp-ph-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 0;
+}
+html.lp-narrow .lp-ph-loading .lp-skel {
+  height: 56px;
+  border-radius: var(--radius-box);
+}
+html.lp-narrow .lp-ph-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px max(12px, env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+html.lp-narrow .lp-ph-newbtn {
+  flex: 1;
+  min-height: 46px;
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--lp-accent);
+  border-color: var(--lp-accent);
+  color: var(--on-accent);
+}
+html.lp-narrow .lp-ph-boardbtn {
+  min-height: 46px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+/* ---- Flow 页面 1：看板窄屏单列 ---- */
+html.lp-narrow #page-flow,
+html.lp-narrow #bd-page {
+  overflow-x: hidden;
+  max-width: 100%;
+}
+html.lp-narrow .bd-wrap {
+  padding: 12px max(12px, env(safe-area-inset-right, 0px)) calc(20px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  max-width: 100%;
+  box-sizing: border-box;
+}
+html.lp-narrow .bd-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+html.lp-narrow .bd-bar h2 {
+  flex: 1 0 100%;
+  margin: 0;
+  font-size: 17px;
+}
+html.lp-narrow .bd-bar .btn,
+html.lp-narrow .bd-bar input[type="search"],
+html.lp-narrow .bd-bar select {
+  min-height: 44px;
+  font-size: 14px;
+}
+html.lp-narrow .bd-bar input[type="search"],
+html.lp-narrow .bd-bar select {
+  flex: 1 1 100%;
+  width: 100%;
+  box-sizing: border-box;
+}
+html.lp-narrow .bd-bar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+}
+html.lp-narrow .jv-sum {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+html.lp-narrow .bd-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  overflow-x: visible;
+}
+html.lp-narrow .bd-lane {
+  min-width: 0;
+  padding: 10px;
+}
+html.lp-narrow .bd-card {
+  min-height: 48px;
+  padding: 12px;
+  font-size: 14px;
+}
+html.lp-narrow #bd-dialog {
+  width: calc(100vw - 16px);
+  max-width: 100%;
+  max-height: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  padding: 14px;
+  border-radius: var(--radius-sheet);
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+html.lp-narrow #bd-dialog .fl-form {
+  grid-template-columns: minmax(0, 1fr);
+}
+html.lp-narrow #bd-dialog .btn,
+html.lp-narrow #bd-dialog select,
+html.lp-narrow #bd-dialog input {
+  min-height: 44px;
+}
+html.lp-narrow #bd-team table,
+html.lp-narrow #bd-signals table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ---- Flow 页面 2：新任务窄屏单列 ---- */
+html.lp-narrow .lp-conv:has(> .lp-newpad) {
+  padding: 16px max(12px, env(safe-area-inset-right, 0px)) calc(20px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .lp-newcol > .lp-hello {
+  font-size: 22px;
+  margin-bottom: 6px;
+}
+html.lp-narrow .lp-newcol > .lp-finding {
+  font-size: var(--fs-ui);
+  margin-bottom: 14px;
+}
+html.lp-narrow .lp-noproj-phone {
+  margin: 0 auto 14px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--warn) 10%, var(--card));
+  color: var(--text);
+  font-size: var(--fs-ui);
+  line-height: 1.55;
+  text-align: left;
+}
+html.lp-narrow .lp-composer {
+  padding: 8px max(12px, env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .lp-conv:has(> .lp-newpad) > .lp-composer {
+  padding: 0;
+}
+/* 新任务页的输入区在滚动列中间、不贴底（F20①）：键盘弹起时滚动列底部垫出键盘高度，
+   loop-phone.js 再把发送键和「项目 / 权限 / 模型」那行卷到键盘上方，矮屏（iPhone SE）也点得到 */
+html.lp-narrow.lp-kbd-open .lp-conv:has(> .lp-newpad) {
+  padding-bottom: calc(20px + var(--lp-kbd, 0px));
+}
+html.lp-narrow .lp-box {
+  border-radius: 16px;
+}
+html.lp-narrow .lp-box textarea {
+  font-size: 16px; /* 防止 iOS 聚焦放大 */
+  padding: 12px 14px 4px;
+}
+html.lp-narrow .lp-bar {
+  padding: 4px 8px 8px;
+  gap: 6px;
+}
+html.lp-narrow .lp-chip {
+  min-height: 44px;
+  min-width: 44px;
+  height: auto;
+  max-width: 100%;
+}
+/* 输入栏「+」「@」「/」三键保持差异感（用户 12-14 定），均 ≥44px、只用暖纸/夜墨配色变量 */
+html.lp-narrow .lp-bar .lp-chip.lp-plus {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-2);
+  background: var(--card);
+  color: var(--text);
+}
+html.lp-narrow .lp-bar .lp-cm-btn[data-cm-ins="\40"] {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 11px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel2);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+html.lp-narrow .lp-bar .lp-cm-btn[data-cm-ins="/"] {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px dashed color-mix(in srgb, var(--lp-accent) 48%, var(--line-2));
+  background: color-mix(in srgb, var(--lp-accent) 10%, var(--card));
+  color: var(--lp-link, var(--lp-accent));
+  font-family: var(--mono);
+  font-weight: 700;
+}
+html.lp-narrow [hidden] {
+  display: none !important;
+}
+html.lp-narrow .lp-send {
+  width: 44px;
+  height: 44px;
+}
+html.lp-narrow .lp-under {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+html.lp-narrow .lp-under .lp-grow {
+  display: none;
+}
+html.lp-narrow .lp-pick,
+html.lp-narrow .lp-pick.lp-perm {
+  min-height: 44px;
+  max-width: 100%;
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--card);
+}
+html.lp-narrow .lp-ring {
+  width: 44px;
+  height: 44px;
+}
+html.lp-narrow .lp-video-chips .lp-egb,
+html.lp-narrow .lp-eg .lp-egb {
+  min-height: 44px;
+  padding: 6px 14px;
+  font-size: var(--fs-ui);
+}
+html.lp-narrow .lp-pkm,
+html.lp-narrow .lp-pkm2 {
+  max-width: calc(100vw - 16px);
+}
+html.lp-narrow .lp-mi,
+html.lp-narrow .lp-fam {
+  min-height: 44px;
+}
+html.lp-narrow .lp-ob li {
+  flex-wrap: wrap;
+}
+html.lp-narrow .lp-ob li .a {
+  margin-left: 32px;
+}
+html.lp-narrow .lp-ob li .btn {
+  min-height: 44px;
+}
+
+/* ---- Flow 页面 3：单子详情窄屏单列 + 可折叠改动区 + 媒体全宽 ---- */
+html.lp-narrow .lp-wf,
+html.lp-narrow .lp-wf.closed {
+  grid-template-columns: minmax(0, 1fr);
+}
+html.lp-narrow .lp-pad {
+  padding: 0 max(12px, env(safe-area-inset-right, 0px)) 16px max(12px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .lp-pad > .lp-col > .lp-titlerow {
+  margin: 0 -12px 6px;
+  padding: 8px 12px;
+  height: auto;
+  min-height: 48px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+html.lp-narrow .lp-titlerow h1 {
+  max-width: 100%;
+  flex: 1 1 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+html.lp-narrow .lp-meta {
+  text-align: left;
+  flex: 1 1 auto;
+}
+html.lp-narrow .lp-top-acts .btn,
+html.lp-narrow .lp-top-acts .lp-ib {
+  min-height: 44px;
+  min-width: 44px;
+}
+html.lp-narrow .lp-tab {
+  height: 44px;
+}
+html.lp-narrow .lp-tab button {
+  height: 44px;
+}
+html.lp-narrow .lp-pad > .lp-col > .lp-ask {
+  max-width: 94%;
+}
+
+/* 可折叠改动卡片 */
+html.lp-narrow .lp-art {
+  max-width: 100%;
+  min-height: 56px;
+  padding: 12px;
+}
+html.lp-narrow .lp-decide .acts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+html.lp-narrow .lp-decide .acts .btn,
+html.lp-narrow .lp-more2 .btn,
+html.lp-narrow .lp-outs .btn,
+html.lp-narrow .lp-empty-card .btn,
+html.lp-narrow .lp-comp-hd .btn,
+html.lp-narrow .lp-unrelated .btn,
+html.lp-narrow .fl-commit .btn {
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+html.lp-narrow .lp-phone-block {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  color: var(--warn-text);
+  font-size: var(--fs-ui);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* 通用详情卡片容器（兼容镜头补救卡、视频回执等扩展卡片） */
+html.lp-narrow .lp-shots-card,
+html.lp-narrow .lp-video-note,
+html.lp-narrow .lp-task-card,
+html.lp-narrow [data-lp-card] {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+html.lp-narrow .lp-shots-card .btn,
+html.lp-narrow .lp-video-note .btn,
+html.lp-narrow .lp-task-card .btn,
+html.lp-narrow [data-lp-card] .btn {
+  min-height: 44px;
+  padding: 0 12px;
+}
+html.lp-narrow .lp-shots-card p,
+html.lp-narrow .lp-video-note p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 改动区全宽折叠抽屉（点行写批注、发回返工） */
+html.lp-narrow .lp-ws {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  max-width: 100%;
+  z-index: 25;
+  border-left: 0;
+}
+html.lp-narrow .lp-wsbar {
+  height: auto;
+  min-height: 48px;
+  padding: 4px 8px 4px 10px;
+  gap: 6px;
+}
+html.lp-narrow .lp-wsbar .lp-tab1 {
+  min-height: 38px;
+  padding: 0 12px;
+}
+html.lp-narrow .lp-wsbar .lp-ib {
+  width: 44px;
+  height: 44px;
+}
+html.lp-narrow .lp-fbar {
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  gap: 8px;
+}
+html.lp-narrow .lp-fbar .lp-ff {
+  min-height: 40px;
+  font-size: 16px;
+}
+html.lp-narrow .lp-fbar .lp-undo {
+  min-height: 40px;
+}
+html.lp-narrow .lp-files {
+  padding: 8px 10px;
+  max-height: 30vh;
+}
+html.lp-narrow .lp-file,
+html.lp-narrow .lp-td,
+html.lp-narrow .lp-fo,
+html.lp-narrow .fl-seen {
+  min-height: 40px;
+}
+html.lp-narrow .lp-fo,
+html.lp-narrow .fl-seen {
+  min-width: 40px;
+}
+html.lp-narrow .lp-ws .fl-nbar {
+  padding: 10px 12px;
+  gap: 8px;
+}
+html.lp-narrow .lp-ws .fl-nbar .btn,
+html.lp-narrow .lp-ws .fl-dtools .btn {
+  min-height: 44px;
+  padding: 0 12px;
+}
+html.lp-narrow .lp-ws .fl-dtools {
+  padding: 8px 12px;
+  gap: 6px;
+}
+/* 窄屏单列看差异：点行更容易按准，不撑破外层横滚 */
+html.lp-narrow .lp-ws .lp-diff {
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+html.lp-narrow .lp-ws .lp-diff span.cl {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  min-height: 32px;
+}
+html.lp-narrow .lp-ws .fl-diff .fl-note {
+  padding: 6px 12px;
+  font-size: var(--fs-ui);
+}
+
+/* 成品缩略图与视频预览：窄屏撑满宽度、能播 */
+html.lp-narrow .lp-media-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+html.lp-narrow .lp-media-card,
+html.lp-narrow .lp-media-card:only-child {
+  width: 100%;
+  max-width: 100%;
+  padding: 8px;
+  box-sizing: border-box;
+}
+html.lp-narrow .lp-media-thumb i {
+  width: 48px;
+  height: 48px;
+  font-size: 20px;
+}
+html.lp-narrow .lp-viewer,
+html.lp-narrow .lp-video-dialog {
+  width: calc(100vw - 12px);
+  max-width: 100vw;
+  max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+}
+html.lp-narrow .lp-viewer header,
+html.lp-narrow .lp-viewer footer,
+html.lp-narrow .lp-view-switch {
+  padding: 10px 12px;
+}
+html.lp-narrow .lp-viewer .btn,
+html.lp-narrow .lp-video-dialog .btn {
+  min-height: 44px;
+  padding: 0 12px;
+}
+html.lp-narrow .lp-view-stage :is(video, img) {
+  width: 100%;
+  height: auto;
+  max-height: 60dvh;
+}
+html.lp-narrow .lp-viewer [data-view="wide"] {
+  display: none;
+}
+
+/* ---- U10：贴底拇指操作坞（仅待批单出现） ---- */
+html.lp-narrow .lp-thumb-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px max(12px, env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  background: var(--card);
+  border-top: 1px solid var(--line-2);
+  box-shadow: 0 -6px 20px color-mix(in srgb, var(--ov) 10%, transparent);
+}
+html.lp-narrow .lp-thumb-dock[hidden] {
+  display: none;
+}
+html.lp-narrow .lp-dock-msg {
+  font-size: var(--fs-ui);
+  color: var(--warn-text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+html.lp-narrow .lp-dock-slide {
+  width: 100%;
+  min-width: 0;
+}
+html.lp-narrow .lp-dock-acts {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+html.lp-narrow .lp-dock-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 48px;
+  padding: 0 12px;
+  border-radius: var(--radius-box);
+  font-size: 15px;
+  font-weight: 600;
+  justify-content: center;
+}
+html.lp-narrow .lp-dock-approve {
+  flex: 1.35 1 0;
+  background: var(--lp-accent);
+  border-color: var(--lp-accent);
+  color: var(--on-accent);
+}
+html.lp-narrow .lp-dock-reject {
+  color: var(--bad-text);
+  border-color: color-mix(in srgb, var(--bad) 36%, var(--line-2));
+}
+
+/* 内容区留出底边距，避免被拇指操作坞挡住 */
+html.lp-narrow.lp-has-dock .lp-pad,
+html.lp-narrow.lp-has-dock .cm-pad {
+  padding-bottom: calc(var(--lp-dock-h, 124px) + env(safe-area-inset-bottom, 0px) + 16px);
+}
+html.lp-narrow.lp-has-dock .lp-composer {
+  padding-bottom: calc(var(--lp-dock-h, 124px) + env(safe-area-inset-bottom, 0px) + 12px);
+}
+html.lp-narrow.lp-has-dock .lp-ws .lp-diff,
+html.lp-narrow.lp-has-dock .lp-ws .lp-wsbody {
+  padding-bottom: calc(var(--lp-dock-h, 124px) + env(safe-area-inset-bottom, 0px) + 16px);
+}
+/* 键盘弹起或正在输入时收起审批型操作坞，保留 Code 输入芯片坞贴在键盘上方 */
+html.lp-narrow.lp-kbd-open .lp-thumb-dock:not([data-dock-mode="code-input"]),
+html.lp-narrow.lp-input-focus .lp-thumb-dock:not([data-dock-mode="code-input"]) {
+  display: none;
+}
+html.lp-narrow .lp-thumb-dock[data-dock-mode="code-input"] {
+  bottom: var(--lp-kbd, 0px);
+  padding: 6px max(10px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow.lp-kbd-open .lp-thumb-dock[data-dock-mode="code-input"] {
+  padding-bottom: 6px;
+}
+html.lp-narrow .lp-dock-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+html.lp-narrow .lp-dock-chips::-webkit-scrollbar {
+  display: none;
+}
+html.lp-narrow .lp-dock-chip {
+  flex: none;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+html.lp-narrow .lp-dock-chip-slash {
+  border-color: color-mix(in srgb, var(--lp-accent) 42%, var(--line-2));
+  background: color-mix(in srgb, var(--lp-accent) 10%, var(--card));
+  color: var(--lp-link, var(--lp-accent));
+}
+html.lp-narrow .lp-dock-chip-stop {
+  border-color: color-mix(in srgb, var(--bad) 40%, var(--line-2));
+  background: color-mix(in srgb, var(--bad) 10%, var(--card));
+  color: var(--bad-text);
+  font-weight: 600;
+}
+html.lp-narrow.lp-kbd-open .lp-composer,
+html.lp-narrow.lp-input-focus .lp-composer {
+  padding-bottom: calc(10px + var(--lp-kbd, 0px));
+}
+html.lp-narrow.lp-has-dock[data-dock-mode="code-input"] .cm-composer {
+  padding-bottom: calc(var(--lp-dock-h, 64px) + var(--lp-kbd, 0px) + 8px);
+}
+html.lp-narrow.lp-kbd-open .lp-pad,
+html.lp-narrow.lp-input-focus .lp-pad {
+  padding-bottom: 12px;
+}
+
+/* 弹层与搜索在窄屏下不撑宽页面 */
+html.lp-narrow .lp-cm,
+html.lp-narrow .lp-cc {
+  width: calc(100% - 20px);
+  max-height: min(42dvh, 280px);
+}
+html.lp-narrow .lp-cm-r {
+  min-height: 44px;
+}
+html.lp-narrow #lps {
+  padding-top: max(12px, env(safe-area-inset-top, 0px));
+}
+html.lp-narrow .lps-foot > span {
+  display: none;
+}
+html.lp-narrow #dlg {
+  width: calc(100vw - 20px);
+  max-width: 100%;
+  max-height: calc(100dvh - 20px);
+}
+html.lp-narrow #dlg .btn {
+  min-height: 44px;
+}
+
+/* ---- Code 会话窄屏版（M2 G 单）：两屏切换、顶栏、工具折叠换行、单栏改动折叠、贴底卡片 ---- */
+html.lp-narrow .cm,
+html.lp-narrow .cm[data-act],
+html.lp-narrow .cm[data-side="1"],
+html.lp-narrow .cm[data-side="1"][data-pos] {
+  grid-template: "main" minmax(0, 1fr) / minmax(0, 1fr);
+  max-width: 100%;
+  overflow-x: hidden;
+}
+html.lp-narrow .cm[data-narrow-view="list"] .cm-main {
+  display: none;
+}
+html.lp-narrow .cm-narrow-list {
+  grid-area: main;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--panel);
+  overflow: hidden;
+}
+html.lp-narrow .cm-narrow-list[hidden] {
+  display: none;
+}
+html.lp-narrow .cm-nl-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px max(12px, env(safe-area-inset-right, 0px)) 10px max(12px, env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+html.lp-narrow .cm-nl-head h1 {
+  margin: 0;
+  font: 600 18px/1.3 var(--serif);
+  color: var(--text);
+}
+html.lp-narrow .cm-nl-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+html.lp-narrow .cm-nl-acts .btn {
+  min-height: 44px;
+  padding: 0 12px;
+}
+html.lp-narrow .cm-nl-status:not(:empty) {
+  padding: 8px max(12px, env(safe-area-inset-right, 0px)) 0 max(12px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .cm-nl-status:empty {
+  height: 0;
+  overflow: hidden;
+}
+html.lp-narrow .cm-nl-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px max(12px, env(safe-area-inset-right, 0px)) calc(18px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .cm-nl-item {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-box);
+  background: var(--card);
+  overflow: hidden;
+  min-width: 0;
+}
+html.lp-narrow .cm-nl-item.need {
+  border-left: 3px solid var(--warn);
+}
+html.lp-narrow .cm-nl-item.cur {
+  border-color: var(--lp-accent);
+}
+html.lp-narrow .cm-nl-btn {
+  flex: 1;
+  min-width: 0;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+html.lp-narrow .cm-nl-btn:hover,
+html.lp-narrow .cm-nl-btn:focus-visible {
+  background: var(--hover);
+}
+html.lp-narrow .cm-nl-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+html.lp-narrow .cm-nl-t {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .cm-nl-sub {
+  font-size: var(--fs-small);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .cm-nl-go {
+  flex: none;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+html.lp-narrow .cm-nl-more {
+  flex: none;
+  width: 44px;
+  min-height: 44px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+html.lp-narrow .cm-nl-more:hover,
+html.lp-narrow .cm-nl-more:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+html.lp-narrow .cm-nl-empty {
+  margin: 24px 0;
+  padding: 24px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-box);
+  background: var(--card);
+  text-align: center;
+}
+html.lp-narrow .cm-nl-empty .btn {
+  min-height: 44px;
+  padding: 0 18px;
+}
+
+/* Code 窄屏顶栏：返回 + 会话名 + 在跑/等待状态 + 停止键 + 改动 */
+html.lp-narrow .cm-main {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+html.lp-narrow .cm-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 48px;
+  padding: 4px max(8px, env(safe-area-inset-right, 0px)) 4px max(6px, env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+html.lp-narrow .cm-nb-back {
+  flex: none;
+  min-height: 44px;
+  padding: 0 10px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+html.lp-narrow .cm-nb-mid {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+html.lp-narrow .cm-nb-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .cm-nb-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html.lp-narrow .cm-nb-st.run {
+  color: var(--lp-accent);
+  font-weight: 500;
+}
+html.lp-narrow .cm-nb-st.wait {
+  color: var(--warn-text);
+  font-weight: 500;
+}
+html.lp-narrow .cm-nb-st.bad {
+  color: var(--bad-text);
+}
+html.lp-narrow .cm-nb-st[data-empty="1"] {
+  height: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+html.lp-narrow .cm-nb-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+html.lp-narrow .cm-nb-stop {
+  min-height: 44px;
+  padding: 0 12px;
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--on-accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+html.lp-narrow .cm-nb-chg {
+  min-height: 44px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+html.lp-narrow .cm-top .lp-ib {
+  width: 44px;
+  height: 44px;
+}
+
+/* 对话流：长命令与长路径换行不撑宽，工具调用默认折叠清晰可点 */
+html.lp-narrow .cm-pad {
+  padding: 10px max(10px, env(safe-area-inset-right, 0px)) 16px max(10px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .cm-pad.has {
+  padding: 8px max(10px, env(safe-area-inset-right, 0px)) 16px max(10px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .cm-col,
+html.lp-narrow .cm-turn {
+  min-width: 0;
+  max-width: 100%;
+}
+html.lp-narrow .cm-title h1 {
+  display: none;
+}
+html.lp-narrow .cm-title {
+  margin: 0 0 4px;
+  padding: 4px 0;
+  min-height: 0;
+  border-bottom: 1px solid var(--line);
+}
+html.lp-narrow .cm-col > .lp-ask,
+html.lp-narrow .cm-turn > .lp-ask {
+  max-width: 94%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+html.lp-narrow .lp-answer,
+html.lp-narrow .lp-md {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+html.lp-narrow .lp-md pre,
+html.lp-narrow .cm-cmd,
+html.lp-narrow .cm-detail,
+html.lp-narrow .cm-out,
+html.lp-narrow .cm-step-code {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  box-sizing: border-box;
+}
+html.lp-narrow .cm-step-p,
+html.lp-narrow .cm-card .mono {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+html.lp-narrow .cm-col details > summary,
+html.lp-narrow details.cm-step > summary {
+  min-height: 40px;
+  padding: 4px 6px;
+}
+html.lp-narrow details.cm-step > summary .t {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
+}
+html.lp-narrow .cm-steps-b {
+  margin-left: 2px;
+  padding-left: 8px;
+}
+html.lp-narrow .cm-step-b {
+  margin: 4px 0 8px 4px;
+  padding: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+html.lp-narrow .cm-step-b .btn {
+  min-height: 44px;
+}
+html.lp-narrow .cm-chg-r {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  min-height: 48px;
+}
+html.lp-narrow .cm-chg-f {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+html.lp-narrow .cm-chg-r .btn {
+  min-height: 44px;
+  min-width: 64px;
+  padding: 0 14px;
+}
+
+/* 权限卡 / 提问卡 / 计划卡贴在对话流底部、按钮 ≥44px */
+html.lp-narrow #cm-request:not(:empty) {
+  position: sticky;
+  bottom: 0;
+  z-index: 12;
+  padding-top: 6px;
+  background: var(--panel);
+}
+html.lp-narrow .cm-card {
+  max-height: 55dvh;
+  overflow-y: auto;
+  border-color: var(--line-2);
+  background: var(--card);
+}
+html.lp-narrow .cm-plan[data-ready="1"] {
+  position: sticky;
+  bottom: 0;
+  z-index: 11;
+  max-height: 55dvh;
+  overflow-y: auto;
+  background: var(--card);
+}
+html.lp-narrow .cm-card-a,
+html.lp-narrow .cm-plan-a {
+  gap: 8px;
+  margin-top: 10px;
+}
+html.lp-narrow .cm-card-a .btn,
+html.lp-narrow .cm-plan-a .btn {
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: 14px;
+  flex: 1 1 auto;
+}
+html.lp-narrow .cm-plan-perm {
+  flex: 1 1 100%;
+  margin-right: 0;
+}
+html.lp-narrow .cm-plan-perm select {
+  min-height: 44px;
+  flex: 1;
+  font-size: 14px;
+}
+html.lp-narrow .cm-opt {
+  min-height: 44px;
+  align-items: center;
+}
+html.lp-narrow .cm-opt input[type="text"] {
+  min-height: 40px;
+  font-size: 16px;
+}
+html.lp-narrow .cm-queue-r {
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 4px;
+}
+html.lp-narrow .cm-queue-r .btn,
+html.lp-narrow .cm-queue-h .btn {
+  min-height: 44px;
+  padding: 0 12px;
+}
+
+/* 窄屏单栏侧面板 / 活动面板 / 改动按文件折叠 */
+html.lp-narrow .cm .cm-act,
+html.lp-narrow .cm .cm-side,
+html.lp-narrow .cm[data-side="1"][data-pos] .cm-side {
+  position: fixed;
+  inset: var(--tbh, 0px) 0 0 0;
+  width: 100%;
+  max-width: 100%;
+  z-index: 46;
+  border: 0;
+  border-radius: 0;
+  /* 整屏盖住手机顶栏，状态栏 / 刘海 / 横屏左右边的避让要自己留 */
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+html.lp-narrow .cm .cm-act {
+  padding: calc(6px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(16px, env(safe-area-inset-left, 0px));
+}
+html.lp-narrow .cm-panel-close {
+  min-height: 44px;
+  min-width: 44px;
+}
+html.lp-narrow .cm-side-tabs {
+  min-height: 48px;
+  padding: 4px 8px;
+}
+html.lp-narrow .cm-tab,
+html.lp-narrow .cm-tabx,
+html.lp-narrow .cm-side-tabs .lp-ib {
+  min-height: 44px;
+}
+html.lp-narrow .cm-maxb {
+  display: none;
+}
+html.lp-narrow .cm-vbar {
+  gap: 8px;
+}
+html.lp-narrow .cm-vbar .btn,
+html.lp-narrow .cm-vbar select,
+html.lp-narrow .cm-rev-turn {
+  min-height: 44px;
+  font-size: 14px;
+}
+html.lp-narrow .cm-vfiles-narrow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+html.lp-narrow .cm-vf-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-box);
+  background: var(--card);
+  overflow: clip;
+  min-width: 0;
+}
+html.lp-narrow .cm-vf-sum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  white-space: normal;
+}
+html.lp-narrow .cm-vf-sum::-webkit-details-marker {
+  display: none;
+}
+html.lp-narrow .cm-vf-sum .t {
+  flex: 1;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: var(--fs-small);
+  color: var(--text);
+}
+html.lp-narrow .cm-vf-cnt {
+  flex: none;
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+html.lp-narrow .cm-vf-sum > svg:last-child {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  transition: transform .15s;
+}
+html.lp-narrow .cm-vf-card:not(.open) .cm-vf-sum > svg:last-child {
+  transform: rotate(-90deg);
+}
+html.lp-narrow .cm-vf-body {
+  border-top: 1px solid var(--line);
+  padding: 8px;
+  min-width: 0;
+}
+html.lp-narrow .cm-vf-acts {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+html.lp-narrow .cm-vf-rev {
+  min-height: 44px;
+  min-width: 96px;
+  padding: 0 14px;
+  gap: 6px;
+  font-size: 14px;
+  border: 1px solid var(--line-2);
+}
+html.lp-narrow .cm-vf-body .fl-diff {
+  margin: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+/* 手机模式权限菜单：比当前更宽的模式灰掉作提示，放行仍看电脑 */
+html.lp-narrow #cm-pkm .lp-mi[data-perm-wider="1"] {
+  opacity: .58;
+  color: var(--muted);
+}
+html.lp-narrow #cm-pk-perm.cm-locked {
+  opacity: .6;
+}
+/* M2 补修（I 单）：手机发送中气泡、文件夹不可用提示、拒绝原因输入、窄屏模型二级菜单返回行 */
+html.lp-narrow .cm-sending {
+  opacity: .86;
+  border: 1px dashed var(--line-2);
+}
+html.lp-narrow .cm-sending-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--lp-accent);
+  font-weight: 500;
+}
+html.lp-narrow .cm-sending-st .lp-spin {
+  width: 12px;
+  height: 12px;
+}
+html.lp-narrow .cm-tip-warn {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  color: var(--warn-text);
+  line-height: 1.5;
+}
+html.lp-narrow #cm-pkm .lp-mi[data-dir-blocked="1"] {
+  opacity: .56;
+  color: var(--muted);
+}
+html.lp-narrow .cm-rej-why-btn {
+  min-height: 44px;
+}
+html.lp-narrow .cm-rej-why {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+html.lp-narrow .cm-rej-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+html.lp-narrow .cm-rej-acts {
+  display: flex;
+  gap: 8px;
+}
+html.lp-narrow .cm-rej-acts .btn {
+  flex: 1 1 auto;
+  min-height: 44px;
+  font-size: 14px;
+}
+html.lp-narrow .cm-mback-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+html.lp-narrow .cm-mback {
+  width: auto;
+  flex: none;
+  min-height: 44px;
+  padding: 0 10px;
+  font-weight: 500;
+  color: var(--text);
+}
+html.lp-narrow .cm-mback-t {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  font-weight: 600;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .toast.cm-toast-go {
+  padding: 0;
+  border-left: 3px solid var(--bad);
+}
+html.lp-narrow .cm-toast-go-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+html.lp-narrow .cm-toast-go-btn:active,
+html.lp-narrow .cm-toast-go-btn:hover {
+  background: var(--hover);
+}
+html.lp-narrow .cm-toast-go-msg {
+  flex: 1;
+  min-width: 0;
+}
+html.lp-narrow .cm-toast-go-act {
+  flex: none;
+  color: var(--lp-accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+html.lp-narrow #cm-pkm .cm-effs .lp-chip {
+  min-height: 44px;
+  padding: 0 12px;
+}
+
+/* ---- P2：通用底部抽屉（半屏 55vh / 全屏 92vh / 菜单最高 70vh，安全区 + 键盘避让 + 背景锁滚） ---- */
+html.lp-narrow.lp-sheet-open,
+html.lp-narrow.lp-sheet-open body,
+html.lp-narrow.lp-sheet-open .lp-ph-scroll,
+html.lp-narrow.lp-sheet-open .lp-pad,
+html.lp-narrow.lp-sliding .lp-ph-scroll,
+html.lp-narrow.lp-sliding .lp-pad {
+  overflow: hidden !important;
+}
+html.lp-narrow .lp-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 48;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-bottom: var(--lp-kbd, 0px);
+  box-sizing: border-box;
+}
+html.lp-narrow .lp-sheet-bg {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, #000 36%, transparent);
+}
+html.lp-narrow .lp-sheet-panel {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  max-height: min(var(--lp-sheet-max, 70vh), calc(100dvh - var(--lp-kbd, 0px) - max(16px, env(safe-area-inset-top, 0px))));
+  min-height: 0;
+  background: var(--card);
+  color: var(--text);
+  border-top: 1px solid var(--line-2);
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -8px 24px color-mix(in srgb, var(--ov) 14%, transparent);
+  box-sizing: border-box;
+  outline: none;
+  transition: transform .18s ease, height .18s ease;
+}
+html.lp-narrow .lp-sheet[data-detent="half"] .lp-sheet-panel {
+  height: 55vh;
+  height: min(55dvh, calc(100dvh - var(--lp-kbd, 0px) - max(16px, env(safe-area-inset-top, 0px))));
+  max-height: min(55dvh, calc(100dvh - var(--lp-kbd, 0px) - max(16px, env(safe-area-inset-top, 0px))));
+}
+html.lp-narrow .lp-sheet[data-detent="full"] .lp-sheet-panel {
+  height: 92vh;
+  height: min(92dvh, calc(100dvh - var(--lp-kbd, 0px) - max(12px, env(safe-area-inset-top, 0px))));
+  max-height: min(92dvh, calc(100dvh - var(--lp-kbd, 0px) - max(12px, env(safe-area-inset-top, 0px))));
+}
+html.lp-narrow .lp-sheet-panel.dragging {
+  transition: none;
+}
+html.lp-narrow .lp-sheet-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px max(12px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+html.lp-narrow .lp-sheet-bar {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line-2);
+}
+html.lp-narrow .lp-sheet-hrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+html.lp-narrow .lp-sheet-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.lp-narrow .lp-sheet-x {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin: -8px -8px -8px 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+html.lp-narrow .lp-sheet-x:hover,
+html.lp-narrow .lp-sheet-x:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+html.lp-narrow .lp-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px max(10px, env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+  box-sizing: border-box;
+}
+html.lp-narrow .lp-sheet-body .lp-mi,
+html.lp-narrow .lp-sheet-body .lp-fam,
+html.lp-narrow .lp-sheet-body .lp-qall {
+  min-height: 44px;
+}
+html.lp-narrow .lp-sheet-body .lp-mfoot {
+  position: static;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+html.lp-narrow .lp-sheet-body .lp-mk {
+  display: none;
+}
+html.lp-narrow .lp-sheet-sub {
+  margin: 4px 0 6px 12px;
+  padding: 4px 0 4px 10px;
+  border-left: 2px solid var(--line-2);
+}
+html.lp-narrow .lp-sheet-body .lp-msub[aria-expanded="true"] .lp-mi-go svg {
+  transform: rotate(90deg);
+  transition: transform .16s ease;
+}
+
+/* ---- P3 / P4：通用右滑确认滑轨（暖纸 / 夜墨适配，≥44px，不横滚） ---- */
+html.lp-narrow .lp-slide {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  padding: 2px 52px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--lp-accent) 34%, var(--line-2));
+  border-radius: var(--radius-box);
+  background: color-mix(in srgb, var(--lp-accent) 12%, var(--panel2));
+  color: var(--text);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+  cursor: grab;
+  transition: border-color .16s ease, background-color .16s ease;
+}
+html.lp-narrow .lp-slide:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+html.lp-narrow .lp-slide.lp-slide-compact {
+  min-height: 44px;
+  padding: 2px 46px;
+}
+html.lp-narrow .lp-slide-danger {
+  border-color: color-mix(in srgb, var(--bad) 36%, var(--line-2));
+  background: color-mix(in srgb, var(--bad) 10%, var(--panel2));
+}
+html.lp-narrow .lp-slide.dragging {
+  cursor: grabbing;
+  touch-action: none;
+}
+html.lp-narrow .lp-slide.ready {
+  border-color: var(--lp-accent);
+}
+html.lp-narrow .lp-slide-danger.ready {
+  border-color: var(--bad);
+}
+html.lp-narrow .lp-slide.armed {
+  border-color: var(--lp-accent);
+  background: color-mix(in srgb, var(--lp-accent) 20%, var(--panel2));
+}
+html.lp-narrow .lp-slide-danger.armed {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 18%, var(--panel2));
+}
+html.lp-narrow .lp-slide.disabled,
+html.lp-narrow .lp-slide.busy {
+  cursor: default;
+}
+html.lp-narrow .lp-slide.disabled {
+  opacity: .52;
+}
+html.lp-narrow .lp-slide-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--lp-sp, 0%);
+  background: color-mix(in srgb, var(--lp-accent) 24%, transparent);
+  pointer-events: none;
+  transition: width .18s ease;
+}
+html.lp-narrow .lp-slide-danger .lp-slide-fill {
+  background: color-mix(in srgb, var(--bad) 22%, transparent);
+}
+html.lp-narrow .lp-slide-label {
+  position: relative;
+  z-index: 1;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+html.lp-narrow .lp-slide-danger .lp-slide-label {
+  color: var(--bad-text);
+}
+html.lp-narrow .lp-slide-knob {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  bottom: 2px;
+  z-index: 2;
+  width: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: calc(var(--radius-box) - 2px);
+  background: var(--lp-accent);
+  color: var(--on-accent);
+  font-size: 17px;
+  font-weight: 600;
+  pointer-events: none;
+  transform: translateX(var(--lp-sx, 0px));
+  transition: transform .18s ease;
+}
+html.lp-narrow .lp-slide-compact .lp-slide-knob {
+  width: 40px;
+}
+html.lp-narrow .lp-slide-danger .lp-slide-knob {
+  background: var(--bad);
+  color: var(--on-accent);
+}
+html.lp-narrow .lp-slide.dragging .lp-slide-knob,
+html.lp-narrow .lp-slide.dragging .lp-slide-fill {
+  transition: none;
+}
+html.lp-narrow .lp-slide-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+html.lp-narrow .lp-outs .lp-slide {
+  margin-top: 8px;
+}
+html.lp-narrow .nd-btns .lp-slide,
+html.lp-narrow .jv-acts .lp-slide {
+  flex: 1 1 100%;
+  margin-bottom: 4px;
+}
+
+/* 横屏紧凑优化：减少顶栏和卡片垂直占用，不横滚 */
+@media (orientation: landscape) and (max-height: 500px) {
+  html.lp-narrow .lp-head {
+    min-height: 42px;
+  }
+  html.lp-narrow .lp-thumb-dock {
+    padding-top: 6px;
+    padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+  html.lp-narrow .lp-dock-btn {
+    min-height: 44px;
+  }
+  html.lp-narrow .lp-slide {
+    min-height: 44px;
+  }
+  html.lp-narrow .lp-ph-foot {
+    padding-top: 6px;
+    padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* 手机提醒开关：按钮和说明由云端手机壳的提醒脚本接进来，只在真手机上有 */
+html.lp-narrow .lp-ph-push { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 18px 0 8px; }
+html.lp-narrow .lp-ph-push .btn { min-height: 44px; }
+html.lp-narrow .lp-ph-push .muted { margin: 0; font-size: 12px; line-height: 1.5; }
+
+/* 尊重系统减弱动效设置 */
+@media (prefers-reduced-motion: reduce) {
+  html.lp-narrow .lp-side,
+  html.lp-narrow .lp-thumb-dock,
+  html.lp-narrow .lp-ph-card,
+  html.lp-narrow .lp-sheet-panel,
+  html.lp-narrow .lp-sheet-body .lp-msub .lp-mi-go svg,
+  html.lp-narrow .lp-slide,
+  html.lp-narrow .lp-slide-knob,
+  html.lp-narrow .lp-slide-fill,
+  html.lp-narrow .cm-vf-sum > svg:last-child {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* iOS 聚焦字号小于 16px 的输入控件会把整页放大、收起键盘也不复原：窄屏下可编辑控件一律 16px（放在最后，压过前面按控件写的 14px） */
+html.lp-narrow input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="color"]):not([type="file"]),
+html.lp-narrow textarea,
+html.lp-narrow select,
+html.lp-narrow .bd-bar select,
+html.lp-narrow .cm-plan-perm select,
+html.lp-narrow .cm-vbar select {
+  font-size: 16px;
+}
+
+/* 提示条：电脑端在右下角，手机上会压住拇指操作坞和首屏底栏（错误提示停 7 秒点不到按钮）。窄屏改到顶栏下方、左右撑满并避开刘海 */
+html.lp-narrow #toasts {
+  top: calc(env(safe-area-inset-top, 0px) + 56px);
+  bottom: auto;
+  left: max(12px, env(safe-area-inset-left, 0px));
+  right: max(12px, env(safe-area-inset-right, 0px));
+}
+html.lp-narrow #toasts .toast {
+  max-width: none;
+}
+
+/* 确认框里的长串（如首屏批准时的 64 位补丁指纹）不断词，会在 360px 宽屏上把对话框横向撑出滚动条 */
+html.lp-narrow dialog code {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}

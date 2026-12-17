@@ -1,0 +1,20 @@
+[package]
+name = "vpsc-window"
+version = "1.2.23"
+edition = "2021"
+description = "VPS 控制台的程序窗口：用系统自带的 WebView2（Edge 内核）显示本机控制台页面，不再借用 Edge 浏览器窗口"
+build = "build.rs"
+
+# 版本钉死，和本机 cargo 缓存里的一致（和本机其他 Tauri 项目用的同一套），离线也能编
+[dependencies]
+wry = "=0.57.1"
+tao = "=0.37.2"
+webview2-com = "=0.39.1"
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="description" content="本机控制台：经 SSH 隧道管理 VPS 上的工作台、终端、远程桌面和 AI 工作流">
+<meta name="theme-color" content="#f7f7f8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPS 控制台</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('vpsc-theme')||'minimal',a=localStorage.getItem('vpsc-auto-dark');if((document.documentElement.hasAttribute('data-loop')?a!=='0':a==='1')&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="style.css">
+<script src="titlebar.js"></script>
+</head>
+<body>
+<aside class="nav">
+  <div class="brand">
+    <img src="icon.svg" alt="" width="26" height="26">
+    <div><b>VPS 控制台</b><small id="host-label">—</small></div>
+  </div>
+  <div class="menu-anchor srv-sw" data-ed="product" hidden>
+    <button class="srv-btn" id="srv-btn" title="切换服务器"><span class="dot"></span><span id="srv-name">—</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg></button>
+    <div class="menu" id="srv-menu" hidden></div>
+  </div>
+  <nav aria-label="页面">
+    <div class="nav-g">日常</div>
+    <button data-page="overview" class="on" title="概览"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 13h8V3H3zm10 8h8V11h-8zM3 21h8v-6H3zm10-18v6h8V3z"/></svg>概览</button>
+    <button data-page="wb" title="工作台"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-7l-5 4v-4H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm1 2v10h4v2l2.5-2H19V5zm2 2h10v2H7zm0 4h7v2H7z"/></svg>工作台</button>
+    <button data-page="flow" data-group="flow claude" title="AI：账号（Claude / Codex / 反重力）和工作流"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4zm2 2v2h2V6zm8-2h6v6h-6zm2 2v2h2V6zm-2 8h6v6h-6zm2 2v2h2v-2zM7 10h2v3h5v2H7z"/></svg>AI</button>
+    <button data-page="desktop" title="远程桌面"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-6v2h3v2H7v-2h3v-2H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 2v9h14V6z"/></svg>远程桌面</button>
+    <button data-page="term" title="终端"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm1 2v12h16V6zm2.3 2.3 4 3.7-4 3.7-1.4-1.4L7.6 12 4.9 9.7zM12 15h6v2h-6z"/></svg>终端<span class="count" id="term-count"></span><span class="ping" id="term-ping" hidden></span></button>
+    <button data-page="files" title="文件"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5a1 1 0 0 1 1-1h6l2 2h8a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zm2 3v10h14V8z"/></svg>文件</button>
+    <button data-page="sync" title="文件同步"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4V1L8 5l4 4V6a6 6 0 0 1 6 6c0 1-.25 1.97-.7 2.8l1.46 1.46A8 8 0 0 0 12 4zm0 14a6 6 0 0 1-6-6c0-1 .25-1.97.7-2.8L5.24 7.74A8 8 0 0 0 12 20v3l4-4-4-4z"/></svg>同步<span class="ping" id="sy-ping" hidden></span></button>
+    <button data-page="changes" title="改动：VPS 自动存档，按轮看改动、撤销"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 3a9 9 0 1 1-8.95 10h2.02A7 7 0 1 0 13 5a6.98 6.98 0 0 0-5.3 2.4L10 9.7H3.5V3.2l2.78 2.78A8.97 8.97 0 0 1 13 3zm-1 4h2v5.6l3.7 2.2-1 1.7L12 13.7z"/></svg>改动</button>
+    <div class="nav-g">连接与维护</div>
+    <button data-page="bridge" title="端口转发"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 7a5 5 0 0 1 10 0v2h-2V7a3 3 0 0 0-6 0v2H7zm-4 4h18v2h-2v6h-2v-6H7v6H5v-6H3z"/></svg>端口转发</button>
+    <button data-page="env" data-group="env comp maint logs" title="服务器：监测 / 组件 / 维护 / 日志"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14.7 2.3a5 5 0 0 1 6.3 6.3l-2.2-2.2-2.8.7-.7 2.8 2.2 2.2a5 5 0 0 1-6-1.4L5 17.3A1.9 1.9 0 0 1 2.3 14.6l6.6-6.6a5 5 0 0 1 5.8-5.7z"/></svg>服务器</button>
+    <button data-page="rescue" title="排障：诊断 / 急救 / 线路"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 0 0-6.3 12.9L8 14.6A5 5 0 0 1 7 12h2a3 3 0 1 0 3-3V7a5 5 0 0 1 2.6 9.3l2.3 2.3A8 8 0 0 0 12 4z"/></svg>排障</button>
+    <button data-page="settings" title="设置"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM10.6 2h2.8l.5 2.6 1.7.8 2.3-1.4 2 2-1.4 2.3.8 1.7 2.7.5v2.8l-2.7.5-.8 1.7 1.4 2.3-2 2-2.3-1.4-1.7.8-.5 2.8h-2.8l-.5-2.8-1.7-.8-2.3 1.4-2-2 1.4-2.3-.8-1.7L2 13.4v-2.8l2.6-.5.8-1.7L4 6.1l2-2 2.3 1.4 1.7-.8z"/></svg>设置</button>
+  </nav>
+  <button class="upd-pill" id="upd-pill" data-act="upd-show" hidden></button>
+  <div class="conn" id="conn" title="经 SSH 隧道到 VPS 的往返延迟">
+    <span class="dot"></span><span id="conn-text">连接中…</span>
+  </div>
+</aside>
+
+<main>
+  <!-- 概览 -->
+  <section class="page on" id="page-overview">
+    <div class="hero">
+      <div class="hero-main">
+        <h1>远程开发工作站</h1>
+        <div class="eyebrow"><span class="dot" id="hero-dot"></span>SSH 加密隧道<span class="muted" id="hero-sub"></span></div>
+        <p>Claude Code 跑在 VPS 上。工作台、终端、远程桌面和文件都走同一条 SSH 隧道，VPS 除了 SSH 不对公网开任何端口。</p>
+        <div class="chips" id="hero-chips"></div>
+      </div>
+      <div class="hero-act">
+        <div class="row">
+          <button class="btn primary lg" data-goto="wb">▶ 进入工作台</button>
+          <button class="btn lg" data-act="new-shell">终端</button>
+          <button class="btn lg" data-goto="desktop">远程桌面</button>
+        </div>
+        <div class="row end">
+          <button class="btn sm" data-act="new-claude-default">打开 Claude（默认账号）</button>
+          <button class="btn sm" data-act="privacy" id="pv-btn" title="遮住 IP、邮箱等信息，录屏、截图时用"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid four">
+      <div class="card stat" id="card-conn">
+        <h3>VPS 节点 <span class="badge" id="ov-conn-badge"></span></h3>
+        <div class="big mono"><span id="ov-ip">—</span><button class="link peek" data-act="pv-peek" id="ov-peek">显示</button></div>
+        <div class="sub"><b id="ov-rtt">—</b> ms 往返</div>
+        <svg aria-hidden="true" class="spark" id="ov-spark" viewBox="0 0 300 48" preserveAspectRatio="none"></svg>
+        <dl class="kv" id="ov-conn-kv"></dl>
+        <div class="hint" id="ov-route-hint" hidden></div>
+      </div>
+      <div class="card stat" id="card-quota">
+        <h3>Claude 引擎 <button class="link" data-goto="claude">账号</button></h3>
+        <div class="big mono" id="ov-claude-ver">—</div>
+        <div class="sub" id="ov-claude-sub">&nbsp;</div>
+        <div id="ov-quota"><p class="muted">等待连接…</p></div>
+      </div>
+      <div class="card stat" id="card-wb">
+        <h3>工作台隧道 <span class="badge" id="ov-wb-badge"></span></h3>
+        <div class="big mono" id="ov-wb-map">—</div>
+        <div class="sub">本机端口 → VPS 端口（CloudCLI）</div>
+        <dl class="kv" id="ov-wb-kv"></dl>
+        <div class="row"><button class="btn sm primary" data-goto="wb">进入工作台</button><button class="btn sm" data-act="wb-stop" id="ov-wb-stop">停止</button></div>
+      </div>
+      <div class="card stat" id="card-sys">
+        <h3>资源与保活 <span class="badge" id="ov-sys-badge"></span></h3>
+        <div id="ov-sys"><p class="muted">等待连接…</p></div>
+        <dl class="kv" id="ov-tune"></dl>
+        <div id="ov-traffic"></div>
+      </div>
+    </div>
+
+    <div class="grid two ov-bottom">
+      <div class="card" id="card-proj">
+        <h3>项目与工作目录 <button class="link" data-goto="wb">切换主目录</button></h3>
+        <div class="sub-card">
+          <div class="lab">主目录 <span class="badge" id="ov-proj-count"></span></div>
+          <div class="mono" id="ov-root">—</div>
+          <div class="proj-list" id="ov-projects"></div>
+        </div>
+        <div class="split">
+          <div class="sub-card">
+            <div class="lab">对话归档到本机 <span class="badge" id="ov-cs-badge"></span></div>
+            <div class="mono small" id="ov-cs-dir">—</div>
+            <div class="small" id="ov-cs-info"></div>
+            <div class="row wrap"><button class="btn sm" data-act="cs-sync">立即同步</button><button class="btn sm" data-act="cs-open">打开文件夹</button><button class="btn sm" data-act="cs-dir">改位置</button></div>
+          </div>
+          <div class="sub-card">
+            <div class="lab">本机桥接 <span class="badge" id="ov-br-badge"></span></div>
+            <div class="small" id="ov-br-list">—</div>
+            <div class="row"><button class="btn sm" data-goto="bridge">配置桥接</button></div>
+          </div>
+        </div>
+      </div>
+      <div class="card" id="card-chain">
+        <h3>连接链路 <span class="muted small">只在 127.0.0.1 监听，经 SSH 加密转发</span></h3>
+        <div class="chain" id="ov-chain"></div>
+        <ol class="notes" id="ov-notes"></ol>
+        <div class="sub-card">
+          <div class="lab">SSH 命令行直连 <span class="muted small">本程序挂了也能用</span></div>
+          <div class="row"><code class="cmdline" id="ov-sshcmd"></code><span class="grow"></span><button class="btn sm" data-act="copy-ssh">复制</button><button class="btn sm" data-act="rs-open-ssh">在本机窗口打开</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 远程桌面 -->
+  <section class="page fill" id="page-wb">
+    <div class="bar">
+      <span class="status-dots" id="wb-status"></span>
+      <label class="sel" title="主目录下的每个子文件夹会自动成为一个项目；聊天记录导出到各项目的 .chats/ 文件夹">主目录
+        <input id="wb-root" class="sm-input" placeholder="~/work" spellcheck="false" autocomplete="off">
+      </label>
+      <button class="btn sm" data-act="wb-root">切换</button>
+      <small class="muted" id="wb-info"></small>
+      <span class="grow"></span>
+      <button class="btn sm" data-act="wb-export" title="立刻把主目录下的聊天记录导出成 Markdown，放进各项目的 .chats/（平时每分钟自动导一次）">导出聊天记录</button>
+      <button class="btn sm" data-act="wb-reload" title="重新登录并刷新页面；主目录里新建了文件夹也会登记成项目">刷新</button>
+      <button class="btn sm" data-act="wb-popout">新窗口打开</button>
+      <button class="btn sm danger" data-act="wb-stop">停止</button>
+    </div>
+    <div class="frame-wrap" id="wb-wrap">
+      <div class="empty" id="wb-empty">
+        <h2 id="wb-empty-h">工作台</h2>
+        <p id="wb-empty-p">CloudCLI 聊天界面，跑的是 VPS 上的 Claude Code。主目录下每个子文件夹是一个项目，聊天记录会导出到项目的 .chats/ 文件夹。</p>
+        <button class="btn primary" data-act="wb-start" id="wb-empty-btn">启动工作台</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="page fill" id="page-desktop">
+    <div class="bar">
+      <span class="status-dots" id="dk-status"></span>
+      <button class="btn sm primary" data-act="dk-start">启动桌面</button>
+      <button class="btn sm" data-act="dk-reload">重新连接</button>
+      <button class="btn sm" data-act="dk-open" title="在远程桌面的浏览器里打开网址">打开网址…</button>
+      <label class="sel" title="流畅 1.5 Mbps 省流量；均衡 2.5 Mbps；清晰 4 Mbps 字最清楚；兼容 = noVNC，不用 UDP">画质
+        <select id="dk-quality">
+          <option value="auto">自动</option>
+          <option value="smooth">流畅 1.5M</option>
+          <option value="balanced">均衡 2.5M</option>
+          <option value="sharp">清晰 4M</option>
+          <option value="compat">兼容 noVNC</option>
+        </select>
+        <small id="dk-qnow"></small>
+      </label>
+      <label class="sel" title="跟随窗口：远程桌面的分辨率随窗口大小变，字最清楚。缩放：分辨率不变，画面缩放到窗口里">显示
+        <select id="dk-mode">
+          <option value="remote">跟随窗口</option>
+          <option value="scale">缩放</option>
+        </select>
+      </label>
+      <span class="grow"></span>
+      <button class="btn sm" data-act="dk-audio" id="dk-audio" title="把远程桌面的声音传到本机播放（约 64 kbps，延迟约半秒）">声音</button>
+      <button class="btn sm" data-act="compose-toggle" data-for="dk" title="显示 / 隐藏下方的输入框">输入框</button>
+      <button class="btn sm" data-act="dk-full">全屏</button>
+      <button class="btn sm danger" data-act="dk-stop">停止桌面</button>
+    </div>
+    <div class="frame-wrap" id="dk-wrap">
+      <div class="empty" id="dk-empty">
+        <h2>远程桌面没有在运行</h2>
+        <p>桌面（XFCE + Chrome）开着时大约占 1 GB 内存，不用时可以停掉。</p>
+        <button class="btn primary" data-act="dk-start">启动桌面</button>
+      </div>
+    </div>
+    <div class="compose" id="dk-compose">
+      <textarea rows="1" aria-label="发到远程桌面的文字" placeholder="在本机打字（中文输入法可用），Enter 发到远程桌面当前光标处，Shift+Enter 换行；可粘贴截图"></textarea>
+      <label class="chk" title="发完再按一次回车（比如搜索框、地址栏）"><input type="checkbox"> 发送后回车</label>
+      <button class="btn sm primary" data-act="compose-send" data-for="dk">发送</button>
+    </div>
+  </section>
+
+  <!-- 终端 -->
+  <section class="page fill" id="page-term">
+    <div class="bar tabs" id="term-tabs">
+      <div class="tablist" id="term-tablist"></div>
+      <button class="btn sm" data-act="new-shell">＋ 终端</button>
+      <div class="menu-anchor">
+        <button class="btn sm" data-act="agent-menu" title="在新标签里打开某个编程 agent">＋ Agent ▾</button>
+        <div class="menu am" id="agent-menu" hidden>
+          <div class="am-row"><button data-act="new-agent" data-kind="claude"><span>Claude</span><small id="am-cur-claude">default 账号</small></button><button class="am-sw" data-act="ai-go" data-tool="claude" title="切换 / 添加 Claude 账号">换账号</button></div>
+          <div class="am-row"><button data-act="new-agent" data-kind="codex"><span>Codex</span><small id="am-cur-codex">当前账号</small></button><button class="am-sw" data-act="ai-go" data-tool="codex" title="切换 / 添加 Codex 账号">换账号</button></div>
+          <div class="am-row"><button data-act="new-agent" data-kind="agy"><span>反重力</span><small id="am-cur-agy">当前账号</small></button><button class="am-sw" data-act="ai-go" data-tool="agy" title="切换 / 添加反重力账号">换账号</button></div>
+          <button data-act="new-agent" data-kind="team"><span>三家协同</span><small>一个标签左中右分屏，同一目录</small></button>
+          <div class="am-sep"></div>
+          <button class="am-all" data-act="ai-go"><span>AI 账号管理</span><small>切换、添加账号，看额度</small></button>
+        </div>
+      </div>
+      <div class="menu-anchor">
+        <button class="btn sm" id="ho-btn" data-act="ho-menu" title="把当前 agent 的进度写成交接说明，换另一家在同一目录接着做" disabled>交接 ▾</button>
+        <div class="menu" id="ho-menu" hidden></div>
+      </div>
+      <span class="small muted" id="ho-st" hidden></span>
+      <div class="menu-anchor">
+        <button class="btn sm" data-act="links-menu" title="当前终端里出现过的链接（登录链接常被拆成几行、拖不全）：一键复制或用 VPS 网络打开">链接 ▾</button>
+        <div class="menu wide" id="links-menu" hidden></div>
+      </div>
+      <div class="menu-anchor">
+        <button class="btn sm" data-act="attach-menu">接入会话 ▾</button>
+        <div class="menu" id="attach-menu" hidden></div>
+      </div>
+      <div class="menu-anchor">
+        <button class="btn sm" data-act="resume-menu" title="最近的 Claude 会话：点一下在新终端里接着聊（claude --resume）">续聊 ▾</button>
+        <div class="menu wide" id="resume-menu" hidden></div>
+      </div>
+      <span class="grow"></span>
+      <button class="btn sm" data-act="compose-toggle" data-for="term" title="显示 / 隐藏下方的输入框">输入框</button>
+      <button class="btn sm" data-act="term-reload" title="网络断过后，终端没反应时点这里">重连</button>
+      <button class="btn sm danger" data-act="term-kill" title="结束这个 tmux 会话（里面的程序会被关掉）">结束会话</button>
+    </div>
+    <div class="frame-wrap" id="term-wrap">
+      <div class="empty" id="term-empty">
+        <h2>还没有打开的终端</h2>
+        <p>每个标签是 VPS 上的一个 tmux 会话：关掉标签或断网，里面的程序照常运行，随时接回来。</p>
+        <div class="row"><button class="btn primary" data-act="new-shell">新开终端</button><button class="btn" data-goto="claude">打开 Claude</button></div>
+        <p class="small muted">想接着以前的 Claude 对话：点上面的「续聊 ▾」。</p>
+      </div>
+    </div>
+    <div class="compose" id="term-compose">
+      <textarea rows="1" aria-label="发到终端的文字" placeholder="在本机写好整段再发（不用等每个字回显），Enter 发送，Shift+Enter 换行；Ctrl+V 粘贴截图会变成图片路径；空着按 ↑ 取上一条"></textarea>
+      <select id="term-target" title="三家协同：发给哪一格" hidden><option value="all">发给全部</option><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">反重力</option></select>
+      <label class="chk" title="发完再按回车（给 Claude 就是提交）"><input type="checkbox" checked> 发送后回车</label>
+      <button class="btn sm primary" data-act="compose-send" data-for="term">发送</button>
+    </div>
+  </section>
+
+  <!-- Claude 账号 -->
+  <section class="page" id="page-claude">
+    <header class="ph">
+      <h1>AI</h1><div class="subtabs" data-sub="ai" role="tablist"></div>
+      <p>Claude、Codex、反重力各自可以有多个账号，每个账号一个独立目录，凭证互不覆盖，可以同时开着。</p>
+      <div class="ai-tabs" role="tablist">
+        <button data-act="ai-tab" data-tool="all" role="tab">总览</button>
+        <button data-act="ai-tab" data-tool="claude" role="tab">Claude</button>
+        <button data-act="ai-tab" data-tool="codex" role="tab">Codex</button>
+        <button data-act="ai-tab" data-tool="agy" role="tab">反重力</button>
+        <button data-act="ai-tab" data-tool="gateway" role="tab" title="按量模型（智谱套餐、DeepSeek 等）经网关走：套餐额度、校准、各家状态、每单上限">网关</button>
+      </div>
+    </header>
+
+    <div class="ai-pane" data-pane="all" hidden>
+      <div class="row ai-bar">
+        <button class="btn" data-act="aq-refresh">刷新全部额度</button>
+        <span class="small muted" id="aq-st"></span>
+      </div>
+      <div class="aq" id="aq"><p class="muted">等待连接…</p></div>
+      <p class="small muted">剩余 = 5 小时和周额度里更紧的那个；用掉 80% 变黄、95% 变红。排序按中档写单估算，Claude 按一条对话估算，反重力未指定模型时参考最紧的一组。</p>
+    </div>
+
+    <div class="ai-pane" data-pane="claude" hidden>
+      <div class="row ai-bar">
+        <button class="btn primary" data-act="add-account">添加账号</button>
+        <button class="btn" data-act="refresh-usage">刷新余量</button>
+        <span id="ai-remove-all-claude"></span>
+        <button class="btn" data-act="vn-open" title="本机开一个单独的浏览器，网页全部从 VPS 出去">用 VPS 网络打开网页…</button>
+        <button class="btn" data-act="dk-open" title="在远程桌面里的 Chrome 打开（备用：本机浏览器打不开时）">在远程桌面打开…</button>
+        <span id="vn-st" class="small muted"></span>
+      </div>
+      <div class="notice">
+        <b>登录新账号时</b>：在终端里按提示操作，用终端栏的「链接 ▾」→「VPS 网络打开」打开登录链接（不要直接点终端里的链接，那会用本机网络登录、换了 IP），授权后把授权码粘回终端。
+        余量数据由 VPS 直接向官方接口查询，凭证不离开服务器。default = ~/.claude，其它 = ~/.claude-名字。
+      </div>
+      <div class="accounts" id="accounts"><p class="muted">等待连接…</p></div>
+      <div class="ai-stats" id="ai-stats-claude"></div>
+    </div>
+
+    <div class="ai-pane" data-pane="codex" hidden>
+      <div class="row ai-bar">
+        <button class="btn primary" data-act="ai-add" data-tool="codex">添加账号</button>
+        <button class="btn" data-act="ai-refresh" data-tool="codex">刷新额度</button>
+        <span id="ai-remove-all-codex"></span>
+      </div>
+      <div class="notice">
+        default = ~/.codex，其它 = ~/.codex-名字（启动时换 <code>CODEX_HOME</code>）。<b>当前账号</b>用在：终端「＋ Agent → Codex」、三家协同分屏、Claude 调 Codex。
+        新账号用设备码登录：终端里会给一个链接和一次性代码，用「链接 ▾」→「VPS 网络打开」，登录 ChatGPT 后输入代码。额度由 Codex 自己的程序查询。
+      </div>
+      <div class="ai-list" id="ai-list-codex"><p class="muted">等待连接…</p></div>
+      <div class="ai-stats" id="ai-stats-codex"></div>
+    </div>
+
+    <div class="ai-pane" data-pane="agy" hidden>
+      <div class="row ai-bar">
+        <button class="btn primary" data-act="ai-add" data-tool="agy">添加账号</button>
+        <button class="btn" data-act="ai-refresh" data-tool="agy">刷新</button>
+        <span id="ai-remove-all-agy"></span>
+      </div>
+      <div class="notice">
+        反重力没有改配置目录的开关，所以每个账号用一个单独的主目录：default = 真实主目录，其它 = ~/.agy-homes/名字（git、ssh 等配置链回真实主目录，MCP 配置共用一份）。
+        新开反重力终端时按所选模型组挑号；协同分屏和工作台抽屉使用当前账号。
+        反重力没有可以安全调用的额度接口：点「查看额度」会开一个终端运行它自带的 <code>/usage</code>；它也没有本地用量记录，所以这里不做用量统计。
+      </div>
+      <div class="ai-list" id="ai-list-agy"><p class="muted">等待连接…</p></div>
+    </div>
+
+    <div class="ai-pane" data-pane="gateway" hidden>
+      <div class="row ai-bar">
+        <button class="btn" data-act="gw-refresh">刷新</button>
+        <span class="small muted" id="gw-st"></span>
+      </div>
+      <div id="gw"><p class="muted">等待连接…</p></div>
+    </div>
+
+    <div class="card" style="margin-top:14px"><h3>多 agent 协同<button class="link" data-act="collab-refresh">刷新</button></h3><div id="collab"><p class="muted">—</p></div></div>
+  </section>
+
+  <!-- 文件 -->
+  <section class="page fill" id="page-flow">
+    <header class="ph ag-ph">
+      <h1>AI</h1><span class="small" id="fl-isolation" role="status"></span><div class="subtabs" data-sub="ai" role="tablist"></div>
+      <button class="btn sm fw-show-btn" data-act="fw-show" id="fw-show-btn" title="小浮窗：各执行者状态、额度、需要你处理的事。有任务在跑或等你批准时会自动弹出（在哪个页面都会）">打开悬浮窗</button>
+    </header>
+    <div class="ag">
+      <aside class="ag-side" aria-label="工作流">
+        <button class="ag-new" data-act="fc-new"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>新建对话</button>
+        <nav class="ag-nav" aria-label="工作流视图">
+          <button data-agv="dispatch" title="自己填表派一单给 Codex / Cursor / OpenCode / Grok"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 20.5V14l9-2-9-2V3.5L22 12z"/></svg>派单</button>
+          <button data-agv="jobs" title="派出去的单：进度、验收、等你批准的改动"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16v2H4zm0 6h10v2H4zm0 6h16v2H4zm14-6.5 4 2.5-4 2.5z"/></svg>进展<span class="count" id="ag-live"></span><span class="ag-badge" id="ag-wait" hidden></span></button>
+          <button data-agv="board"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zm2 2v12h3V6zm5 0v12h4V6zm6 0v12h3V6z"/></svg>看板</button>
+          <button data-agv="team" title="队伍：主控和各执行者在忙什么、单子的上下游、谁给谁发了消息；能回放"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm-7 1a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm14 0a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm-7 1c-2.7 0-6 1.3-6 3v2h12v-2c0-1.7-3.3-3-6-3zm-7 1c-.6 0-3 .4-3 1.8V19h3v-2c0-.7.2-1.4.6-2zm14 0c.4.6.6 1.3.6 2v2h3v-2.2c0-1.4-2.4-1.8-3-1.8z"/></svg>队伍</button>
+          <button data-agv="auto" title="流程（派单 → 换人审查 → 你确认 → 提交）和定时任务"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm1 3v4.6l3.7 2.2-1 1.7-4.7-2.8V7z"/></svg>自动化</button>
+          <button data-agv="rules" title="打回规则：同一个仓库反复被打回，主控归纳成规矩，你逐条点同意才生效；生效后看还犯不犯"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5zm2 2v14h10V7h-2V5zm2 5h6v2H9zm0 4h6v2H9z"/></svg>打回规则<span class="count" id="ag-rules-n" hidden></span></button>
+        </nav>
+        <div class="ag-sec">项目</div>
+        <div class="ag-list" id="ag-proj"></div>
+        <div class="ag-sec" data-feature="term">对话</div>
+        <div class="ag-list ag-chats" id="ag-chats" data-feature="term"></div>
+        <div class="ag-foot">
+          <button data-agv="log" title="操作记录和每周用量"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19h16v2H4zM6 10h3v7H6zm5-5h3v12h-3zm5 8h3v4h-3z"/></svg>记录与用量</button>
+          <button data-agv="set" title="接入 Claude、执行者状态、规则"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM10.6 2h2.8l.5 2.6 1.7.8 2.3-1.4 2 2-1.4 2.3.8 1.7 2.7.5v2.8l-2.7.5-.8 1.7 1.4 2.3-2 2-2.3-1.4-1.7.8-.5 2.8h-2.8l-.5-2.8-1.7-.8-2.3 1.4-2-2 1.4-2.3-.8-1.7L2 13.4v-2.8l2.6-.5.8-1.7L4 6.1l2-2 2.3 1.4 1.7-.8z"/></svg>设置</button>
+        </div>
+      </aside>
+
+      <div class="ag-main">
+        <div class="rt-float" id="rt-float" role="dialog" aria-label="进展小窗" hidden></div>
+        <!-- 对话（默认） -->
+        <div class="ag-view on" data-v="chat">
+          <div class="ag-top"><b id="ag-title">新对话</b><span class="small muted" id="fc-meta"></span><select id="fc-list" hidden aria-label="以前的对话"></select><span class="grow"></span><button class="btn sm" data-act="fc-del" id="fc-del" hidden>删除对话</button></div>
+          <div class="fc-msgs" id="fc-msgs"></div>
+          <div class="ag-composer">
+            <div class="rt-tray" id="rt-tray" aria-label="在跑的单" hidden></div>
+            <div class="fc-input">
+              <div class="fc-pop" id="fc-pop" hidden></div>
+              <textarea id="fc-text" rows="3" aria-label="和主控 Claude 说的话" placeholder="说要做什么…（Enter 发送，Shift+Enter 换行；/ 看命令，@ 选执行者或目录；可以粘贴、拖进截图）"></textarea>
+              <div class="ag-bar">
+                <select id="fc-slot" class="ag-chip" title="用哪个 Claude 账号（新对话时选）" aria-label="Claude 账号"></select>
+                <select id="ag-proj-sel" class="ag-chip" title="项目目录：新对话和派单都在这里做" aria-label="项目目录"></select>
+                <select id="fc-model" class="ag-chip" title="主控 Claude 用哪个模型（随时可换，下一条消息起生效）" aria-label="模型"></select>
+                <label class="ag-check" title="短对话里的轻活（查进展、批准指定的单、晨报、额度）换便宜模型；对话长了不换。对所有对话生效"><input type="checkbox" id="fc-auto" checked>轻活省额度</label>
+                <label class="ag-check" title="这个对话每一轮都用左边选的模型"><input type="checkbox" id="fc-fixed">固定此模型</label>
+                <span class="grow"></span>
+                <span id="fc-voice" hidden></span>
+                <button class="btn sm ghost" data-act="fc-mic" id="fc-mic" title="语音输入（再点一下停；说完会填进输入框，不会自动发）">语音</button>
+                <button class="btn sm ghost" data-act="fc-img" title="附图片：也可以直接 Ctrl+V 粘贴截图，或把图片拖进输入框">图片</button><input type="file" id="fc-file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+                <button class="btn sm" data-act="fc-steer" id="fc-steer" hidden title="停掉这一轮，马上发这条（Ctrl+Enter）">插话</button>
+                <button class="btn sm primary" data-act="fc-send" id="fc-send">发送</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <section class="ag-view" data-v="board" id="bd-page" aria-label="需求看板"></section>
+        <section class="ag-view" data-v="team" id="tm-page" aria-label="队伍"></section>
+
+        <!-- 派单 -->
+        <div class="ag-view" data-v="dispatch"><div class="ag-pad">
+          <div class="card rt-card" id="rt-card">
+            <h3>线路图 <span class="small muted" id="rt-scene-cap"></span><span class="seg" id="rt-scene-sw" role="group" aria-label="画面"><button data-act="rt-scene" data-v="auto" title="没单在跑时看总览，有单在跑时看泳道">自动</button><button data-act="rt-scene" data-v="topo">总览</button><button data-act="rt-scene" data-v="lanes">泳道</button></span></h3>
+            <div class="rt-scene" id="rt-scene"></div>
+          </div>
+          <div class="card rt-build">
+            <h3>这次怎么走 <span class="small muted" id="rt-hint"></span><span class="rt-hbtn"><button class="btn sm" data-act="rt-save" id="rt-save" hidden>存成流程</button><button class="btn sm" data-act="rt-clear" id="rt-clear" hidden>只留第一环</button></span></h3>
+            <div class="rt-wrap"><div class="rt-chain" id="rt-chain"></div><div class="rt-pal" id="rt-pal" aria-label="执行者"></div></div>
+            <div class="rt-ed" id="rt-ed" hidden></div>
+          </div>
+          <section class="card"><h3>本机节点</h3><button class="btn sm" data-act="local-node-open">本机节点设置</button><div id="local-node" hidden></div></section>
+          <section class="card"><h3>节点</h3><div id="fl-nodes"></div>
+            <button class="btn sm" data-act="fl-node-add">添加节点</button></section>
+          <div class="card">
+            <h3>第一环：派单 <span class="small muted">执行者看不到对话，任务说明要写全</span></h3>
+            <div class="fl-form">
+              <div class="sy-lab w">模板<span class="fl-tplrow"><select id="fl-tpl" title="存好的派单设置：选了就把下面填好，改完再派也行"></select><button class="btn sm" data-act="fl-tpl-run" id="fl-tpl-run" hidden title="按模板直接派，可以加一句这次的补充">按模板派</button><button class="btn sm" data-act="fl-tpl-save" title="把下面这一套设置存起来，下次一选就填好；主控 Claude 也能按名字用">存为模板</button><button class="btn sm" data-act="fl-tpl-del" id="fl-tpl-del" hidden>删除</button></span></div>
+              <label id="fl-tag-label" hidden>同项目执行机<select id="fl-tag"></select></label>
+              <label id="fl-target-label" hidden>在哪跑<select id="fl-target"></select></label>
+              <label id="fl-subdir-label" hidden>项目子目录（可选）<input id="fl-subdir" maxlength="260" spellcheck="false"></label>
+              <label>执行者<select id="fl-exec"></select></label>
+              <label>方式<span class="seg" id="fl-mode"><button data-act="fl-mode" data-v="read" class="on">只读分析</button><button data-act="fl-mode" data-v="write">可改文件</button></span></label>
+              <label id="fl-acc-l" hidden ><span id="fl-acc-name">Codex 账号</span><select id="fl-acc"><option value="auto">自动挑账号</option></select></label>
+              <label title="模型选「自动」时按它挑：轻 = 查东西 / 问答 / 改文案样式，中 = 一般改代码，重 = 重构 / 架构 / 难 bug。「自动估」由工作流判档">难度<select id="fl-level"><option value="">自动估</option><option value="light">轻</option><option value="mid">中</option><option value="heavy">重</option></select></label>
+              <label>模型<select id="fl-model"><option value="">自动</option></select></label>
+              <label>推理强度<select id="fl-effort"><option value="">自动</option></select></label>
+              <label class="w">目录<input id="fl-cwd" placeholder="~/项目目录（可改文件要求是 git 仓库）" spellcheck="false"></label>
+              <label class="w">验收命令<input id="fl-verify" placeholder="例如 npm test（留空要人工批准；按目录记住）" spellcheck="false"></label>
+              <div id="fl-vsug" class="fl-vsug small" hidden></div>
+              <label title="验收命令没通过时，把报错发回给执行者让它再修，最多几轮；还不行再交给你">没过自动打回<select id="fl-retries"><option value="0">不打回</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option></select></label>
+              <label class="w">等这些单做完（可选）<input id="fl-wait-for" placeholder="派单 id，用逗号或空格分隔"></label>
+              <label class="w">任务说明<textarea id="fl-prompt" rows="6" placeholder="写清背景、相关文件、要做什么、怎么算做完"></textarea></label>
+              <label class="chk"><input type="checkbox" id="fl-appr"> 不管改了什么都先给我看</label>
+              <label class="chk" title="Codex 额度剩不到 10% 时，重档改文件的单默认先排队等额度刷新（不降档）；勾上就不等"><input type="checkbox" id="fl-urgent"> 急：额度快用完也现在就跑</label>
+              <label class="chk" title="大重构、迁移、反复调性能这类要连着做几个小时的：用自动选模型表里「长任务」那一档（Codex 默认持续 persistent），按单限时；更耗额度"><input type="checkbox" id="fl-long"> 长任务：做久一点（持续）</label>
+              <label class="chk" title="不急的活（补测试、写文档、扫重构点）：先排着，等北京时间 1–8 点、或有 Codex 账号额度快重置还剩 ≥40% 时自动跑，把要过期的额度用掉；最多等 24 小时"><input type="checkbox" id="fl-idle"> 闲时跑：不急，等夜里或额度快重置时再跑</label>
+              <p id="fl-pickpv" class="jv-pick small" role="status" hidden></p>
+              <div class="row"><button class="btn primary" data-act="fl-send">派单</button><button class="btn" data-act="fl-sch-save" id="fl-sch-btn">存成定时任务</button><button class="btn" data-act="fl-sch-cancel" id="fl-sch-cancel" hidden>取消编辑</button></div>
+            </div>
+          </div>
+        </div></div>
+
+        <!-- 进展 -->
+        <div class="ag-view" data-v="jobs"><div class="ag-pad">
+          <div class="card fl-needs" id="fl-needs" hidden></div>
+          <div class="card"><h3>派单记录<button class="link" data-act="fl-refresh">刷新</button></h3><p id="fl-jobs-err" class="notice warn small" role="status" hidden></p><div id="fl-jobs"><p class="muted">等待连接…</p></div></div>
+        </div></div>
+
+        <!-- 自动化 -->
+        <div class="ag-view" data-v="auto"><div class="ag-pad">
+          <div class="card" id="pp-card"><h3>流程 <span class="small muted">派单 → 换人审查 → 等你确认 → 提交；审查不过自动退回返工</span><button class="link" data-act="pp-new">＋ 新建流程</button></h3>
+            <div id="pp-edit" hidden></div><div id="pp-list"><p class="muted">等待连接…</p></div><div id="pp-runs"></div></div>
+          <div class="card"><h3>定时任务 <span class="small muted">北京时间；连续失败 3 次自动停用</span></h3><div id="fl-sch"><p class="muted">等待连接…</p></div></div>
+        </div></div>
+
+        <!-- 打回规则（rules.js） -->
+        <div class="ag-view" data-v="rules"><div class="ag-pad">
+          <p class="small muted">同一个仓库里反复被打回的问题，主控归纳成一条规矩：提醒执行者、写进仓库红线、或补一个测试。你点「同意」才生效；生效后同样的错又出现会记一次「又犯」。</p>
+          <div id="rl-body"><p class="muted">等待连接…</p></div>
+        </div></div>
+
+        <!-- 记录与用量 -->
+        <div class="ag-view" data-v="log"><div class="ag-pad">
+          <div class="card"><h3>操作记录 <span class="small muted">保留 180 天</span><select id="fl-aud-who" class="sm" aria-label="按执行者筛选操作记录" style="margin-left:auto"><option value="">全部</option><option value="you">你</option><option value="claude">Claude</option><option value="auto">自动合并</option><option value="schedule">定时</option><option value="pipe">流程</option></select><button class="link" data-act="fl-aud-more">多看点</button></h3><div id="fl-aud"><p class="muted">等待连接…</p></div></div>
+          <div class="card"><h3>省额度效果</h3><div id="fl-ledger"><p class="muted">等待连接…</p></div></div>
+          <div class="card"><h3>每周用量 <span class="small muted">北京时间周一到周日</span><select id="fl-use-w" class="sm" aria-label="看哪几周的用量" style="margin-left:auto"><option value="2">本周 + 上周</option><option value="4">最近 4 周</option><option value="8">最近 8 周</option></select></h3><div id="fl-use"><p class="muted">等待连接…</p></div></div>
+        </div></div>
+
+        <!-- 设置 -->
+        <div class="ag-view" data-v="set"><div class="ag-pad">
+          <div class="card"><h3>自动选模型 <span class="small muted">派单没指定模型时按这里挑</span><button class="link" data-act="am-load" style="margin-left:auto">刷新</button></h3>
+            <p class="small muted">各家的模型按它自带的说明归成轻 / 中 / 重档（旧版只当备用）；审查强度自动高一级；被退回、验收没过的重做先加强度、再升一档；模型用不了换同档备用<span data-feature="acctPick">；Codex 额度剩不到 10% 时重档改文件的单先排队</span>。某一档想换模型就在下面选。</p>
+            <div id="fl-am"><p class="muted">等待连接…</p></div>
+            <label class="w am-sens">敏感目录（不用免费模型，代码不发给来源不明的免费服务；目录名或路径片段，逗号分隔）<span class="row"><input id="fl-am-sens" spellcheck="false" placeholder="例如 my-private-repo"><button class="btn sm" data-act="am-sens">保存</button></span></label>
+          </div>
+          <div class="card"><h3>接入 Claude <span class="small muted" id="fl-link-st"></span><button class="btn sm" data-act="fl-link" id="fl-link-btn" style="margin-left:auto">接入 Claude</button></h3>
+            <p class="small muted" data-feature="term">接入后，终端里的 Claude 和工作台（CloudCLI）也能派单、查进展、批准 / 取消 / 重做、建定时任务。</p>
+            <div class="fl-agy"><b>反重力</b><span class="small muted" id="fl-agy-st"></span><button class="btn sm" data-act="fl-agy" id="fl-agy-btn" style="margin-left:auto">接入反重力</button></div>
+            <p class="small muted" data-feature="vpsOps">接入后，反重力里的模型（Orchestrator 的规划模型、/swarm 的协调者）也能用这些工具：派单给 Codex / OpenCode 等、按线路跑、查进展、批准。本机桌面版（含「SSH Host」连到这台 VPS 时）和 VPS 上的 agy 都会接上，派出的单标「反重力派的」。这是反重力用我们的工具，我们不去操控反重力。</p></div>
+          <div class="card">
+            <h3>规则</h3>
+            <label data-feature="vpsOps"><input type="checkbox" id="fl-isolation-enable" disabled> 启用隔离派单和定时检查</label>
+            <ul class="fl-rules">
+              <li><b>主控 Claude</b>：只派单、查进展、批准 / 取消 / 重做、建定时任务；能看代码，不直接改文件。新对话在输入框下面选的项目目录里做。</li>
+              <li><b>只读分析</b>：执行者在只读挂载的项目副本里看代码、给结论。</li>
+              <li><b>可改文件</b>：在含未提交改动的项目副本里改。验收和定时检查使用断网沙箱，验收不过会把报错回给执行者再修。</li>
+              <li><b>直接合并</b>：验收通过、只改了普通代码文件。</li>
+              <li><b>等你批准</b>：删文件、改依赖清单 / 密钥 / 部署脚本 / CI、改动超过 400 行或 20 个文件、未设置验收或验收没过、涉及受保护的模块、补丁太长、审查没给出明确结论、执行者说需要授权，或派单时勾了「先给我看」。</li>
+              <li><b>在对话里控制</b>：你每发一条消息，Claude 会自动收到工作流的新进展（没变化就不附）。只有低风险改动能在你明确同意后由 Claude 代批。上面列出的风险需要你到界面核对改动并批准。</li>
+              <li data-feature="term">反重力不能被程序驱动（Google 个人账号条款），需要的话在终端里手动交给它。</li>
+            </ul>
+          </div>
+        </div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="page-sync">
+    <header class="ph">
+      <h1>同步</h1>
+      <p>本机文件夹和 VPS 上的文件夹保持一致：VPS 上 Claude 改的代码、渲染出来的成片，本机几秒内就能看到。每个文件夹可选双向、只上传或只下载。</p>
+    </header>
+    <div class="grid four" id="sy-top"></div>
+    <div class="row sy-bar"><button class="btn primary" data-act="sy-new">添加同步文件夹</button><span class="grow"></span><button class="btn sm" data-act="sy-limits">限速…</button></div>
+    <div class="card sy-form" id="sy-form" hidden></div>
+    <div id="sy-list"><p class="muted">等待连接…</p></div>
+    <div class="card" id="sy-cf-card" style="margin-top:14px"><h3>冲突文件<button class="link" data-act="sy-cf-refresh">重新查找</button></h3><div id="sy-cf"><p class="muted">—</p></div></div>
+    <div class="card" id="sy-bin-card" style="margin-top:14px"><h3>回收站<span class="small muted">被另一边改掉或删掉的旧版本，保留 30 天</span></h3><div id="sy-bin"><p class="muted">—</p></div></div>
+  </section>
+
+  <section class="page" id="page-changes">
+    <header class="ph">
+      <h1>改动</h1>
+      <p>VPS 上 Claude 改的文件按轮存档：每一轮改了什么一目了然，改坏了可以撤销某一轮、或整个文件夹退回到某一档，结果自动同步回本机。存档在 VPS 上单独的仓库里，和项目自己的 .git 无关，本机照常用 git 正式提交。</p>
+    </header>
+    <div id="sv-top"><p class="muted">等待连接…</p></div>
+    <div id="sv-info"></div>
+    <div class="sv-main" id="sv-main" hidden>
+      <div class="card sv-log" id="sv-log"></div>
+      <div class="card sv-detail" id="sv-detail"></div>
+    </div>
+  </section>
+
+  <section class="page" id="page-files">
+    <header class="ph"><h1>文件</h1>
+      <div class="bar inline">
+        <nav class="crumbs" id="fs-crumbs"></nav>
+        <span class="grow"></span>
+        <button class="btn sm" data-act="fs-up">上一级</button>
+        <button class="btn sm" data-act="fs-refresh">刷新</button>
+        <button class="btn sm" data-act="fs-mkdir">新建文件夹</button>
+        <button class="btn sm primary" data-act="fs-upload">上传…</button>
+        <button class="btn sm" data-act="fs-term">在这里开终端</button>
+        <button class="btn sm" data-act="fs-claude">在这里开 Claude</button>
+        <input type="file" id="fs-file" multiple hidden>
+      </div>
+    </header>
+    <div class="drop" id="fs-drop">
+      <table class="files"><thead><tr><th>名称</th><th class="r">大小</th><th>修改时间</th><th></th></tr></thead><tbody id="fs-body"></tbody></table>
+      <div class="drop-hint">松开鼠标上传到当前目录</div>
+    </div>
+    <div class="uploads" id="fs-uploads"></div>
+  </section>
+
+  <!-- 本机桥接 -->
+  <section class="page" id="page-bridge">
+    <header class="ph"><h1>端口转发</h1>
+      <p>两个方向都走 SSH 加密，只在两头的 127.0.0.1 上监听，外网连不到。</p>
+    </header>
+    <div class="card">
+      <h3>VPS → 本机 <span class="small" id="fw-tun"></span><span class="row"><button class="btn sm" data-act="fw-refresh">刷新</button><button class="btn sm primary" data-act="fw-add">添加转发</button></span></h3>
+      <p class="small">在 VPS 上跑的网页服务（vite、jupyter、自己写的接口）用本机浏览器打开：本机 <code>127.0.0.1:端口</code> 就是 VPS 上的同一个端口。转出来的服务和在本机跑的一样，本机其他程序也能访问；有登录口令的服务（比如 jupyter 默认带 token）更稳妥。</p>
+      <div id="fw-list"><p class="muted">读取中…</p></div>
+      <div id="fw-suggest"></div>
+    </div>
+    <h2 class="sec">本机 → VPS（本机桥接）<span class="row"><button class="btn sm" data-act="br-refresh">刷新</button><button class="btn sm" data-act="br-add">添加桥接</button></span></h2>
+    <p class="small" style="margin:-6px 0 10px">把本机上的服务（比如 Blender、Godot 的 MCP 插件）经 SSH 反向隧道交给 VPS 上的 Claude 用。每条默认关闭、单独开关；VPS 那头只监听 127.0.0.1:17601–17620。</p>
+    <div class="notice warn">桥接开着时，VPS 上的任何程序都能连到对应的本机服务。只开正在用的，用完关掉；不要桥接文件管理、远程控制这类权限大的本机服务。</div>
+    <div class="card"><h3>桥接列表 <span class="small" id="br-tun"></span></h3><div id="br-list"><p class="muted">读取中…</p></div></div>
+    <div class="card" style="margin-top:14px"><h3>VPS 上已注册的 MCP（default 账号）<button class="link" data-act="br-refresh">刷新</button></h3><div id="br-mcp"><p class="muted">—</p></div>
+      <p class="small">桥接打开时会写进 <code>~/.claude.json</code> 的用户级 MCP，关掉时撤销（直接改配置文件，不启动 claude，免得碰到登录凭证）。注册后新开的 Claude 会话才会加载。</p></div>
+  </section>
+
+  <!-- 环境监测 -->
+  <section class="page" id="page-env">
+    <header class="ph"><h1>服务器</h1><div class="subtabs" data-sub="server" role="tablist"></div><p>VPS 的资源、内存大户、内核调优、监听端口和登录记录，每 15 秒刷新。</p></header>
+    <div class="grid two">
+      <div class="card"><h3>资源</h3><div id="env-res"><p class="muted">等待连接…</p></div></div>
+      <div class="card"><h3>内核与保活</h3><dl class="kv" id="env-tune"></dl></div>
+      <div class="card wide"><h3>内存占用最多的进程</h3><div id="env-procs"></div></div>
+      <div class="card"><h3>监听端口</h3><div id="env-listen"></div></div>
+      <div class="card"><h3>安全</h3><div id="env-sec"></div></div>
+    </div>
+  </section>
+
+  <!-- 网络急救 -->
+  <section class="page" id="page-rescue">
+    <header class="ph"><h1>排障</h1><p>连不上、卡住、页面没反应时：先跑一键诊断，再从上往下试。下面的重启操作走一条单独的 SSH 连接，管理接口挂了也能用。</p></header>
+    <div class="grid two">
+      <div class="card wide">
+        <h3>一键诊断 <span class="row"><button class="btn sm" data-act="diag-copy" id="diag-copy" hidden>复制结果</button><button class="btn sm primary" data-act="diag-run">开始诊断</button></span></h3>
+        <p class="small" id="diag-hint">依次检查本机配置、两条 SSH 连接、终端、远程桌面，以及 VPS 上的服务、公网端口、磁盘内存、账号、安全更新等，约 5–10 秒。</p>
+        <div id="diag-out"></div>
+      </div>
+      <div class="card">
+        <h3>1 · 先查哪一段断了</h3>
+        <div class="steps">
+          <div><b>本机 → VPS 端口</b><span class="small">VPS 关机、IP 被封、本机断网时不通</span><button class="btn sm" data-act="rs-tcp">测试</button></div>
+          <div><b>SSH 登录</b><span class="small">密钥、ssh-agent、服务器 sshd 是否正常</span><button class="btn sm" data-act="rs-ssh">测试</button></div>
+          <div><b>主隧道</b><span class="small" id="rs-tun">—</span><button class="btn sm" data-act="tun-restart">重建隧道</button></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>2 · 重启 VPS 上的服务</h3>
+        <div class="steps">
+          <div><b>管理接口</b><span class="small">概览、账号、文件都读不出来时</span><button class="btn sm" data-act="rs-restart-agent">重启</button></div>
+          <div><b>网页终端</b><span class="small">终端标签全部白屏或连不上时（tmux 会话不受影响）</span><button class="btn sm" data-act="rs-restart-ttyd">重启</button></div>
+          <div><b>工作台</b><span class="small">CloudCLI 页面卡死时（正在跑的对话会中断）</span><button class="btn sm" data-act="rs-restart-cloudcli">重启</button></div>
+          <div><b>远程桌面</b><span class="small">桌面黑屏、卡死时强制停止，再到远程桌面页启动</span><button class="btn sm" data-act="rs-desktop-stop">强制停止</button></div>
+        </div>
+      </div>
+      <div class="card wide"><h3>结果 <button class="link" data-act="rs-clear">清空</button></h3><div class="rs-log" id="rs-log"><p class="muted small">还没有操作</p></div></div>
+      <div class="card" data-ed="personal">
+        <h3>3 · 线路（延迟优化）</h3>
+        <p id="rt-status" class="muted">检测中…</p>
+        <p class="small">本机 VPN 会把 VPS 的流量也拉进隧道绕路。给 VPS 这一个 IP 加一条直连路由，其它流量照旧走 VPN。需要管理员权限（会弹出确认框）。</p>
+        <div class="row wrap">
+          <button class="btn" data-act="rt-test">测速对比（不改设置）</button>
+          <button class="btn primary" data-act="rt-apply">立即直连</button>
+          <button class="btn" data-act="rt-task">开机/换网络自动直连</button>
+          <button class="btn danger" data-act="rt-remove">恢复走 VPN</button>
+        </div>
+        <div id="rt-result"></div>
+      </div>
+      <div class="card">
+        <h3>4 · 都不行时</h3>
+        <p class="small">在本机开一个普通 SSH 窗口，不经过本程序：</p>
+        <div class="row"><code class="cmdline" id="rs-sshcmd"></code></div>
+        <div class="row"><button class="btn sm" data-act="copy-ssh">复制命令</button><button class="btn sm primary" data-act="rs-open-ssh">在本机窗口打开</button></div>
+        <p class="small">SSH 也连不上：登录 KiwiVM（搬瓦工面板）用 Root shell，或者在面板里重启 VPS。改坏了 SSH 配置时，删掉 <code>/etc/ssh/sshd_config.d/99-hardening.conf</code> 再 <code>systemctl reload ssh</code>。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 组件更新 -->
+  <section class="page" id="page-comp">
+    <header class="ph"><h1>服务器</h1><div class="subtabs" data-sub="server" role="tablist"></div><p>VPS 上各组件的版本，和官方最新版对比。升级在 VPS 上后台进行，关掉这个页面也不影响。</p>
+      <div class="row"><button class="btn" data-act="comp-check">检查更新</button></div></header>
+    <div class="card"><div id="comp-list"><p class="muted">等待连接…</p></div></div>
+    <p class="small" id="comp-agent"></p>
+  </section>
+
+  <!-- 远程维护 -->
+  <section class="page" id="page-maint">
+    <header class="ph"><h1>服务器</h1><div class="subtabs" data-sub="server" role="tablist"></div><p>系统更新、快照、服务状态、磁盘清理和安全体检。</p></header>
+    <div class="grid two">
+      <div class="card"><h3>系统更新与重启</h3><div id="mt-up"><p class="muted">等待连接…</p></div></div>
+      <div class="card"><h3>快照（搬瓦工） <span class="row"><button class="btn sm" data-act="snap-load">刷新</button><button class="btn sm primary" data-act="snap-create">建快照</button></span></h3><div id="mt-snap"><p class="muted">—</p></div></div>
+      <div class="card"><h3>控制台服务 <button class="link" data-goto="logs">看日志</button></h3><div id="mt-units"></div></div>
+      <div class="card"><h3>磁盘清理</h3><div id="mt-clean"></div></div>
+      <div class="card"><h3>插件目录</h3><div id="mt-cat"><p class="muted">等待连接…</p></div></div>
+      <div class="card"><h3>安全体检 <button class="btn sm" data-act="mt-harden">运行</button></h3>
+        <p class="small">运行 <code>harden.sh</code> 的检查模式：只看不改，列出更新、多余服务、目录权限、fail2ban、防火墙、本机桥接各项现状。</p>
+        <pre class="out" id="mt-harden" hidden></pre></div>
+    </div>
+  </section>
+
+  <!-- 服务日志 -->
+  <section class="page" id="page-logs">
+    <header class="ph"><h1>服务器</h1><div class="subtabs" data-sub="server" role="tablist"></div><p>控制台各项服务最近的日志（systemd journal），服务起不来、反复重启时先看这里。</p></header>
+    <div class="card">
+      <div class="row wrap lg-bar">
+        <select id="lg-unit" aria-label="服务"></select>
+        <select id="lg-lines" aria-label="行数"><option value="100">最近 100 行</option><option value="300" selected>最近 300 行</option><option value="1000">最近 1000 行</option></select>
+        <label class="chk"><input type="checkbox" id="lg-err"> 只看警告和错误</label>
+        <input id="lg-q" placeholder="过滤（关键字）" spellcheck="false" aria-label="过滤">
+        <button class="btn sm" data-act="lg-load">刷新</button>
+        <label class="chk"><input type="checkbox" id="lg-follow"> 每 5 秒刷新</label>
+        <button class="btn sm" data-act="lg-copy">复制</button>
+      </div>
+      <pre class="out lg-out" id="lg-out">选一个服务…</pre>
+    </div>
+  </section>
+
+  <!-- 设置 -->
+  <section class="page" id="page-settings">
+    <header class="ph"><h1>设置</h1></header>
+    <div class="grid two">
+      <div class="card">
+        <h3>连接</h3>
+        <dl class="kv" id="set-conn"></dl>
+        <p class="small" data-ed="personal">服务器地址、用户名、密钥在 <code>config.json</code> 里改，改完重启本程序。</p>
+        <p class="small" data-ed="product" hidden>登录密钥是本程序自动生成的，只存在这台电脑上：<code id="set-keyfile"></code>。换电脑或重装系统前先备份它；服务器关了密码登录后，丢了它就只能去服务商面板救援。<br><span id="set-keybk"></span></p>
+        <p class="small" data-ed="product" hidden>程序版本 <b id="set-ver">—</b> · <span id="set-upd">—</span></p>
+        <div class="row wrap" data-ed="product" hidden><button class="btn" data-act="upd-check">检查更新</button><button class="btn" data-act="pv-switch">换服务器</button><button class="btn" data-act="pv-wizard">搭建向导</button><button class="btn primary" data-act="pv-keybk">备份密钥</button><button class="btn" data-act="pv-key">打开密钥所在文件夹</button></div>
+        <div class="row"><button class="btn" data-act="tun-restart">重建隧道</button><button class="btn danger" data-act="quit">退出程序</button></div>
+      </div>
+      <div class="card">
+        <h3>自动备份</h3>
+        <p class="small">VPS 每周日 04:00 打包，暂存 3 份。本机连上时补拉，保留最近 8 份。</p>
+        <label class="field">本机备份目录<input id="bk-dir"></label>
+        <div class="row wrap"><button class="btn" data-act="bk-dir">保存目录</button><button class="btn" data-act="bk-key">设置口令</button><button class="btn primary" data-act="bk-run">现在备份</button></div>
+        <p class="small" id="bk-status" role="status"></p><ul class="small" id="bk-list"></ul>
+      </div>
+      <div class="card">
+        <h3>飞书应用</h3>
+        <label class="field">App ID<input id="fs-app-id" placeholder="cli_…"></label>
+        <label class="field">App Secret<input id="fs-app-secret" type="password" autocomplete="new-password"></label>
+        <div class="row wrap"><button class="btn primary" data-act="fs-save">保存应用</button><button class="btn" data-act="fs-bind">绑定手机</button><button class="btn" data-act="fs-unbind">解绑</button><button class="btn" data-act="fs-status">刷新状态</button></div>
+        <label class="chk"><input type="checkbox" id="fs-board-cards" disabled> 看板卡片</label>
+        <label class="chk"><input type="checkbox" id="fs-agy-fallback" disabled> Claude 额度紧时把飞书派的活交给反重力</label>
+        <p class="small" id="fs-status" role="status"></p><p class="small" id="fs-code" role="status"></p>
+      </div>
+      <div class="card">
+        <h3>AI 工作流</h3>
+        <div id="set-auto-opt">
+          <label class="chk"><input type="checkbox" data-auto-opt="ledger" disabled> 记录工作流账本</label>
+          <label class="chk"><input type="checkbox" data-auto-opt="localLedger" disabled> 汇总本项目的本机主控和终审用量</label>
+          <label class="chk"><input type="checkbox" data-auto-opt="router" disabled> 用便宜模型判难度</label>
+          <label class="chk"><input type="checkbox" data-auto-opt="cascade" disabled> 有验收命令的写单先用低一档，验收或预审没过再升级</label>
+          <label class="chk vps-issue-source"><input type="checkbox" data-auto-opt="idleAuto" disabled> 额度快重置时从 GitHub 自动派闲时单</label>
+          <label class="chk"><input type="checkbox" data-auto-opt="learn" disabled> 按同类任务结果自学升降档</label>
+          <label class="chk"><input type="checkbox" data-auto-opt="rework" disabled> 统计返工原因，派单时提示同类常见问题</label>
+        </div>
+      </div>
+      <div class="card vps-issue-source">
+        <h3>取活仓库</h3>
+        <div id="idle-repos"></div>
+        <div class="row"><button class="btn" data-act="idle-add">添加仓库</button><button class="btn" data-act="idle-save" disabled>保存仓库列表</button></div>
+        <p class="small">保存列表后，为每个所有者填写一个 fine-grained token，授予所选仓库 Issues 只读权限。</p>
+        <div id="idle-owners"></div><p class="small" role="status" id="idle-status"></p>
+      </div>
+      <div class="card">
+        <h3>常用</h3>
+        <label class="chk"><input type="checkbox" id="set-chat-switch" disabled> 额度不够时自动换号接手</label>
+        <label class="field">新开 Claude / 终端的默认目录<input id="set-workdir" placeholder="~/work"></label>
+        <div class="row"><button class="btn" data-act="save-general">保存</button></div>
+      </div>
+      <div class="card">
+        <h3>Claude 完成提醒</h3>
+        <p class="small">Claude 做完一轮、或者等你批准操作时提醒你：控制台开着就在页面里提示、给终端标签加小圆点；窗口最小化或在后台时弹 Windows 通知。打开时会在 VPS 上各账号的 <code>settings.json</code> 里加一条钩子，关掉就撤销。</p>
+        <label class="chk"><input type="checkbox" id="set-nt-on"> 开启提醒</label>
+        <label class="chk"><input type="checkbox" id="set-nt-toast"> 窗口不在前台时弹 Windows 通知</label>
+        <div class="row"><button class="btn sm" data-act="nt-test">发一条测试通知</button><span class="small" id="set-nt-st"></span></div>
+      </div>
+      <div class="card" id="push-card">
+        <h3>手机提醒（飞书 / 企业微信机器人）</h3>
+        <p class="small">由 VPS 直接推送，电脑关着也能收到。飞书：建一个只有自己的群 →「设置 → 群机器人 → 添加自定义机器人」，复制 Webhook 地址填到下面；开了「签名校验」就把密钥也填上。</p>
+        <label class="field">机器人地址<input id="push-url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…" spellcheck="false" autocomplete="off"></label>
+        <label class="field">签名密钥（可空）<input id="push-secret" type="password" placeholder="没开签名校验就空着" autocomplete="off"></label>
+        <div class="push-kinds" id="push-kinds"></div>
+        <label class="chk"><input type="checkbox" id="push-on"> 开启手机提醒</label>
+        <div class="row"><button class="btn sm primary" data-act="push-save">保存</button><button class="btn sm" data-act="push-test">发一条测试</button><span class="small" id="push-st"></span></div>
+      </div>
+      <div class="card">
+        <h3>对话归档到本机</h3>
+        <p class="small">工作台主目录里各项目的聊天记录（<code>.chats/*.md</code>）每 5 分钟拉一份到本机这个文件夹，按项目分子文件夹；VPS 上删了的本机也保留。</p>
+        <label class="field">本机文件夹<input id="set-csdir" placeholder="F:\AIChat\claude" spellcheck="false"></label>
+        <label class="chk"><input type="checkbox" id="set-cson" checked> 自动同步</label>
+        <div class="row"><button class="btn" data-act="save-cs">保存</button><button class="btn" data-act="cs-open">打开文件夹</button></div>
+      </div>
+      <div class="card">
+        <h3>搬瓦工流量（可选）</h3>
+        <p class="small">KiwiVM 面板 → API，复制 VEID 和 API KEY。用来读本月流量、建快照（服务器 → 维护与快照），填了会保存在本机 config.json。</p>
+        <label class="field">VEID<input id="set-veid" autocomplete="off"></label>
+        <label class="field">API Key<input id="set-apikey" type="password" autocomplete="off"></label>
+        <div class="row"><button class="btn" data-act="save-kiwi">保存并读取</button></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlg"><form method="dialog" id="dlg-form"><h3 id="dlg-title"></h3><div id="dlg-body"></div>
+  <div class="row end"><button type="button" class="btn" value="cancel" id="dlg-cancel">取消</button><button class="btn primary" value="ok" id="dlg-ok">确定</button></div></form></dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script src="skin.js"></script>
+<script src="app.js"></script>
+<script src="quit-note.js"></script>
+<script src="ops.js"></script>
+<script src="voice.js"></script>
+<script src="ai.js"></script><script src="jobview.js"></script><script src="flow.js"></script><script src="local-node.js"></script><script src="gateway.js"></script><script src="board.js"></script><script src="teamview.js"></script><script src="team.js"></script><script src="rules.js"></script><script src="route.js"></script><script src="sync.js"></script><script src="changes.js"></script><script src="palette.js"></script>
+<div id="fw" class="fw" hidden></div>
+</body>
+</html>

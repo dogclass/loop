@@ -1,0 +1,39 @@
+{
+  "id": "generic",
+  "name": "通用（占位）",
+  "model": "generic",
+  "engine": "actionpack",
+  "actions": {
+    "idle": [
+      "generic.svg"
+    ]
+  },
+  "dialogues": {
+    "idle": [
+      "我在这儿"
+    ],
+    "running": [
+      "在干活"
+    ],
+    "waiting": [
+      "等你处理"
+    ],
+    "review": [
+      "在检查"
+    ],
+    "failed": [
+      "出错了"
+    ],
+    "jump": [
+      "做完了！"
+    ],
+    "wave": [
+      "你好"
+    ],
+    "sleep": [
+      "睡一会儿"
+    ]
+  },
+  "author": "回环",
+  "license": "随回环仓库开源"
+}

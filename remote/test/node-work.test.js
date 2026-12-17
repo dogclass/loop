@@ -1,0 +1,267 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { fixture, write } = require('./helpers/home-node.js');
+const { runJob, sweep, digest } = require('../../local/node-work.js');
+const { applyJob, remember } = require('../../local/node-apply.js');
+const { probe } = require('../../local/node-executor.js');
+
+test('四个执行者运行写单和只读单，Claude 配置隔离，OpenCode 与已打开的会话库共存', async t => {
+  const a = fixture(t);
+  const home = path.join(a.temp,'profile');
+  write(home,'.claude/settings.json','{}');
+  const personal = path.join(home,'.claude/settings.json'), before = fs.statSync(personal).mtimeMs;
+  t.mock.method(require('os'),'homedir',() => home);
+  for (const executor of a.project.executors) {
+    for (const read of [true,false]) {
+      a.scenario({ read, claudeDir: path.join(a.dir, 'claude-node') }); const events = [];
+      const result = await runJob({ ...a, spec: { ...a.spec, executor, mode: read ? 'read' : 'write' }, emit: e => events.push(e) });
+      assert.equal(result.status,'ok',result.error);
+      assert.equal(result.answer,'执行完成');
+      assert.equal(result.files.length, read ? 0 : 1);
+      if (executor !== 'agy') {
+        assert.equal(result.sid, 'session-1'); assert.equal(result.tok.in,10);
+        assert.ok(events.some(e => e.kind === 'sid'));
+      }
+      assert.ok(events.some(e => e.kind === 'answer'));
+    }
+  }
+  // 11-30 实测：反重力想跑命令被拒时什么也不输出、退出码 0，写单要判失败而不是「没有改动」
+  a.scenario({ silent: true });
+  assert.match((await runJob({ ...a, spec: { ...a.spec, executor: 'agy', mode: 'write' } })).error, /反重力没有给出回复/);
+  assert.equal(fs.statSync(personal).mtimeMs, before);
+  assert.deepEqual(await probe('codex', path.join(a.dir,'missing'), a.dir), { installed:false, loggedIn:false });
+  assert.deepEqual(await probe('claude',a.config.executors.claude.bin,a.dir), { installed:true, loggedIn:true });
+  const store = path.join(home,'.local/share/opencode'); fs.mkdirSync(store,{recursive:true});
+  write(store,'auth.json',JSON.stringify({ deepseek:{type:'api',key:'test'} }));
+  const openStore = path.join(store, 'opencode.db');
+  const fd = fs.openSync(openStore, 'w+');
+  try {
+    fs.writeSync(fd, 'desktop\n');
+    assert.ok((await probe('opencode',a.config.executors.opencode.bin,a.dir,home)).loggedIn);
+    a.scenario({ read: true, openStore });
+    assert.equal((await runJob({...a,spec:{...a.spec,mode:'read',executor:'opencode'}})).status,'ok');
+    assert.equal(fs.readFileSync(openStore, 'utf8'), 'desktop\nsession-1\n');
+  } finally { fs.closeSync(fd); }
+  fs.unlinkSync(path.join(store,'auth.json'));
+  assert.equal((await probe('opencode',a.config.executors.opencode.bin,a.dir,home)).loggedIn,false);
+  const agyFile = '.gemini/antigravity-cli/antigravity-oauth-token';
+  for (const [record, ok] of [[{}, false], [{ token: {} }, false], [{ token: { access_token: 'fixture' } }, true]]) {
+    write(home, agyFile, JSON.stringify(record));
+    assert.equal((await probe('agy', a.config.executors.agy.bin, a.dir, home)).loggedIn, ok);
+  }
+});
+test('按字节复制、carry、验收修复、重命名和二进制补丁，合入保留其他暂存', async t => {
+  const a = fixture(t); a.scenario({ retry:true, inspect:true, carry:true });
+  const bytes = Buffer.from('diff --git a/carry.txt b/carry.txt\nnew file mode 100644\n--- /dev/null\n+++ b/carry.txt\n@@ -0,0 +1 @@\n+上一轮\n');
+  a.spec.carry = { patch: bytes.toString('base64'), sha256: digest(bytes) };
+  const events = [];
+  const result = await runJob({ ...a, emit: e => events.push(e) }); assert.equal(result.status,'ok',result.error);
+  assert.deepEqual(events.filter(e => e.status === 'running').map(e => e.round), [1, 2]);
+  assert.deepEqual(result.verifies.map(v => v.code),[1,0]); assert.equal(result.rounds,2);
+  assert.deepEqual(result.files.find(f => f.st === 'R'),{ st:'R',path:'中文名.txt',from:'原名.txt',add:0,del:0,bin:false });
+  assert.ok(result.files.find(f => f.path === '二进制.bin').bin);
+  assert.ok(!result.files.some(f => f.path.startsWith('bank/') || f.path === '未跟踪'));
+  assert.deepEqual(fs.readdirSync(path.join(a.dir,'work')),[]);
+  remember(a.dir,a.spec,a.project,result);
+  const apply = { ...a.spec, ...result, project:'demo', commitMsg:'合入测试改动' };
+  write(a.root,'其他','先暂存'); a.git('add','其他');
+  const done = await applyJob(a.dir,apply,a.config);
+  assert.ok(done.ok,done.error); assert.equal(a.git('log','-1','--format=%s'),'合入测试改动');
+  assert.deepEqual(fs.readFileSync(path.join(a.root,'二进制.bin')),Buffer.from([0,255,0,12]));
+  assert.equal(fs.readFileSync(path.join(a.root,'中文名.txt'),'utf8'),'字节原样\r\n');
+  assert.equal(a.git('diff','--cached','--name-only','--','其他').length > 0,true);
+  assert.deepEqual(await applyJob(a.dir,apply,a.config),done);
+  for (const carry of [{...a.spec.carry,sha256:'a'.repeat(64)}, {patch:'YQ==',sha256:digest('a')}]) {
+    const bad = await runJob({...a,spec:{...a.spec,carry}}); assert.ok(bad.carryFailed); assert.equal(bad.rounds,0);
+  }
+});
+test('本地冲突、check 失败、哈希不符、钩子失败只撤回本单暂存', async t => {
+  const a = fixture(t);
+  write(a.root,'output.txt','原来\n'); a.git('add','output.txt'); a.git('commit','-qm','原来');
+  const r = await runJob(a); assert.equal(r.status,'ok',r.error);
+  const s = { v:1,id:a.spec.id,attempt:1,project:'demo',sha256:r.sha256,patch:r.patch,commitMsg:'本机合入' };
+  remember(a.dir,a.spec,a.project,r);
+  const apply = value => applyJob(a.dir,value || s,a.config);
+  assert.match((await apply({...s,sha256:'0'.repeat(64)})).error,/sha256/);
+  write(a.root,'output.txt','本机编辑'); assert.match((await apply()).error,/没提交的改动：output.txt/);
+  a.git('add','output.txt'); a.git('commit','-qm','他人改动');
+  assert.ok((await apply()).conflict);
+  a.git('revert','--no-edit','HEAD');
+  write(a.root,'.git/hooks/pre-commit','#!/bin/sh\nexit 1\n'); fs.chmodSync(path.join(a.root,'.git/hooks/pre-commit'),0o755);
+  const failed = await apply(); assert.match(failed.error,/已撤回本单改动/);
+  assert.equal(a.git('diff','--cached','--name-only'),'');
+  // 11-30 实测：工作区也要退回，去掉钩子后重试能直接合入，不被自己留下的改动挡住
+  assert.equal(a.git('status','--porcelain','--untracked-files=all','--','output.txt'),'');
+  fs.rmSync(path.join(a.root,'.git/hooks/pre-commit'));
+  assert.equal((await apply()).ok,true);
+});
+test('执行超时和主动取消结束任务，清扫只处理超过七天的副本', async t => {
+  const a = fixture(t); a.scenario({timeout:true});
+  for (const cancel of [true,false]) {
+    const ctrl = new AbortController();
+    const p = runJob({...a,spec:{...a.spec,timeouts:{runMs:cancel ? 10000 : 150,verifyMs:10000}},signal:ctrl.signal,
+      emit: e => { if (cancel && e.status === 'running') setTimeout(() => ctrl.abort(),150); }});
+    assert.equal((await p).status,'cancelled'); assert.deepEqual(fs.readdirSync(path.join(a.dir,'work')),[]);
+  }
+  for (const name of ['old-1','new-2','unrelated']) fs.mkdirSync(path.join(a.dir,'work',name));
+  for (const name of ['old-1','unrelated']) fs.utimesSync(path.join(a.dir,'work',name),new Date(0),new Date(0));
+  await sweep(a.dir); assert.deepEqual(fs.readdirSync(path.join(a.dir,'work')).sort(),['new-2','unrelated']);
+});
+test('Claude 写单只放行项目验收原文和只读 Git 查询，权限钩子同步拒绝其他命令', async t => {
+  const a = fixture(t), { argsFor, run } = require('../../local/node-executor.js');
+  const args = argsFor({...a.spec, executor:'claude'},a.project,a.root,'检查');
+  const settings = JSON.parse(args[args.indexOf('--settings')+1]);
+  const hook = settings.hooks.PreToolUse[0].hooks[0];
+  assert.equal(args[args.indexOf('--tools')+1],'Read,Edit,Write,Glob,Grep,Bash');
+  for (const [cmd,code] of [['git status --short',0],['git diff --stat',0],['node check.js',0],['node check.js ',2],['mkdir other',2],['git diff --output=out',2],['git status && echo extra',2]]) {
+    const r = await run(hook.command,hook.args,{input:JSON.stringify({tool_name:'Bash',cwd:a.root,tool_input:{command:cmd}})});
+    assert.equal(r.code,code,cmd);
+  }
+});
+test('项目索引按属性存 LF、实际工作区为 CRLF 时，按原始字节合入', async t => {
+  const a = fixture(t);
+  write(a.root,'.gitattributes','*.txt text eol=crlf\n'); write(a.root,'output.txt','旧内容\r\n');
+  a.git('add','.gitattributes','output.txt'); a.git('commit','-qm','文本按属性归一化');
+  assert.equal(a.git('ls-files','--eol','output.txt').includes('i/lf'),true);
+  const result = await runJob(a); assert.equal(result.status,'ok',result.error); remember(a.dir,a.spec,a.project,result);
+  const reply = await applyJob(a.dir,{...a.spec,sha256:result.sha256,patch:result.patch,commitMsg:'修改中文文本'},a.config);
+  assert.ok(reply.ok,reply.error);
+  assert.equal(fs.readFileSync(path.join(a.root,'output.txt'),'utf8'),'完成\r\n');
+  assert.equal(a.git('status','--porcelain','--','output.txt'),'');
+});
+
+test('没提交的新文件默认不进副本，开了也有上限并点名大目录', async t => {
+  const a = fixture(t);
+  a.scenario({ read: true, absent: '未跟踪' }); a.git('add', 'scenario.json');
+  const project = { ...a.project, copyUntracked: false };
+  const read = { ...a, project, config: { ...a.config, projects: [project] }, spec: { ...a.spec, mode: 'read' } };
+  const r = await runJob(read); assert.equal(r.status, 'ok', r.error);
+  for (let i = 0; i < 2001; i++) write(a.root, 'out/many/f' + i + '.txt', 'x');
+  const big = await runJob({ ...a, spec: { ...a.spec, mode: 'read' } });
+  assert.match(big.error, /没提交的新文件太多（2002 个.*out\/many（2001 个）/);
+  // 关掉以后同一个仓库照常能跑
+  assert.equal((await runJob(read)).status, 'ok');
+});
+test('新文件路径被未跟踪目录占用时列出冲突，补丁只能合入本机记录的项目', async t => {
+  const a = fixture(t);
+  const result = await runJob(a);
+  assert.equal(result.status, 'ok', result.error);
+  remember(a.dir, a.spec, a.project, result);
+  const s = { ...a.spec, patch: result.patch, sha256: result.sha256, commitMsg: '添加文件' };
+  const config = { ...a.config, projects: [a.project, { ...a.project, id: 'other' }] };
+  assert.match((await applyJob(a.dir, { ...s, project: 'other' }, config)).error, /本机记录/);
+  write(a.root, 'output.txt/本机文件', '保留');
+  const conflict = await applyJob(a.dir, s, config);
+  assert.equal(conflict.conflict, true);
+  assert.match(conflict.error, /没提交的改动：output\.txt\/本机文件/);
+  assert.equal(fs.readFileSync(path.join(a.root, 'output.txt/本机文件'), 'utf8'), '保留');
+});
+
+test('新初始化的仓库钩子拒绝首次提交时也撤回暂存', async t => {
+  const a = fixture(t), root = path.join(a.temp, 'empty');
+  fs.mkdirSync(root);
+  const g = (...args) => require('child_process').execFileSync('git', args,
+    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  g('init', '-q'); g('config', 'user.name', 'test'); g('config', 'user.email', 'test@localhost');
+  const project = { ...a.project, path: root };
+  write(root, 'scenario.json', '{}');
+  const spec = { ...a.spec, verify: '' };
+  const result = await runJob({ ...a, project, spec });
+  assert.equal(result.status, 'ok', result.error);
+  remember(a.dir, spec, project, result);
+  write(root, '.git/hooks/pre-commit', '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(path.join(root, '.git/hooks/pre-commit'), 0o755);
+  const reply = await applyJob(a.dir, { ...spec, sha256: result.sha256, patch: result.patch, commitMsg: '首次提交' },
+    { ...a.config, projects: [project] });
+  assert.match(reply.error, /已撤回/);
+  assert.equal(g('ls-files'), '');
+});
+
+test('本机 git 没设提交人时用「回环」身份提交，设了的照用用户自己的，不改用户配置', async t => {
+  const a = fixture(t);
+  // 全局配置指到空的临时目录，不受跑测试这台机器的 ~/.gitconfig 影响（cleanEnv 会去掉 GIT_* 变量，只能换 HOME）
+  const home = path.join(a.temp, 'home'); fs.mkdirSync(home);
+  const saved = {};
+  for (const k of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME']) { saved[k] = process.env[k]; process.env[k] = home; }
+  t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  for (const [name, want] of [['', '回环 <loop@localhost>'], ['张三', '张三 <loop@localhost>']]) {
+    const root = path.join(a.temp, 'noident-' + (name ? 'name' : 'none'));
+    fs.mkdirSync(root);
+    const g = (...args) => require('child_process').execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    g('init', '-q');
+    if (name) g('config', 'user.name', name);
+    const project = { ...a.project, path: root };
+    write(root, 'scenario.json', '{}');
+    const spec = { ...a.spec, id: a.spec.id + (name ? 'n' : 'x'), verify: '' };
+    const result = await runJob({ ...a, project, spec });
+    assert.equal(result.status, 'ok', result.error);
+    remember(a.dir, spec, project, result);
+    const reply = await applyJob(a.dir, { ...spec, sha256: result.sha256, patch: result.patch, commitMsg: '没设提交人也能合' },
+      { ...a.config, projects: [project] });
+    assert.ok(reply.ok, reply.error);
+    assert.equal(g('log', '-1', '--format=%an <%ae>|%cn <%ce>').trim(), want + '|' + want);
+    assert.throws(() => g('config', '--get', 'user.email'), '没往用户的 git 配置里写');
+  }
+});
+
+test('copyIgnored 原件即使已被强制跟踪，仍可在副本使用且不会进入补丁', async t => {
+  const a = fixture(t);
+  a.git('add', '-f', 'bank/tasks/一/答案/例.txt');
+  a.git('commit', '-qm', '跟踪已有材料');
+  a.scenario({ inspect: true });
+  const result = await runJob(a);
+  assert.equal(result.status, 'ok', result.error);
+  assert.ok(!result.files.some(f => f.path.startsWith('bank/')));
+  assert.ok(!Buffer.from(result.patch, 'base64').includes(Buffer.from('bank/tasks/')));
+  assert.equal(fs.readFileSync(path.join(a.root, 'bank/tasks/一/答案/例.txt'), 'utf8'), '原件');
+});
+
+test('远程节点碰到锁在运行验收前给反馈并重跑', async t => {
+  const a = fixture(t);
+  write(a.root, 'output.txt', '原样'); a.git('add', 'output.txt'); a.git('commit', '-qm', '锁定');
+  const r = await runJob({ ...a, spec: { ...a.spec, retries: 1, lock: ['output.txt'] } });
+  assert.equal(r.status, 'ok', r.error); assert.equal(r.rounds, 2);
+  assert.equal(r.verifies.length, 2);
+  for (const v of r.verifies) { assert.deepEqual(v.base,{code:1,n:0}); assert.equal(v.code, 1); assert.match(v.out, /不许改验收文件 output.txt/); }
+});
+
+test('节点起点在执行者开工前验收，兄弟单复用；锁定用例从仓库根单跑，起点产生的文件隔离', async t => {
+  const a = fixture(t);
+  write(a.root, 'checks/case.test.js', "require('node:assert').fail('锁定用例失败')");
+  write(a.root, 'checks/空 格.test.mjs', "import assert from 'node:assert'; import fs from 'node:fs'; assert.ok(fs.existsSync('src/output.txt'))");
+  write(a.root, 'src/scenario.json', '{}');
+  write(a.root, 'src/check.js', `const fs = require('fs');
+    const started = fs.existsSync('output.txt');
+    if (!started) fs.writeFileSync('起点产物','x');
+    const name = !started && fs.existsSync('carry.txt') ? '起点带错补丁' : '老问题';
+    fs.writeSync(1,'TAP version 13\\nnot ok 1 - ' + name + '\\n1..1'); process.exitCode=1`);
+  a.git('add','checks','src'); a.git('commit','-qm','起点验收用例');
+  const bytes = Buffer.from('diff --git a/src/carry.txt b/src/carry.txt\nnew file mode 100644\n--- /dev/null\n+++ b/src/carry.txt\n@@ -0,0 +1 @@\n+上轮改动\n');
+  const carry = {patch:bytes.toString('base64'),sha256:digest(bytes)};
+  const run = (id,lock) => runJob({...a,spec:{...a.spec,id,lock,subdir:'src',carry,retries:0}});
+  const first = await run('first',[]), second = await run('second',[]);
+  assert.equal(first.status,'ok',first.error); assert.deepEqual(first.verifyBase.fails,['老问题']);
+  assert.deepEqual(second.verifyBase,first.verifyBase); assert.equal(first.verifies[0].code,0);
+  assert.ok(!first.files.some(f => f.path==='src/起点产物'));
+  const passing = await run('passing',['checks/空 格.test.mjs']);
+  assert.equal(passing.verifies[0].code,0,passing.verifies[0].out);
+  const locked = await run('locked',['checks/case.test.js']);
+  assert.deepEqual(locked.verifyBase.fails,['老问题']);
+  assert.equal(locked.verifies[0].code,1); assert.doesNotMatch(locked.verifies[0].out,/老问题/);
+});
+test('节点起点超时记环境问题，不开执行者轮次', async t => {
+  const a = fixture(t);
+  write(a.root,'check.js','setTimeout(() => {}, 60000)');
+  const r = await runJob({...a,spec:{...a.spec,timeouts:{runMs:10000,verifyMs:100}}});
+  assert.equal(r.rounds,0); assert.equal(r.status,'failed'); assert.match(r.error,/起点验收超时/);
+});
+
+test('验收输出超过收集上限，等进程退出再按退出码判', async () => {
+  const {run} = require('../../local/node-executor.js');
+  const r = await run(process.execPath, ['-e',"require('fs').writeSync(1,'x'.repeat(3000));process.exitCode=7"],
+    {limit:100,truncate:true});
+  assert.equal(r.code,7); assert.equal(r.truncated,true); assert.ok(r.stdout.length <= 100);
+});

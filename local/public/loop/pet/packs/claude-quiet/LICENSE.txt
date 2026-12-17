@@ -1,0 +1,10 @@
+回环内置萌宠形象 © 湖北省狗子课堂教育科技有限责任公司
+
+本目录下的图片属于回环的品牌形象，和回环名称、图标一样，不随 Apache License 2.0 授出。
+可以随回环仓库原样分发、在回环及其未改名的构建中使用；发布修改版或衍生产品时请移除或换成你自己的形象，
+也不要单独拿去用作别的产品或商品。详见仓库根目录 NOTICE「一、商标声明」。
+
+Loop built-in pet artwork (c) 湖北省狗子课堂教育科技有限责任公司
+Part of the Loop brand; NOT licensed under the Apache License 2.0. May be redistributed unmodified
+with this repository and used in Loop builds. Forks and derivative works must remove or replace it.
+See NOTICE, section 1.

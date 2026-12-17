@@ -1,0 +1,170 @@
+{
+  "version": 5,
+  "rules": [
+    {
+      "id": "H-SOURCE",
+      "group": "hard",
+      "title": "能核实来源",
+      "text": "仓库必须公开，包自己声明的仓库要和候选一致。注册表上的发布者也要对得上。自动搜索会跳过派生仓库、文档和示例等来源。资料暂时取不到时记下原因，留待复查。"
+    },
+    {
+      "id": "H-ACTIVE",
+      "group": "hard",
+      "title": "仍有人维护",
+      "text": "仓库没有归档，而且最近 {activeDays} 天内有提交或发版。",
+      "params": {
+        "activeDays": 183
+      }
+    },
+    {
+      "id": "H-LICENSE",
+      "group": "hard",
+      "title": "允许开源使用",
+      "text": "在机器上运行的工具和技能要有开源许可证。官方托管的远程服务可免查许可证。"
+    },
+    {
+      "id": "H-PIN",
+      "group": "hard",
+      "title": "能锁定安装内容",
+      "text": "包要有可运行的命令，用正式版本号。预发布版不收。技能用完整提交号。套装只能安装目录里对应提交的成员。"
+    },
+    {
+      "id": "H-AGE",
+      "group": "hard",
+      "title": "等版本稳定",
+      "text": "目录锁定发布满 {pinCoolDays} 天、通过检查的最新正式版本或提交。有安全公告的新版跳过，继续用已核实的旧版。",
+      "params": {
+        "pinCoolDays": 7
+      }
+    },
+    {
+      "id": "H-SCAN",
+      "group": "hard",
+      "title": "检查技能脚本",
+      "text": "按写法查外传数据、下载后执行、读密码库或改启动配置，整行注释不算。这只是模式匹配，不是恶意证据：新候选命中就不收；已收录的条目，新提交命中就不升级、保留当前锁定提交，锁定提交自己命中且没人看过的标为不推荐，都不下架。维护者在控制台窗口逐处看过、签了「已看」的命中按文件内容放行，文件一改就重新算；每个条目最多列出 {scanHitsPerEntry} 处待看的命中。只读 Cookie 会标记。每份文件最多读 {maxScriptBytes} 字节，每个仓库最多扫 {maxScriptsPerRepo} 个脚本。",
+      "params": {
+        "maxScriptBytes": 307200,
+        "maxScriptsPerRepo": 600,
+        "scanHitsPerEntry": 40
+      }
+    },
+    {
+      "id": "H-SAFE",
+      "group": "hard",
+      "title": "检查公告和不收名单",
+      "text": "新包有恶意发布记录或命中下方名单就不收。安装已下架或不推荐的条目会被拦住。安装社区工具、把密钥写到远程机器时需要用户确认。"
+    },
+    {
+      "id": "H-PROBE",
+      "group": "hard",
+      "title": "在沙箱试跑",
+      "text": "维护者先指定试跑机器。它必须在线，并能在 Linux 沙箱中试跑。新工具要能列出工具清单。需要登录的远程服务标为未核实；没有沙箱节点就保留候选。仅因版本太新未通过的候选过 {pinCoolDays} 天再抓，其余未通过的候选过 {rejectDays} 天再抓。",
+      "params": {
+        "rejectDays": 30
+      }
+    },
+    {
+      "id": "C-OFFICIAL",
+      "group": "channel",
+      "title": "官方",
+      "text": "核对厂商或官方组织名单，也认可注册表中已核实的厂商域名。"
+    },
+    {
+      "id": "C-POPULAR",
+      "group": "channel",
+      "title": "热门社区项目",
+      "text": "社区项目获得至少 {popularStars} 颗星。",
+      "params": {
+        "popularStars": 5000
+      }
+    },
+    {
+      "id": "C-PRO",
+      "group": "channel",
+      "title": "专业精选",
+      "text": "社区工具至少有 {proSignalsNeeded} 项信号：在官方注册表、被厂商文档引用、半年有 {proContributors6m} 位贡献者、半年至少开 {proIssuesOpened6m} 个问题且关闭比例达 {proIssueResolveRate}、或下载量达标（npm 每周 {npmWeeklyDownloads}，PyPI 每月 {pypiMonthlyDownloads}）。",
+      "params": {
+        "proSignalsNeeded": 2,
+        "proContributors6m": 3,
+        "proIssuesOpened6m": 5,
+        "proIssueResolveRate": 0.7,
+        "npmWeeklyDownloads": 5000,
+        "pypiMonthlyDownloads": 20000
+      }
+    },
+    {
+      "id": "C-NOMINATED",
+      "group": "channel",
+      "title": "提名收录",
+      "text": "公共目录的提名需要维护者同意。自家目录最多收 {ownMaxItems} 条，上游替每个节点最多代查 {upstreamNodeOwnMax} 条，未接上游的本机复查每小时最多发 {localRecheckPerHour} 次请求。提名链接最多 {nominationUrlChars} 字、备注最多 {nominationNoteChars} 字；每个节点每天最多提 {nominationsPerDay} 条、同时排队最多 {nominationsActive} 条，全局队列最多 {nominationsQueueMax} 条；未通过的包 {nominationFailCoolDays} 天内直接沿用上次结果；提名体检每天最多发 {nominationRequestsPerDay} 次 GitHub 请求；提名记录保留 {nominationRetainDays} 天；维护者同意时超过 {nominationRecheckHours} 小时的体检结果会重跑一遍。",
+      "params": {
+        "ownMaxItems": 200,
+        "upstreamNodeOwnMax": 50,
+        "localRecheckPerHour": 40,
+        "nominationUrlChars": 300,
+        "nominationNoteChars": 200,
+        "nominationsPerDay": 10,
+        "nominationsActive": 3,
+        "nominationsQueueMax": 200,
+        "nominationFailCoolDays": 7,
+        "nominationRequestsPerDay": 500,
+        "nominationRetainDays": 90,
+        "nominationRecheckHours": 24
+      }
+    },
+    {
+      "id": "A-MAL",
+      "group": "anomaly",
+      "title": "命中公开恶意公告",
+      "text": "只认 OSV 中编号以 MAL- 开头的恶意记录，或 GitHub 标为恶意的公告。目录锁过的版本命中公告会下架。保留最近 {historyPins} 个旧锁定版本。只命中机器上报的版本时，记录公告，只停用实际装了该版本且由回环安装的副本。机器会自己再查一遍公告，停用前先备份，恢复须在窗口确认。每台每项最多报 {nodePins} 个版本，每项每轮最多查 {roundPins} 个上报版本。每台机器每天最多交 {reportsPerDay} 次清单。每日刷新最多为上报版本发 {reportRequests} 次网络请求。包的旧版本即使已撤下也会查公告。查不到的提交号过 {missingCommitDays} 天再核实。",
+      "level": "严重·恶意",
+      "params": {
+        "historyPins": 10,
+        "nodePins": 3,
+        "roundPins": 10,
+        "reportsPerDay": 48,
+        "reportRequests": 40,
+        "missingCommitDays": 30
+      }
+    },
+    {
+      "id": "A-IDENTITY",
+      "group": "anomaly",
+      "title": "来源或内容变了",
+      "text": "仓库消失、换所有者、同名重建、包维护者变更、锁定版本撤回，或进了不收名单，都要下架。已安装的只告警。",
+      "level": "严重·其他"
+    },
+    {
+      "id": "A-OWNER",
+      "group": "anomaly",
+      "title": "维护者手动下架",
+      "text": "维护者要填写下架原因，最多 {overrideReasonChars} 个字。已安装的只告警，恢复上架后仍须满足收录条件。问题上报备注最多 {reportNoteChars} 字，每个节点每天最多上报 {reportsPerNodePerDay} 条，只进收件框不自动改动目录状态。",
+      "level": "严重·其他",
+      "params": {
+        "overrideReasonChars": 200,
+        "reportNoteChars": 500,
+        "reportsPerNodePerDay": 5
+      }
+    },
+    {
+      "id": "A-QUALITY",
+      "group": "anomaly",
+      "title": "暂时不推荐",
+      "text": "归档、长期无更新、许可不符、锁定版本有未修复的高危漏洞，或锁定版本的脚本有没人看过的可疑写法时，保留条目并说明原因。",
+      "level": "中等"
+    },
+    {
+      "id": "A-SIGNALS",
+      "group": "anomaly",
+      "title": "指标异常，留待查看",
+      "text": "一个月涨星超过 {starSpikeMin} 或超过上月增量的 {starSpikeRatio} 倍、月下载低于上月的 {downloadsDropRatio}、问题长期无人处理时记入待看。分数变化达到 {scoreJump} 分也记入更新记录。",
+      "level": "轻微",
+      "params": {
+        "starSpikeMin": 50000,
+        "starSpikeRatio": 10,
+        "downloadsDropRatio": 0.2,
+        "scoreJump": 20
+      }
+    }
+  ]
+}

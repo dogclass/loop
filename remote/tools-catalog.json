@@ -1,0 +1,14 @@
+[
+  {"id":"github","archivedKey":"mcp:stdio:npx:@modelcontextprotocol/server-github"},
+  {"id":"playwright"},
+  {"id":"filesystem"},
+  {"id":"dbhub","archivedKey":"mcp:stdio:npx:@modelcontextprotocol/server-postgres"},
+  {"id":"toolbox-postgres","archivedKey":"mcp:stdio:uvx:mcp-server-sqlite","replaceWith":"dbhub"},
+  {"id":"fetch"},
+  {"id":"git"},
+  {"id":"memory"},
+  {"id":"sequential-thinking"},
+  {"id":"context7"},
+  {"id":"time"},
+  {"id":"brave-search","archivedKey":"mcp:stdio:npx:@modelcontextprotocol/server-brave-search"}
+]

@@ -1,0 +1,34 @@
+{
+  "id": "claude-genki",
+  "name": "Claude · 元气版",
+  "model": "claude",
+  "engine": "actionpack",
+  "actions": {
+    "idle": [
+      "idle.webp"
+    ],
+    "running": [
+      "running.webp"
+    ],
+    "waiting": [
+      "waiting.webp"
+    ],
+    "review": [
+      "review.webp"
+    ],
+    "failed": [
+      "failed.webp"
+    ],
+    "wave": [
+      "wave.webp"
+    ],
+    "jump": [
+      "jump.webp"
+    ],
+    "sleep": [
+      "sleep.webp"
+    ]
+  },
+  "author": "回环",
+  "license": "回环品牌形象，不随 Apache-2.0 授出，见 LICENSE.txt"
+}

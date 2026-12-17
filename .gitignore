@@ -1,0 +1,17 @@
+config.json
+.state/
+node_modules/
+dist/
+product/launcher/target/
+product/window/target/
+product/mobile/src-tauri/target/
+# 安卓 / iOS 工程和图标是构建时现生成的（见 product/mobile/README.md），不进仓库
+product/mobile/src-tauri/gen/
+product/mobile/src-tauri/icons/
+
+# 插件目录调研：下载的原文和中间缓存不进仓库（只留报告、数据、脚本）
+docs/catalog-research/round2-partial/
+docs/catalog-research/v2/raw/
+# 装进 App 的手机壳，build-web.js 现生成
+product/mobile/dist/
+product/mobile/tauri.build.json

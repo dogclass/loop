@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "手机外壳给界面开放的本机能力：扫码；用系统浏览器打开新版安装包的下载地址（只限回环自己的发布桶）。别的一律不开。",
+  "windows": ["main"],
+  "platforms": ["android", "iOS"],
+  "permissions": [
+    "core:default",
+    "barcode-scanner:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://vps-bucket.oss-cn-beijing.aliyuncs.com/loop/android/*" }]
+    }
+  ]
+}
