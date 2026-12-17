@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="docs/product/img/loop-icon.png" alt="回环图标" width="48" height="48" align="center">&nbsp;回环 · Loop</h1>
+<h1><img src="docs/product/img/loop-icon.png" alt="回环图标" width="40" height="40" align="top">&nbsp;回环 · Loop</h1>
 
 **用你自己的 AI 订阅或 API Key，在本机轻量工作台里处理代码、文档和音视频：改了什么都看得到，能逐行批注，不满意可以恢复原样；出门在外用手机扫码就能跟进，内容端到端加密。**
 
