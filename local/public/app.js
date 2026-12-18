@@ -1616,7 +1616,129 @@ async function showBackups() {
   } catch (e) { status = e.message; }
   $('#bk-status').textContent = [status, local.status].filter(Boolean).join(' · ');
 }
+// 两个设置页复用同一组控件。回环重画时把原节点移回，保留正在进行的操作。
+const loopDataPanel = $('#loopdata-panel'), loopDataCheck = $('#loopdata-enabled'), loopDataStatus = $('#loopdata-status');
+if (document.documentElement.hasAttribute('data-loop')) $('#loopdata-location').textContent = '只保存在这台电脑上。';
+let loopDataBusy = false;
+async function loopDataSettings(id) {
+  if (window.LoopPhone || loopDataBusy) return;
+  loopDataBusy = true;
+  let ready = Boolean(id); // 初次读取失败时保持禁用，避免误切开关。
+  loopDataPanel.disabled = true;
+  try {
+    if (id === 'delete' && !await ask('全部删除闭环数据？', {
+      text: '将删除全部闭环记录和本机盐，无法恢复。工作流账本和已导出的文件不受影响。' +
+        (loopDataCheck.checked ? '开关仍会保持开启，后续完成的单会继续记录。' : ''), ok: '全部删除'
+    })) return;
+    loopDataStatus.textContent = id === 'export' ? '正在导出…' : '';
+    const r = await vps('/flow/loopdata', id ? { method: 'POST', body: { action: 'loopdata', id } } : {});
+    if (typeof r.enabled !== 'boolean') throw Error('没读到闭环数据开关，请重新打开设置。');
+    loopDataCheck.checked = r.enabled;
+    ready = true;
+    if (id === 'export') {
+      if (!Array.isArray(r.rows)) throw Error('导出结果不完整，请重试。');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(r.rows, null, 2) + '\n'], { type: 'application/json' }));
+      const a = Object.assign(document.createElement('a'), { href: url, download: 'loopdata.json' });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
+    loopDataStatus.textContent = r.warning || (id === 'export' ? '已导出 ' + r.rows.length + ' 条' : id === 'delete' ? '已全部删除' : '');
+  } catch (e) {
+    if (id === 'on' || id === 'off') loopDataCheck.checked = id === 'off';
+    loopDataStatus.textContent = friendlyErr(e);
+  } finally {
+    loopDataPanel.disabled = !ready;
+    loopDataBusy = false;
+  }
+}
+loopDataCheck.addEventListener('change', () => loopDataSettings(loopDataCheck.checked ? 'on' : 'off'));
+$('#loopdata-export').addEventListener('click', () => loopDataSettings('export'));
+$('#loopdata-delete').addEventListener('click', () => loopDataSettings('delete'));
+
 // 本机版切换导航时会清空原设置页，保留表单节点供回环设置页复用。
+// 两个设置页共用同一份控件。只在运行中刷新进度，不用轮询结果覆盖未保存的时间。
+window.examPanel = $('#exam-panel');
+function modelExamSettings(panel) {
+  const control = s => panel.querySelector(s);
+  const on = control('#exam-on'), day = control('#exam-day'), time = control('#exam-time');
+  const status = control('#exam-status'), save = control('[data-exam="save"]'), run = control('[data-exam="run"]');
+  let state, pending = false, seq = 0, timer, dirty = false;
+  const grade = { light: '轻档', mid: '中档', heavy: '重档' };
+  const tier = a => a.slot === 'top' ? '重档和审查固定模型' : grade[a.level];
+  const money = n => n == null ? '订阅' : '¥' + Number(n).toFixed(n > 0 && n < 0.01 ? 4 : 2);
+  const row = (model, r) => '<tr><td>' + esc(model) + '</td><td>' + esc(r.f2p) + '/' + esc(r.f2pTotal) +
+    '</td><td>' + esc(r.p2p) + '/' + esc(r.p2pTotal) + '</td><td>' + money(r.cost) + '</td></tr>';
+  function paint(s, note) {
+    state = s;
+    if (!dirty) { on.checked = s.on; day.value = String(s.weekday); time.value = s.time; }
+    on.disabled = day.disabled = time.disabled = false;
+    save.disabled = !dirty;
+    run.disabled = dirty || !s.on || Boolean(s.running);
+    const last = s.last, skipped = Object.entries(last?.skipped || {});
+    status.textContent = note || (dirty ? '设置未保存' : s.running ? '正在重考' : s.on ? '已开启' : '已关闭');
+    status.className = 'small';
+    const when = last && new Date(last.started).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+    control('#exam-last').innerHTML = last ? '<p>' + esc(last.trigger) + ' · ' + esc(when) + ' 北京时间</p><p>已派 ' +
+      esc(last.dispatched) + ' 单，已判 ' + esc(last.graded) + ' 单 · 本批按量 ' + money(last.spent) +
+      (last.month == null ? '' : ' · 本月按量 ' + money(last.month)) + '</p>' +
+      (last.reason || last.progress ? '<p>' + esc(last.reason || last.progress) + '</p>' : '') +
+      (!skipped.length ? '' : '<details><summary>跳过 ' + skipped.length + ' 项</summary>' +
+        skipped.map(([name, why]) => '<p>' + esc(name) + ' · ' + esc(why) + '</p>').join('') + '</details>') : esc(s.unavailable);
+    const a = s.advice, b = s.rollback;
+    control('#exam-advice').innerHTML = a ?
+      '<b>' + esc(a.executor) + ' · ' + esc(tier(a)) + '</b><p>建议从 ' + esc(a.from) + ' 换为 ' + esc(a.to) +
+      '，' + esc(a.reason) + '。</p><p class="small">最近 ' + esc(a.batches) + ' 批配对比较 ' + esc(a.pairs) + ' 道题</p>' +
+      '<table class="small"><thead><tr><th>模型</th><th>修复通过</th><th>新挂</th><th>按量花费</th></tr></thead><tbody>' +
+      row(a.from, a.old) + row(a.to, a.next) + '</tbody></table><p class="small">同意后才会修改，修改前自动存底。</p>' +
+      '<div class="row"><button type="button" class="btn sm primary" data-exam="agree">同意</button>' +
+      '<button type="button" class="btn sm" data-exam="dismiss">先不改</button></div>' :
+      s.on && !s.running ? '<span class="small">暂无选模型建议</span>' : '';
+    control('#exam-undo').innerHTML = b ? '<p class="small">' + esc(b.executor) + ' · ' + esc(tier(b)) + ' 已改为 ' +
+      esc(b.to) + '，可恢复为 ' + esc(b.from) + '。</p><button type="button" class="btn sm" data-exam="undo"' +
+      (s.running ? ' disabled' : '') + '>一键退回</button>' : '';
+  }
+  function refreshLater() {
+    clearTimeout(timer);
+    if (state?.running && S.page === 'settings') timer = setTimeout(() => {
+      if (document.hidden) refreshLater();
+      else load();
+    }, 5000);
+  }
+  async function load(id) {
+    if (window.LoopPhone || pending) return;
+    const n = ++seq;
+    let opts;
+    if (id) {
+      const values = id === 'save' ? { on: on.checked, weekday: Number(day.value), time: time.value } :
+        id === 'run' ? {} : { id: (id === 'undo' ? state.rollback : state.advice)?.id };
+      if (id === 'save' && !values.time) { time.reportValidity(); return; }
+      opts = { method: 'POST', body: { action: 'exam', id, values } };
+      pending = panel.disabled = true;
+    }
+    try {
+      const s = await vps('/flow/exam', opts);
+      if (n !== seq) return;
+      if (id === 'save') dirty = false;
+      paint(s, ({ agree: '已更新选模型表', dismiss: '已忽略这条建议', undo: '已退回', save: '设置已保存' })[id]);
+    } catch (e) {
+      if (n === seq) { status.className = 'small bad'; status.textContent = friendlyErr(e); }
+    } finally {
+      if (id) pending = panel.disabled = false;
+      if (n === seq) refreshLater();
+    }
+  }
+  panel.addEventListener('input', () => {
+    dirty = true; save.disabled = false; run.disabled = true;
+    status.textContent = '设置未保存';
+  });
+  panel.addEventListener('click', e => {
+    const action = e.target.closest('[data-exam]')?.dataset.exam;
+    if (action) load(action === 'refresh' ? undefined : action);
+  });
+  return load;
+}
+if (window.examPanel) window.examSettings = modelExamSettings(window.examPanel);
+
 const feishuPanel = $('#fs-panel');
 let feishuSeq = 0, feishuTimer;
 function feishuCopyRow(value, label = '') {
@@ -1717,6 +1839,9 @@ function showIdleSources(s) {
   $('[data-act="idle-save"]').disabled = false;
 }
 function renderSettings() {
+  window.loopDataSettings?.();
+  window.examSettings?.();
+  if (S.features?.plugins) window.pluginSettings?.load();
   $('[data-act="idle-save"]').disabled = true;
   if (!document.documentElement.hasAttribute('data-loop')) vps('/flow/idle-sources').then(showIdleSources).catch(e => { $('#idle-status').textContent = friendlyErr(e); });
   feishuSettings();

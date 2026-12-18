@@ -78,7 +78,7 @@ function segmentFields(j) {
 function jobRow(j, account, cost, at) {
   const result = j.cascadeNext || j.supersededBy ? 'continued' : j.reverted ? 'rejected' : RESULT[j.status];
   const upgrades = j.cascade?.upgrades ?? j.ledgerBase?.cascadeUpgrades;
-  const r = { kind: 'job', id: label(j.id), entry: entries.includes(j.entry) ? j.entry : entryOf(j), executor: label(j.executor),
+  const r = { kind: 'job', id: label(j.id), ...(j.exam && { exam: true }), entry: entries.includes(j.entry) ? j.entry : entryOf(j), executor: label(j.executor),
     account: label(account), model: label(j.model), ...segmentFields(j), level: label(j.pick?.level || j.level), cls: jobClass(j),
     mode: j.mode === 'write' ? 'write' : 'read', createdAt: j.createdAt || j.startedAt || at, endedAt: j.endedAt || at,
     ...(j.verifyBaseMs != null && { verifyBaseMs: j.verifyBaseMs }),
@@ -135,7 +135,7 @@ function group(rows, keysFor, modelPrice) {
 
 // 两个 14 天窗口，以接受日归属。只比较同类别，按本期类别占比给基线加权。
 function evaluate(rows, since, opt, end = since + 14 * DAY) {
-  const changes = rows.filter(r => r.accepted && Array.isArray(r.accepted.opt));
+  const changes = rows.filter(r => !r.exam && r.accepted && Array.isArray(r.accepted.opt));
   const before = changes.filter(r => r.accepted.at >= since - 14 * DAY && r.accepted.at < since && !r.accepted.opt.includes(opt));
   const after = changes.filter(r => r.accepted.at >= end - 14 * DAY && r.accepted.at < end && r.accepted.opt.includes(opt));
   const by = new Map(), byExec = new Map();
@@ -227,7 +227,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
       finally { fs.closeSync(fd); }
       needsNewline = false;
       beat(true, '已记账');
-      if (observe) observe(row);
+      if (observe && !row.exam) observe(row);
     } catch { activeMonth = undefined; beat(false, '账本追加失败'); }
   }
   function job(j, account) {
@@ -240,6 +240,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     });
   }
   function struggle(j, reason) {
+    if (j.exam) return;
     if (!optionState(getCfg()).learn || reason !== 'handoff' && (j.struggled || ['failed', 'rejected'].includes(j.status))) return;
     j.struggled = true;
     if (j.endedAt) job(j, j.useAcc || j.account);
@@ -256,7 +257,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
       tok: numbers(c.tok, tokenFields), endedAt: t, secs: c.secs, result: c.result, reworks: 0, redos: 0, opt: [...(c.routed ? ['router'] : []), ...(c.learned ? ['learn'] : [])] }));
   }
   function rework(j, raw, fallback, source) {
-    if (!optionState(getCfg()).rework) return;
+    if (j.exam || !optionState(getCfg()).rework) return;
     write(() => ({ kind: 'rework', id: label(j.id), external: Boolean(j.taint || source), cls: jobClass(j), reason: summary(raw) || fallback, opt: ['rework'] }));
   }
   function text(c = {}) {
@@ -272,7 +273,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
       endedAt: t,
     }));
   }
-  async function readRows(t, since, visit, eventsOnly = false) {
+  async function readRows(t, since, visit, eventsOnly = false, includeExam = false) {
     let damaged = false;
     try {
       rotate(t);
@@ -284,6 +285,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
           if (!line || (eventsOnly && !/"kind"\s*:\s*"rework"/.test(line))) continue;
           try {
             const r = JSON.parse(line);
+            if (r.exam && !includeExam) continue;
             if (r.segs !== undefined && (!Array.isArray(r.segs) || r.segs.some(s =>
               typeof s?.model !== 'string' || ['in', 'out', 'cache'].some(k => num(s.tok?.[k]) === null)))) throw Error();
             visit(r);
@@ -396,7 +398,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     let found = null;
     await readRows(t, 0, r => {
       if (r?.kind === 'job' && r.id === id) found = r;
-    });
+    }, false, true);
     return found;
   }
   return { job, jobRecord, chat, text, rework, struggle, strongerResend, hint, report, history, members };

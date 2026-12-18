@@ -8,6 +8,7 @@ const windowMs = 120000;
 function actionPath(action) {
   if (['node-weight', 'add', 'remove', 'login-codex', 'login-status', 'login-browser', 'update-begin', 'update-status', 'update-end'].includes(action)) return '/flow/nodes';
   if (action === 'feishu-app') return '/flow/feishu-app';
+  if (action === 'plugin-enable' || action === 'plugin-disable' || action === 'plugin-mail') return '/flow/plugins';
   if (action === 'backup-key') return '/flow/backup-key';
   if (action === 'account-remove') return '/ai/account-remove';
   if (action === 'github-sync') return '/board/github';
@@ -18,6 +19,8 @@ function actionPath(action) {
   if (action === 'continue') return '/flow/runs';
   if (action === 'idle-sources' || action === 'learn') return '/flow/' + action;
   if (action === 'auto-opt') return '/flow/auto-opt'; // id 同时绑定选项名和开关值
+  if (action === 'loopdata') return '/flow/loopdata'; // id 绑定开关、导出或全部删除
+  if (action === 'exam') return '/flow/exam';
   if (action === 'chat-auto-switch') return '/flow/chat-auto-switch'; // id 绑定 on/off
   if (action === 'gateway-calibrate' || action === 'gateway-caps') return '/flow/gateway'; // id = 套餐 provider / 'caps'，values 一起签
   if (action === 'allow') return '/flow/allow'; // 加 Claude 命令白名单：id = 目标文件，sha256 = 规则哈希
@@ -48,9 +51,11 @@ function signedBytes(b, { at, nonce, key }) {
   if (b.action === 'move' && b.doneChecks !== undefined) fields.push(b.doneChecks);
   if (b.action === 'impact-rewrite') fields.push(b.note ?? null);
   if (b.action === 'feishu-app') fields.push(b.appId ?? null, b.secret ?? null);
+  if (b.action === 'plugin-enable' || b.action === 'plugin-disable') fields.push(b.version);
+  if (b.action === 'plugin-mail') fields.push(b.version, b.values);
   if (b.action === 'idle-sources') fields.push(b.repos ?? null, b.owner ?? null, b.token ?? null);
   if (b.action === 'account-remove') fields.push(b.duplicateOf ?? null);
-  if (b.action === 'gateway-calibrate' || b.action === 'gateway-caps') fields.push(b.values ?? null);
+  if (b.action === 'gateway-calibrate' || b.action === 'gateway-caps' || b.action === 'exam') fields.push(b.values ?? null);
   if (['tools-install', 'tools-sync', 'tools-remove', 'tools-upgrade', 'tools-check', 'tools-restore', 'tools-enable', 'tools-disable'].includes(b.action)) {
     fields.push(
       b.node ?? null, b.to ?? null, b.tool ?? null, b.key ?? null, b.name ?? null,
@@ -98,6 +103,12 @@ function windowVerifier(confDir) {
 function checkKeyWrite(confDir, parent, name) {
   const reserved = path.join(confDir, keyDir), dest = path.join(parent, name);
   checkFeishuFile(confDir, dest);
+  // 文件上传和建目录也不能绕开插件开关，或替换已校验、即将启动的副本。
+  const data = path.relative(confDir, dest).split(path.sep).join('/');
+  const app = path.relative(__dirname, dest).split(path.sep).join('/');
+  if (/^(?:plugins|\.plugin-[^/]+)(?:\/|$)/.test(data) || /^plugin-state\.json(?:\.\d+\.\d+\.tmp)?$/.test(data) ||
+      /^(?:plugins(?:\/|$)|plugin-release\.json$)/.test(app))
+    throw Object.assign(Error('插件只允许在窗口管理'), { status: 403 });
   if (path.dirname(dest) === path.join(confDir, 'flow') && /^tools-(?:catalog-(?:overrides|live|own)|nominations|reports|node-own)\.json(?:\.\d+\.\d+\.tmp)?$/.test(name)) {
     throw Object.assign(new Error('目录上下架请在窗口操作'), { status: 403 });
   }
@@ -106,12 +117,18 @@ function checkKeyWrite(confDir, parent, name) {
   }
   if (dest === path.join(confDir, 'backup.pub')) throw Object.assign(new Error('备份公钥需要窗口签名'), { status: 403 });
   const board = path.join(confDir, 'board');
+  const exam = path.join(confDir, 'exam');
+  if (dest === exam || dest.startsWith(exam + path.sep)) throw Object.assign(Error('考场和选模型存底只允许重考程序写入'), { status: 403 });
   if (dest === board || dest.startsWith(board + path.sep)) throw Object.assign(Error('看板记录请经看板接口修改'), { status: 403 });
   const codeSessions = path.join(confDir, 'flow', 'code-sessions');
   if (dest === codeSessions || dest.startsWith(codeSessions + path.sep)) throw Object.assign(Error('Code 会话请经会话接口修改'), { status: 403 });
   if (dest === reserved || dest.startsWith(reserved + path.sep)) throw Object.assign(new Error('窗口公钥只能经 SSH 写入'), { status: 403 });
 }
 function checkFeishuFile(confDir, dest) {
+  if (path.dirname(dest) === confDir && /^mail-signal(?:-state)?\.json(?:\.\d+\.\d+\.tmp)?$/i.test(path.basename(dest)))
+    throw Object.assign(Error('邮箱配置和收信进度只允许在插件设置里管理'), { status: 403 });
+  const loopdata = path.join(confDir, 'loopdata');
+  if (dest === loopdata || dest.startsWith(loopdata + path.sep)) throw Object.assign(Error('闭环数据请在设置里管理'), { status: 403 });
   const nodes = path.join(confDir, 'nodes');
   if (dest === nodes || dest.startsWith(nodes + path.sep)) throw Object.assign(Error('节点配置仅供登记接口使用'), { status: 403 });
   if (dest === path.join(confDir, 'signal-feed.token')) throw Object.assign(Error('信号令牌仅供拉取器读取'), { status: 403 });

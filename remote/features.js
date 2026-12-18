@@ -23,6 +23,7 @@ function feature(description, loop, files, routes) {
   return { description, personal: true, product: true, loop, cloud: false, files, routes: routes ? routes.split(' ') : [] };
 }
 const table = {
+  plugins: feature('签名插件与验收验证器', true, ['remote/plugins.js', 'remote/plugin-manifest.js', 'remote/plugin-sandbox.js', 'remote/plugin-channel.js', 'remote/mail-signal.js', 'remote/plugins', 'local/public/plugins.js'], '/flow/plugins'),
   changeReview: feature('节点撤销、整轮撤销、Git 差异与轮次查看、选用检查点、从指定轮返工及任务交棒（handoff）', true, ['remote/flow-view.js', 'remote/flow-file.js'], '/flow/view /flow/file /flow/round /flow/action'),
   actionRegistry: feature('动作注册表、项目文件列表与统一动作入口', true, ['remote/actions.js'], '/flow/actions /flow/act /flow/project-files'),
   toolsSkills: feature('技能与工具（MCP 插件与 Skills 统一管理、跨家同步、目录与 GitHub 检查）', true, ['remote/tools.js', 'remote/tools-toml.js', 'remote/tools-catalog.js', 'remote/tools-catalog.json', 'remote/tools-catalog-data.json', 'remote/tools-directory.js', 'remote/tools-policy.json', 'remote/tools-policy.js', 'remote/tools-overrides.js', 'remote/tools-own.js', 'remote/tools-nominate.js', 'remote/tools-icons.js', 'remote/tools-control.js', 'remote/tools-taxonomy.js', 'remote/tools-score.js', 'remote/tools-quarantine.js', 'remote/tools-switch.js', 'remote/tools-refresh'], '/flow/tools /flow/tools/catalog /flow/tools/inspect'),

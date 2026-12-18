@@ -35,8 +35,9 @@ const UPD = path.join(DIST, loop ? 'update-loop' : 'update');
 const SIGN_KEY = process.env.VPSC_SIGN_KEY || path.join(require('os').homedir(), '.vpsc-release', 'update_ed25519.pem');
 const PUB_FILE = path.join(ROOT, 'product', 'update-pubkey.pem');
 let signKey, pubkey;
-if (!stageOnly) {
-  if (!fs.existsSync(SIGN_KEY)) {
+// 只暂存时默认无需私钥；显式提供了现有发行私钥，可单独验收签过名的内置插件。
+if (!stageOnly || process.env.VPSC_SIGN_KEY && fs.existsSync(SIGN_KEY)) {
+  if (!stageOnly && !fs.existsSync(SIGN_KEY)) {
     if (fs.existsSync(PUB_FILE)) { console.error(`找不到更新签名私钥 ${SIGN_KEY}（product/update-pubkey.pem 已存在，重新生成会让老用户收不到更新）。从备份恢复它，或设 VPSC_SIGN_KEY。`); process.exit(1); }
     const kp = crypto.generateKeyPairSync('ed25519');
     fs.mkdirSync(path.dirname(SIGN_KEY), { recursive: true });
@@ -72,15 +73,19 @@ fs.mkdirSync(STAGE, { recursive: true });
 
 console.log('== 程序文件');
 const omit = new Set(excluded(enabled(edition)));
+if (signKey) omit.add('remote/plugins'); // 仅放入下方实际签过的文件
 // 安装包不带测试夹具；发行版保持原清单。
 if (loop) omit.add('remote/test');
 for (const folder of ['local','remote'])
   copyDir(path.join(ROOT, folder), path.join(STAGE, 'app', folder), file => omit.has(file));
 fs.writeFileSync(path.join(STAGE, 'app', 'VERSION'), VERSION + '\n');
+if (signKey) {
+  require('./publish-plugin.js').stageBuiltins(path.join(STAGE, 'app', 'remote'), VERSION, { signKey, pubkey });
+  fs.writeFileSync(path.join(STAGE, 'app', 'local', 'release-root.js'), `'use strict';\nmodule.exports = ${JSON.stringify(pubkey)};\n`);
+}
 if (stageOnly) process.exit(0);
 const issuedAt = Date.now();
 {
-  fs.writeFileSync(path.join(STAGE, 'app', 'local', 'release-root.js'), `'use strict';\nmodule.exports = ${JSON.stringify(pubkey)};\n`);
   fs.writeFileSync(path.join(STAGE, 'app', 'update.json'), JSON.stringify({ feed, issuedAt }, null, 2));
   console.log('   更新源', feed || '（没配，装好的程序不会检查更新）');
 }

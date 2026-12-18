@@ -182,6 +182,9 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
   // 这家现在每一档用哪个、备用有哪些
   const routesFor = (tool, cwd) => capsOf(tool).gateway && gatewayRoutes ? gatewayRoutes(isSensitive(cwd)) : null;
   const groupModel = lv => ({ id: 'vpsc/group/' + lv, gateway: true });
+  // 存入选模型表的具体网关模型不在 CLI 目录里，只认当前目录策略允许的路由。
+  const namedRoute = (id, routes) => typeof id === 'string' && id.startsWith('vpsc/') && !id.startsWith('vpsc/group/') &&
+    routes?.has(id.slice(5)) ? { id, gateway: true } : null;
   async function tiers(tool, cwd, routes = routesFor(tool, cwd), catalog) {
     const src = catalog ? { list: catalog } : await models(tool).catch(() => ({ list: [] }));
     const list = (src && src.list) || [];
@@ -207,7 +210,7 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
     // 用户指定的档位优先（得在列表里；敏感目录不接受免费的）
     const ov = (conf().tiers || {})[tool] || {};
     for (const lv of LV) {
-      const m = ov[lv] && list.find((x) => x.id === ov[lv]);
+      const m = namedRoute(ov[lv], routes) || ov[lv] && list.find((x) => x.id === ov[lv]);
       if (m && !(sens && isFree(tool, m.id))) T[lv] = [m, ...T[lv].filter((x) => x.id !== m.id)];
     }
     if (routes) {
@@ -286,7 +289,7 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
     // 重档 + 审查固定：exclude 是不能再用的模型（升档时的上一单）
     const top = !explicit && !b.effort ? topOf(tool) : null;
     function topPick(exclude) {
-      const tm = list.find((x) => x.id === top.model);
+      const tm = namedRoute(top.model, routes) || list.find((x) => x.id === top.model);
       if (tm && tm.id !== exclude && !(sens && isFree(tool, tm.id))) return { model: tm.id, effort: top.effort ? fitEff(tm, top.effort) : '', top: true, why: `固定用 ${tm.name || tm.id}${top.effort ? ' ' + fitEff(tm, top.effort) : ''}` };
       const fm = (T.heavy || []).find((x) => x.id !== top.model && x.id !== exclude && !x.gateway && !(sens && isFree(tool, x.id)));
       if (!fm) return null;
@@ -338,7 +341,9 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
     let lv = target;
     if (learned) why.push(learned.why);
     const longJob = Boolean(b.long) && role !== 'review';
-    if (top && !gatewayOnly && (target === 'heavy' || role === 'review' || longJob)) {
+    if (top && (target === 'heavy' || role === 'review' || longJob)) {
+      // 有网关组时，用户也可以同意切回 CLI 的固定模型。只有明确指定了它才补查目录。
+      if (gatewayOnly && !top.model.startsWith('vpsc/')) list = box.list = (await tiers(tool, b.cwd, routes, opt.catalog)).list;
       const t = topPick('');
       if (t) {
         why.unshift(levelWhy);
@@ -409,9 +414,10 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
 
   // 给 Claude / 页面看的档位表
   async function table(tool, cwd, routes, catalog) {
-    const { T, error, sens, list } = await tiers(tool, cwd, routes === undefined ? routesFor(tool, cwd) : routes, catalog);
+    if (routes === undefined) routes = routesFor(tool, cwd);
+    const { T, error, sens, list } = await tiers(tool, cwd, routes, catalog);
     const row = (lv) => (T[lv][0] ? { model: T[lv][0].id, name: T[lv][0].name || T[lv][0].id, effort: fitEff(T[lv][0], LV_EFF[lv]), efforts: T[lv][0].efforts || [], alts: T[lv].slice(1, 4).map((x) => x.id) } : null);
-    const t = topOf(tool), tm = t && (list || []).find((x) => x.id === t.model);
+    const t = topOf(tool), tm = t && (namedRoute(t.model, routes) || list.find((x) => x.id === t.model));
     const le = longEffOf(t);
     const top = t ? { model: t.model, name: tm ? tm.name || tm.id : t.model, effort: tm && t.effort ? fitEff(tm, t.effort) : t.effort, missing: !tm, long: tm && le && (tm.efforts || []).includes(le) ? le : '' } : null;
     return { light: row('light'), mid: row('mid'), heavy: row('heavy'), vision: row('vision'), top, sensitive: sens, error };

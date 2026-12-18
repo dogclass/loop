@@ -635,13 +635,19 @@
         <div class="lps-panel">${[['done', '单子做完了（含没做成、冲突）'], ['wait', '有事等你确认（批准、登录、选择等）'], ['sound', '提醒时响一声']].map(([k, n]) =>
           `<label class="lps-field"><span>${n}</span><input type="checkbox" data-lps-change="ntf" data-k="${k}"${lpNotify.pref(k) ? ' checked' : ''}></label>`).join('')}
           <div class="lps-field lps-row"><button type="button" class="btn sm ghost" data-lps="ntf-test">发一条试试</button></div></div></section>` : ''}
+      ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>选模型建议</h2><p>用自家考题比一比模型。只有点同意才会改选模型表。</p></div>
+        <div class="lps-panel" id="lps-exam"></div></section>`}
       <details id="lps-adv" class="lps-adv"${advOpen ? ' open' : ''}>
-        <summary class="lps-adv-sum"><span class="lps-grp-h">高级</span><span class="muted">挑号、按量 API、工作流、${window.LoopPhone ? '' : '飞书私聊、'}云端账号与手机接力</span></summary>
+        <summary class="lps-adv-sum"><span class="lps-grp-h">高级</span><span class="muted">挑号、按量 API、工作流、插件、${window.LoopPhone ? '' : '飞书私聊、'}云端账号与手机接力</span></summary>
         <div class="lps-adv-body">
           <section class="lps-sec"><div class="lps-l"><h2>挑号</h2><p>同一家有好几个号时，派单怎么挑。</p></div>${pick}</section>
           ${typeof gwLoopPanel === 'function' ? `<section class="lps-sec"><div class="lps-l"><h2>按量 API</h2><p>用自己的按量账号，请先去「AI 账号」登录。这里管理另外配置的套餐和每单上限。</p></div>${gwLoopPanel()}</section>` : ''}
           <section class="lps-sec"><div class="lps-l"><h2>工作流</h2><p>自动选模型、接入 Claude / 反重力、派单记录和用量。</p></div>
             <div class="lps-panel">${textRow()}<div class="lps-field lps-row"><button class="btn sm" data-lp-view="set">工作流设置</button><button class="btn sm" data-lp-view="log">记录与用量</button><button class="btn sm" data-lp-view="jobs">全部派单记录</button></div></div></section>
+          ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>闭环数据</h2><p>默认关闭，随时可以导出或清除记录。</p></div>
+            <div class="lps-panel" id="lps-loopdata"></div></section>`}
+          ${S.features?.plugins ? `<section class="lps-sec"><div class="lps-l"><h2>插件</h2><p>只加载发行方签名并通过完整性检查的插件。${window.LoopPhone ? '请在电脑上更改开关。' : ''}</p></div>
+            <div class="lps-panel" id="lps-plugins"></div></section>` : ''}
           ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>飞书私聊</h2><p>回环运行时，可以私聊自己的飞书机器人派单、查进展和处理卡片。有风险的改动仍需在电脑上批准。</p></div>
             <div class="lps-panel" id="lps-feishu"></div></section>`}
           ${cloudSec()}
@@ -661,6 +667,9 @@
     page.innerHTML = html; page.dataset.lpHtml = html;
     // 移回同一份控件，保留输入、向导开合和监听器。密钥、绑定码都不进 lpHtml。
     document.getElementById('lps-feishu')?.append(feishuPanel);
+    document.getElementById('lps-loopdata')?.append(loopDataPanel);
+    if (window.examPanel) document.getElementById('lps-exam')?.append(window.examPanel);
+    if (window.pluginSettings) document.getElementById('lps-plugins')?.append(window.pluginSettings.panel);
     if (hadSkel) page.querySelectorAll('.lp-skel-g').forEach(x => x.classList.add('now'));
     for (const field of drafts) {
       const next = document.getElementById(field.id);
@@ -931,6 +940,9 @@
     const seq = ++P.loadSeq, nodeSeq = ++P.nodeSeq;
     P.composing = false; setPaint();
     if (!window.LoopPhone) window.feishuSettings?.();
+    if (!window.LoopPhone) window.loopDataSettings?.();
+    if (!window.LoopPhone) window.examSettings?.();
+    if (S.features?.plugins) window.pluginSettings?.load();
     if (typeof GW === 'object') GW.paint = setPaint;
     // 各卡片各自更新。云端或检查更新慢时也能操作本机设置。
     const display = (request, apply) => request.then(x => {

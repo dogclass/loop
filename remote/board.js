@@ -192,7 +192,9 @@ function promptComment(c) {
   if (c.source === 'wake' && !c.taint && c.text.startsWith(githubPrefix)) return { ...c, taint: { why: '来自 GitHub CI' } };
   return c;
 }
-const promptTitle = t => (t.importRepo ? githubPrefix : '') + t.title;
+// 邮件主题和摘要只在看板展示。派单、返工和 @ 提问共用固定标题，题面只带人写的描述、验收项和评论。
+const jobTitle = t => t.signal?.source === 'mail' && t.signal.kind === 'mail' && !t.signal.feed ? '邮件信号 ' + t.id : t.title;
+const promptTitle = t => (t.importRepo ? githubPrefix : '') + jobTitle(t);
 function dispatchPrompt(t, previous) {
   const comments = t.comments.map((c, index) => ({ ...c, index })).filter(c =>
     (c.type === 'comment' || c.source === 'wake' && c.target === 'executor') && !c.note && c.trigger !== 'none');
@@ -483,7 +485,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   function jobFields(t) {
     const member = memberOf(t.assignee.member);
     const model = t.model || (!t.level && member?.model) || '';
-    return destination({ ...(member?.node ? { node: member.node, project: member.project } : {}), title: t.title, cwd: t.cwd, executor: t.assignee.who, mode: t.mode, model: model.startsWith('group/') && !t.model ? 'vpsc/' + model : model,
+    return destination({ ...(member?.node ? { node: member.node, project: member.project } : {}), title: jobTitle(t), cwd: t.cwd, executor: t.assignee.who, mode: t.mode, model: model.startsWith('group/') && !t.model ? 'vpsc/' + model : model,
       ...(t.verify?.trim() && { verify: t.verify }), ...(t.lock?.length && { lock: t.lock }),
       level: t.level, batch: false, autoGen: 1, from: t.source === 'master' ? 'claude' : 'page' });
   }
@@ -950,6 +952,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       return outcome;
     }
     const { kind, fingerprint, severity, metrics, refs, summary, retainDays = 365 } = x;
+    const mail = !batch && source === 'mail' && kind === 'mail';
     const tags = [];
     if (x.needsRaw) tags.push('需要原始文件');
     if (x.audience === 'person') tags.push('对外沟通');
@@ -958,7 +961,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       const assignee = tags.length ? personAssignee() : { kind: 'none', who: '' };
       const id = 'BD-' + (storage().state().last + 1);
       append({ type: 'created', by: 'system', id, received: { ...received, outcome: 'created' }, fields: {
-        ...ticketDefaults, title: x.title, description: descriptionOf(x, old?.id), labels, status: 'triage', source: 'signal', assignee,
+        ...ticketDefaults, title: x.title, description: mail ? '' : descriptionOf(x, old?.id), labels, status: 'triage', source: 'signal', assignee,
         ...(old ? { reopenOf: old.id } : {}), signal: { feed: ticketFeed, source, kind, audience: x.audience, fingerprint, severity, count: x.repeat || 1, firstAt: x.at,
           lastAt: x.at, ids: [x.id], summary, metrics, refs, retainDays } } });
       return 'created';
@@ -975,7 +978,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       changes.assignee = personAssignee();
       if (old.pending) Object.assign(changes, { pending: false, pendingActor: '', queueReason: '' });
     }
-    if (latest && old.description === descriptionOf(prev, old.reopenOf)) changes.description = descriptionOf(x, old.reopenOf);
+    if (latest && !mail && old.description === descriptionOf(prev, old.reopenOf)) changes.description = descriptionOf(x, old.reopenOf);
     const index = old.comments.findLastIndex(c => c.source === 'signal');
     const text = '再次出现（第 ' + count + ' 次）';
     const last = old.comments[index];

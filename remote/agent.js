@@ -453,6 +453,7 @@ const pushMod = !localControl && require('./push.js')({ CONF_DIR, events: notify
 const sessions = !localControl && require('./sessions.js')({ HOME, listSlotNames, slotPaths });
 let feishu;
 const flow = require('./flow.js')({ HOME, CONF_DIR, localControl, edition, features, boardSecret: s => [TOKEN, MCP_TOKEN].some(k => k && s.includes(k)), getAi: () => ai, getFeishu: () => feishu, usage, listClaude: async () => Promise.all((await listSlotNames()).map(slotInfo)),
+  plugins: require('./plugins.js').createRegistry({ dataDir: CONF_DIR, localControl }),
   phoneSession: p => p.startsWith('/flow/code/') ? codeSession : flowChat }); // 服务在下面才建，用的时候再取
 // 回环版也有主控对话：本机官方 claude + 用户自己的账号；flow 工具经 --mcp-config 带上（环境变量同 local/server.js 的 bridgeEnv）
 const chatLocal = localControl && loop && features.chat ? {

@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "kind": "plugin",
+  "id": "loop.mail-signal",
+  "name": "邮件信号接入器",
+  "version": "1.0.0",
+  "type": "signal",
+  "entry": "index.js",
+  "runtime": "sandbox",
+  "files": [{ "path": "index.js" }, { "path": "message.js" }],
+  "permissions": { "net": ["{imapHost}:993"], "fs": "none", "secrets": ["imapPassword"] },
+  "minApp": "1.2.33",
+  "platforms": ["win32", "linux"]
+}

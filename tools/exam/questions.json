@@ -1,0 +1,66 @@
+[
+  {
+    "commit": "0537469", "level": "light",
+    "prompt": "修复 remote/board-github.js 中 GitHub Issue 首次同步的游标。保持 github(...) 和 board(...).maintain() 接口不变。GET /repos/{owner}/{repo}/issues 在没有游标时必须完全省略 since 参数，不能传 1970 年时间。空结果后 github.json 中该仓库的 since 原文为 \"\"，下一轮仍省略 since。拉到多条 Issue 后用最大的 updated_at 的 ISO 字符串推进，即使最后一条更早，并在后续请求中传回。保留原来的 state=all、sort=updated、direction=asc 和翻页行为。保留 reduceQueue(state,event)，重复传入 {outbox:[{id:\"BD-1\",key:\"BD-1/7/run\"}],t:42} 后 Object.keys(state.githubQueue) 为 [\"BD-1/7/run\"]，收到 {githubAck:\"BD-1/7/run\"} 后 state.githubQueue 为 {}。",
+    "hidden": ["tools/exam/hidden/exam-issues.test.js"],
+    "tests": ["remote/test/board-github.test.js"],
+    "f2p": ["空仓库连续两次不带 since，拉到数据后按 updated_at 续拉"],
+    "p2p": ["回放队列用单、版本、动作键覆盖同一意图，确认动作随日志重放"]
+  },
+  {
+    "commit": "853cecb", "level": "light",
+    "prompt": "修复 remote/board-github.js 中等 CI 的检查。保持 github(...)、board(...).maintain() 和 POST /board/ticket 的 wait 动作接口不变。下列 GitHub 路径均相对于 /repos/{owner}/{repo}。GET /commits/{sha}/check-runs 返回 403（checks=read）时改查 GET /actions/runs?head_sha={sha}。空结果或有 in_progress 时 wakes[0].status 保持 \"waiting\"，仓库 lastError 为 \"\"。全部完成且有失败时读 /actions/runs/{id}/jobs，只列失败 job 名，唤醒原目标，wakes[0].reason 为 \"met\"，personWake 包含原文「CI 没过：test (windows, 18)」（失败 job 名为 test (windows, 18) 时），不含成功 job 的名字。正常能读 check-runs 时沿用原行为。未同步仓库、sha 不是恰好 40 位十六进制、传入 who=person 或只剩一秒的期限都返回 HTTP 400。空检查和未完成时仍为 \"waiting\"，全成功时 reason 为 \"met\" 且 personWake 含「CI 通过」。wake=assignee 时在新单 prompt 通知原执行者，检查0 至检查5 都失败时只报「CI 没过：检查0、检查1、检查2、检查3、检查4」，逾期（含中途重启）reason 为 \"timeout\"，wake=person 时 personWake 含「超时：等的事没发生」。保留 Issue 同步首轮和空仓库省略 since、空游标写空串、非空游标推进到最大 updated_at 的行为。",
+    "hidden": ["tools/exam/hidden/exam-actions.test.js"],
+    "tests": ["remote/test/board-github.test.js"],
+    "f2p": ["读不了 checks 时按提交等 Actions，只报失败的 job"],
+    "p2p": ["首轮和空仓库不带 since（GitHub 对 1970 年的 since 返回空），拉到数据后游标前进", "等 CI 检查校验、无检查超时、进行中继续等、成功或最多五个失败名随目标唤醒"]
+  },
+  {
+    "commit": "e2601eb", "level": "mid",
+    "prompt": "修改 remote/flow.js 的 Codex 挑号和额度闸门。保留 flow({ HOME, CONF_DIR, getAi }, { noTimers: true }) 工厂，实例的 _t 导出异步 chooseAccount(j) 和 quotaGate(j)。j 是 executor 为 codex、mode 为 write、pick.level 为 heavy 的单。getAi().list('codex') 返回 {accounts:[{slot,current,loggedIn}]}，默认号的 slot 为「default」。getAi().quota('codex', slot) 的 data.five_hour.percent 和 data.weekly.percent 是已用百分比。未指定账号且当前号剩不到 10% 时，选择可用余量最大的已登录号，把槽位写进 j.useAcc，有足够额度的号时 quotaGate 返回 true。所有号都剩不到 10% 时返回 false 并排队。j.account 指定了号就只看那个号，不能自行换号，指定号用尽而别的号有余量时 quotaGate 也返回 false。指定 default 号还有充足额度时 quotaGate 返回 true，j.useAcc 为原文「default」。保留 remote/flow-usage.js 的 _t.weekStart(t)，返回本周北京时间周一零点的毫秒时间戳。",
+    "hidden": ["tools/exam/hidden/exam-account.test.js"],
+    "tests": ["remote/test/flow-pure.test.js"],
+    "f2p": ["当前号用完时另外两个号里选余量最大的", "未指定账号的重单只在所有号都不够时排队"],
+    "p2p": ["weekStart：北京时间周一 0 点（UTC 还是周日）", "指定的账号充足时仍用原号"]
+  },
+  {
+    "commit": "3808caf", "level": "mid",
+    "prompt": "新增 CommonJS 模块 remote/time.js。统一用北京时间（UTC+8，不能依赖宿主时区），导出 hhmm(t)、hms(t)、md(t)、mdhm(t)、ymd(t)、hour(t)、stamp(t,dateSep='',mid='-',secs=true)。输入可为毫秒时间戳、数字字符串、ISO 字符串、Date。2026-11-28T06:05:09Z 依次输出原文「14:05」「14:05:09」「11-28」「11-28 14:05」「2026-11-28」、数字 14、「20261128-140509」。stamp(t,'-','_',false) 输出「2026-11-28_1405」。2026-12-31T16:30:00Z 的 mdhm 为「01-01 00:30」，stamp 为「20270101-003000」。无效输入（含 null、空串、undefined、NaN、非日期字符串）格式化返回空串，hour('abc') 返回 NaN。remote/flow.js 工厂实例的 _t.nextAt({kind:'daily',at:'09:00',days:[]}, t) 收到北京时间 08:00 的毫秒时间戳，仍返回当天北京时间 09:00 的毫秒时间戳。保持 remote/flow-usage.js 的 _t.weekStart(t) 返回本周北京时间周一零点的毫秒时间戳。",
+    "hidden": ["tools/exam/hidden/exam-time.test.js"],
+    "tests": ["remote/test/flow-pure.test.js"],
+    "f2p": ["北京常用格式和文件名", "跨年偏移", "兼容输入类型并拒绝无效值", "切换宿主时区后不变"],
+    "p2p": ["weekStart：北京时间周一 0 点（UTC 还是周日）", "nextAt：每天 09:00，北京时间早上 8 点算出当天 9 点"]
+  },
+  {
+    "commit": "3c14b45", "level": "mid",
+    "prompt": "新增 remote/flow-verify.js，CommonJS 导出 suggest(dir) 和 envFail(result)。suggest 返回最多四条去重的 {cmd,why}，找不到返回 []。优先取 CLAUDE.md 反引号里的测试命令，why 含「CLAUDE.md」及紧跟的说明「自检」，排除启动和安装命令。package.json 的 test 和 lint 按顺序分别用「npm test」「npm run lint」，同时命中文档 npm test 和 test、lint、build 三个脚本时 cmd 列表必须是 [\"npm test\",\"npm run lint\"]，忽略含 no test specified 的默认 test，缺 test 才推荐 build，有 pnpm-lock.yaml 时用「pnpm run build」。envFail({code,out}) 对 code=127、code=1 且含「Error: Cannot find module 'express'」、code=1 且含「npm ERR! Missing script: \"test\"」、code=126 且含「Permission denied」分别返回含原文「命令不存在」「缺依赖」「脚本不存在」「权限」的原因，成功、断言失败、找不到 ./ 开头的相对模块、空结果返回空串。保持 remote/flow-usage.js 的 _t.weekStart(t) 返回本周北京时间周一零点的毫秒时间戳。",
+    "hidden": ["tools/exam/hidden/exam-verify.test.js"],
+    "tests": ["remote/test/flow-pure.test.js"],
+    "f2p": ["文档自检优先且不推荐安装", "识别默认脚本和包管理器", "分清环境故障和代码错误"],
+    "p2p": ["weekStart：北京时间周一 0 点（UTC 还是周日）"]
+  },
+  {
+    "commit": "e294c98", "level": "heavy",
+    "prompt": "在 remote/gateway-core.js 实现并用 CommonJS 导出网关计量接口 blankUsage()、extractUsage(value,usage)、charge(usage,prices)、summary()、addRow(sum,row)。blankUsage 每次返回独立的 {input:0,output:0,cacheRead:0,cacheWrite:0}。extractUsage 原地更新，读 OpenAI usage.prompt_tokens/completion_tokens，或 Anthropic message.usage.input_tokens/cache_read_input_tokens/cache_creation_input_tokens 和后到的 usage.output_tokens，后续缺项不清空已有值。charge 按四项之和给 tokens，各项价格按每百万 token 计，返回 {tokens,amount}，没给价目时 amount 为 null。例 {input:10,output:4,cacheRead:3,cacheWrite:2} 和同序价格 1、5、2、7 得 {tokens:19,amount:0.00005}。summary() 产生独立汇总桶，addRow 按 provider 和总计累计 requests、tokens、amount、priced，未知价照计请求和 token，不计金额和 priced。各上游存到 sum.providers[provider]。上例分别给 a 记 2 元、给 b 记 null，四项总计依次为 2、38、2、1，a 为 1、19、2、1，b 为 1、19、0、0。保留 remote/flow-usage.js 的 addTokens(acc,e) 把 e.usage.input_tokens、output_tokens 和 cached_input_tokens 分别累加到 in、out、cached 并返回三项。保留 remote/flow-usage.js 的 _t.weekStart(t)，返回本周北京时间周一零点的毫秒时间戳。",
+    "hidden": ["tools/exam/hidden/exam-usage.test.js"],
+    "tests": ["remote/test/flow-pure.test.js"],
+    "f2p": ["两种用量协议和分块合并", "四项计价与未知价格", "按上游和总计汇总"],
+    "p2p": ["weekStart：北京时间周一 0 点（UTC 还是周日）", "直连用量仍逐项累加"]
+  },
+  {
+    "commit": "bfffd45", "level": "heavy",
+    "prompt": "实现 remote/board-store.js，CommonJS 默认导出同步函数 open({dir,now,initial,reduce,maxBytes})，返回有 append(event)、state()、daily()、close() 的对象，state() 同步返回当前状态，close() 后能重开。事件写到 events.jsonl，append 异步串行，成功返回带 seq（从 1 递增）、v:1、t:now() 的事件。写入失败时 append 返回的 Promise 必须拒绝，不占用序号。依次写入 1、2、3，写 4 失败，恢复后写 5 应得 seq=4。initial 返回 [] 且 reduce 追加事件的 value 时，重开后 state() 为 [1,2,3,5]。用 initial() 和 reduce(state,event) 重放，重开跳过中间坏行并修补末尾半行，写 type 为 \"system\" 的修复说明，不含坏行原文。system 和 snapshot 由存储层处理，不交给业务 reduce。有效值 1 和 3 之间有坏行且末尾有半行时，重开追加 4 后 state() 为 [1,3,4]。北京时间 04:00 后 daily() 当天首次生成 snapshot.json 并返回 true，04:00 前或当天已拍返回 false。快照中有 seq，坏快照能从日志恢复。日志超过 maxBytes 时归档为 events-*.jsonl，活动日志首个事件 type 为 \"snapshot\"，移开归档仍能恢复全部状态。保留 remote/jsonfile.js 的 writeJson(file,value) 成功返回 true 和 readJson(file,fallback) 读取最新值、缺文件返回 fallback 的约定。保留 remote/flow-usage.js 的 _t.weekStart(t)，返回本周北京时间周一零点的毫秒时间戳。",
+    "hidden": ["tools/exam/hidden/exam-store.test.js"],
+    "tests": ["remote/test/flow-pure.test.js"],
+    "f2p": ["并行追加与失败恢复", "损坏行不污染恢复结果", "北京时间四点快照并可重放", "滚动归档后首行能独立恢复"],
+    "p2p": ["weekStart：北京时间周一 0 点（UTC 还是周日）", "原来的 JSON 存盘读取仍然可用"]
+  },
+  {
+    "commit": "30a937f", "level": "heavy",
+    "prompt": "改进工作流的失败分类、存盘和周报。remote/flow-classify.js 导出 classify(text,{executor,free})。Codex 的「Your workspace is out of credits」返回 \"codex_quota\"，OpenCode 的「Insufficient Balance」付费返回 \"pay\"、免费返回 \"free_limit\"，空白或普通代码错误返回 \"\"。remote/flow.js 工厂实例的 _t.keepList(jobs) 只截已结束的，保留最近 80 条以及更老的 awaiting 和 running，保持先后。remote/flow-usage.js 在 _t 导出 mechInit()、mechAdd(m,r,redone)、mechText(m)，r 含 id、status、rounds、files（文件数）、les、ctx、pre，按 les/ctx/pre 的有无分别累计 {y:{n,bad},n:{n,bad}}，n 为单数，bad 为不顺单数。改动单中失败、冲突、rounds 大于 1 或 id 在返工 Set redone 内都算不顺，没改动的正常单不算。两张有预审的单一张不顺、一张没有预审的单不顺时，文字含原文「预审 有 2 单不顺 50% / 没有 1 单 100%」。保留 remote/flow-usage.js 导出的 addTokens(acc,e) 对 usage.input_tokens、output_tokens、cached_input_tokens 的累计，返回 {in,out,cached}。",
+    "hidden": ["tools/exam/hidden/exam-flow.test.js"],
+    "tests": [],
+    "f2p": ["报错分类区分执行者和计费方式", "截断保留未完单和最近八十单", "周报机制分组和不顺比例"],
+    "p2p": ["原有 token 累加口径"]
+  }
+]

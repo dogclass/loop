@@ -7,6 +7,9 @@
 # - 只改了测试不会读的文件（验收文档、排期、界面草稿、发版说明、手机 App 工程）时不跑；手机页外壳 product/mobile/shell/ 测试要读，照跑
 #   （用 paths 加 ! 排除再放回，后写的优先；paths-ignore 不能放回）
 # - Windows 单价是 Linux 的近两倍，只留本机在用的 Node 22；Node 18 只在 Linux（VPS 的组合）上跑
+# - 12-18：12 月 Windows 用了 1646 分钟（$6.59，占 $10 上限的大头），额度被卡、CI 全停。
+#   Windows 不再自动跑：本机部署前跑改到的测试、VPS 跑全量，已经覆盖；要在 GitHub 上验 Windows 时
+#   到 Actions →「检查」→ Run workflow，勾上「也跑 Windows」。
 name: 检查
 on:
   push:
@@ -30,22 +33,26 @@ on:
       - '!product/mobile/**'
       - 'product/mobile/shell/**' # 手机页外壳测试会读，改了要跑
       - '!.github/workflows/mobile.yml'
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: '也跑 Windows（单价约 Linux 两倍，按需手动开）'
+        type: boolean
+        default: false
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   test:
-    # ubuntu + windows 两边都绿才算过（docs/windows-native-plan.md 第 3 节）；Windows 上不适用的测试在测试里跳过并写明原因
+    # 自动跑只有 ubuntu（Node 18 + 22）；手动勾「也跑 Windows」时加 windows + Node 22。Windows 上不适用的测试在测试里跳过并写明原因
     runs-on: ${{ matrix.os }}
     # Windows 跑全量测试比 Linux 慢好几倍（Linux 4–6 分钟），15 分钟不够会被掐掉算「取消」
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 15 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, node: 18 }
-          - { os: ubuntu-latest, node: 22 }
-          - { os: windows-latest, node: 22 }
+        # push / pull_request 没有 inputs，inputs.windows 为空 → 只跑 ubuntu
+        include: ${{ fromJSON(inputs.windows && '[{"os":"ubuntu-latest","node":18},{"os":"ubuntu-latest","node":22},{"os":"windows-latest","node":22}]' || '[{"os":"ubuntu-latest","node":18},{"os":"ubuntu-latest","node":22}]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -629,10 +629,15 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
   const route = sub.split('?')[0];
   if (route === '/flow/runs' && !['GET', 'POST'].includes(req.method)) return json(res, 405, { error: '流程操作需要 POST' });
   let data, signed = false, nodeWeight = false;
-  if (req.method === 'POST' && (route === '/flow/nodes' || route === '/board/ticket' || route === '/board/github' || route === '/board/signals' || route === '/flow/action' || route === '/flow/runs' || route === '/flow/allow' || route === '/flow/feishu-app' || route === '/flow/backup-key' || route === '/flow/chat-auto-switch' || route === '/flow/auto-opt' || route === '/flow/gateway' || route === '/flow/idle-sources' || route === '/flow/learn' || route === '/flow/tools' || route === '/ai/account-remove')) {
+  if (req.method === 'POST' && (route === '/flow/nodes' || route === '/board/ticket' || route === '/board/github' || route === '/board/signals' || route === '/flow/action' || route === '/flow/runs' || route === '/flow/allow' || route === '/flow/feishu-app' || route === '/flow/backup-key' || route === '/flow/chat-auto-switch' || route === '/flow/auto-opt' || route === '/flow/loopdata' || route === '/flow/exam' || route === '/flow/gateway' || route === '/flow/idle-sources' || route === '/flow/learn' || route === '/flow/tools' || route === '/ai/account-remove' || route === '/flow/plugins')) {
     let b;
     try { b = localBody || await readBody(req, 1 << 20); }
-    catch (e) { if (route === '/flow/idle-sources') return json(res, 400, { error: '取活配置格式不对' }); if (route === '/flow/feishu-app') return json(res, 400, { error: '飞书配置格式不对' }); throw e; }
+    catch (e) {
+      if (route === '/flow/plugins') return json(res, 400, { error: '插件设置格式不对' });
+      if (route === '/flow/idle-sources') return json(res, 400, { error: '取活配置格式不对' });
+      if (route === '/flow/feishu-app') return json(res, 400, { error: '飞书配置格式不对' });
+      throw e;
+    }
     if (tun.remote !== remote) return json(res, 409, { error: '隧道已重连，请刷新后重试' });
     if (b.action === 'node-approve') return json(res, 403, { error: '请在本机窗口核对完整派单后允许开跑' });
     if (b.action === 'shot-file') return json(res, 403, { error: '请在电脑上选择视频，检查通过后再补镜头' });

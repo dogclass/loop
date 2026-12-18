@@ -190,7 +190,7 @@ function soloText(s) {
   return lines.join('\n');
 }
 
-module.exports = function usage({ CONF_DIR, freeProviders = () => undefined }) {
+module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gatewayDir, examIds = () => [] }) {
   const DIR = path.join(CONF_DIR, 'flow');
   const FILE = path.join(DIR, 'usage.jsonl');
   const STATE = path.join(DIR, 'usage-state.json');
@@ -282,9 +282,13 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined }) {
   // weeks 周：[{ from, to, label, rows: [{ executor, name, n, ok, failed, other, secs, tok, cost, accounts }], total }]
   async function summary(weeks = 4) {
     weeks = Math.max(1, Math.min(16, Number(weeks) || 4));
-    const all = await readAll();
+    // 重考照常计入成本月账，周报、改派统计和自动选模型只看日常任务。
+    const records = await readAll();
+    const all = records.filter(r => !r.exam);
+    const exams = new Set(examIds());
+    for (const r of records) if (r.exam) exams.add(r.id);
     const gatewayWeeks = new Map(), gatewayRuns = new Set(), gatewayByRun = new Map(), gatewayMonths = new Map();
-    for (const row of usageRows(process.env.VPSC_GATEWAY_DIR || CONF_DIR)) {
+    for (const row of usageRows(gatewayDir || process.env.VPSC_GATEWAY_DIR || CONF_DIR)) {
       const week = weekStart(row.t);
       if (row.runId != null && row.provider) {
         gatewayRuns.add(row.runId);
@@ -294,8 +298,10 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined }) {
         else g.unknown++;
         runMap.set(row.runId, g);
       }
-      if (!gatewayWeeks.has(week)) gatewayWeeks.set(week, gatewayCore.summary());
-      gatewayCore.addRow(gatewayWeeks.get(week), row);
+      if (!exams.has(row.runId)) {
+        if (!gatewayWeeks.has(week)) gatewayWeeks.set(week, gatewayCore.summary());
+        gatewayCore.addRow(gatewayWeeks.get(week), row);
+      }
       // 成本月账也并入网关实付（人民币，按请求发生的月），和周报同一口径
       const mk = month.monthKey(row.t), gm = gatewayMonths.get(mk) || { amount: 0, priced: 0, unknown: 0 };
       if (typeof row.amount === 'number' && Number.isFinite(row.amount) && row.amount >= 0) { gm.amount += row.amount; gm.priced++; } else gm.unknown++;
@@ -400,7 +406,7 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined }) {
       out.push({ spend, ...(gateway ? { gateway } : {}), from, to, label: i === 0 ? '本周' : i === 1 ? '上周' : `${md(from)} 那周`, range: `${md(from)} ~ ${md(to - 1)}`, rows, total, ex });
     }
     for (const w of out) w.text = text(w);
-    const months = month.monthly(all, { prices: subs.prices, names: NAMES, freeProviders: free, gateway: { runs: gatewayByRun, byMonth: gatewayMonths } });
+    const months = month.monthly(records, { prices: subs.prices, names: NAMES, freeProviders: free, gateway: { runs: gatewayByRun, byMonth: gatewayMonths } });
     return {
       weeks: out, months, subs: { currency: subs.currency, total: subs.total, items: subs.items, hint: subs.hint },
       monthText: [...months.map((m) => month.monthText(m, subs)), subs.hint].filter(Boolean).join('\n'),
@@ -448,7 +454,7 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined }) {
     const all = await readAll(), cut = Date.now() - 30 * 864e5;
     const jobs = new Map(), map = new Map();
     for (const r of all) {
-      if (r.t < cut) continue;
+      if (r.exam || r.t < cut) continue;
       const model = r.segs?.at(-1)?.model ?? r.model;
       if (r.kind === 'job' && r.role !== 'review' && model && r.level) jobs.set(r.id, { k: `${r.executor}|${model}|${r.level}`, bad: ['failed', 'conflict'].includes(r.status) || r.rounds > 1 });
       else if (r.kind === 'verdict' && jobs.has(r.id) && r.verdict !== '通过') jobs.get(r.id).bad = true;
@@ -505,7 +511,7 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined }) {
   setTimeout(() => { weekly().catch(() => {}); }, 20e3).unref();
 
   const costOf = r => month.costOf(r, readSubs().prices, r.tok, freeProviders());
-  return { record, costOf, summary, summaryText, addTokens, modelStats, weekly };
+  return { record, costOf, summary, summaryText, addTokens, modelStats, weekly, readAll };
 };
 module.exports.addTokens = addTokens;
 module.exports._t = { weekStart, mechInit, mechAdd, mechText, meInit, meAdd, meText, soloInit, soloAdd, soloFinalize, soloText, groupSpend };

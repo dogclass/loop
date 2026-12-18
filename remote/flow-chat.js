@@ -381,7 +381,9 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       args.push('--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: { flow: bridge } }),
         '--settings', JSON.stringify({ permissions: { deny: [...new Set(deny)] } }), '--allowedTools', 'mcp__flow', 'Read', 'Grep', 'Glob',
         '--append-system-prompt', SYS.replace('用户 VPS 控制台', '用户本机控制台（回环）'));
-    } else args.push('--tools', 'Read,Grep,Glob', '--settings', JSON.stringify({ permissions: { deny: ['Read(/' + CONF_DIR + '/idle-sources.json*)'] } }), '--allowedTools', 'mcp__flow', 'Read', 'Grep', 'Glob', '--append-system-prompt', SYS);
+    } else args.push('--tools', 'Read,Grep,Glob', '--settings', JSON.stringify({ permissions: {
+      deny: ['Read(/' + CONF_DIR + '/idle-sources.json*)', 'Read(/' + CONF_DIR + '/mail-signal.json*)'],
+    } }), '--allowedTools', 'mcp__flow', 'Read', 'Grep', 'Glob', '--append-system-prompt', SYS);
     return { args, env };
   }
 

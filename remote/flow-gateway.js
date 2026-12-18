@@ -22,9 +22,11 @@ function catalog(dir, sensitive, preferred) {
 }
 
 function gatewayPolicy(j, cfg, group, sensitive) {
+  const cap = cfg.gatewayAmount?.[group] ?? null;
+  const requested = j.budget?.amount > 0 ? j.budget.amount : cap;
   return { group, sensitive, mins: Number(j.budget?.mins || cfg.budgetMaxMins || 120),
     long: (j.pick?.level || j.level || group) === levels.at(-1),
-    amountBudget: (j.budget?.amount > 0 ? j.budget.amount : null) ?? cfg.gatewayAmount?.[group] ?? null,
+    amountBudget: j.exam && cap !== null ? Math.min(cap, requested) : requested,
     tokenBudget: j.budget?.tok ?? cfg.gatewayBudgets?.[group] ?? budgets[group] };
 }
 function routeMap(groups, sensitive = false, preferred) {
@@ -296,6 +298,7 @@ function flowGateway({ dir, getCfg, picker, save, log, beat, openProxy, call = r
     if (j.cancelled) throw Error();
   }
   async function fallback(j) {
+    if (j.exam) throw Error('重考指定的网关模型不可用');
     const level = j.model.match(/^vpsc\/group\/(light|mid|heavy)$/)?.[1] || j.pick?.level;
     const legacy = await picker().pick({ ...j, model: '', level }, { role: j.role, legacy: true });
     if (!legacy.model && picker().isSensitive(j.cwd)) throw Error('网关不可用，敏感目录没有可用的付费备用模型');

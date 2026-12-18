@@ -81,7 +81,7 @@ test('手机可操作和可查看的完整清单固定，新增或变更级别�
     'GET /flow/code/context', 'GET /flow/code/envs', 'GET /flow/code/events', 'GET /flow/code/rewind-preview',
     'GET /flow/code/session', 'GET /flow/code/sessions', 'GET /flow/code/view', 'GET /flow/file', 'GET /flow/job',
     'GET /flow/live', 'GET /flow/masters', 'GET /flow/models', 'GET /flow/nodes', 'GET /flow/patrol', 'GET /flow/pipes',
-    'GET /flow/round', 'GET /flow/runs', 'GET /flow/schedules', 'GET /flow/status', 'GET /flow/steps', 'GET /flow/summary',
+    'GET /flow/plugins', 'GET /flow/round', 'GET /flow/runs', 'GET /flow/schedules', 'GET /flow/status', 'GET /flow/steps', 'GET /flow/summary',
     'GET /flow/team', 'GET /flow/templates', 'GET /flow/view', 'HEAD /api/media/file',
     'POST /flow/code/revert#rewind-preview', 'POST /flow/pick-preview',
   ]);

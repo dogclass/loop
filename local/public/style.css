@@ -255,11 +255,31 @@ table.files { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* 设置 */
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); margin: 12px 0; }
 .field input { color: var(--text); }
-#fs-panel { border: 0; min-width: 0; padding: 0; margin: 0; }
+#plugin-panel { min-width: 0; overflow-wrap: anywhere; }
+#plugin-panel .chk { padding: 0; }
+#plugin-panel > div:first-child > .row { margin-top: 0; }
+#plugin-panel > div + div { border-top: 1px solid var(--line); margin-top: 12px; }
+#plugin-panel p { margin: 4px 0 0; }
+#plugin-panel .bad { color: var(--bad-text); }
+#exam-panel { min-width: 0; padding: 0; border: 0; margin: 0; overflow-wrap: anywhere; }
+#exam-panel :is(input[type=time],select) { width: auto; min-width: 0; }
+#exam-panel .chk { padding: 0; }
+#exam-panel .row { flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#exam-panel p, #exam-panel details { margin: 8px 0; }
+#exam-panel summary { cursor: pointer; }
+#exam-last:not(:empty) { margin-top: 10px; }
+#exam-advice:not(:empty), #exam-undo:not(:empty) { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+#exam-advice table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+#exam-advice :is(th,td) { text-align: right; padding: 5px 2px; }
+#exam-advice :is(th,td):first-child { text-align: left; }
+#exam-advice th { font-weight: 500; color: var(--muted); }
+#exam-advice td { border-top: 1px solid var(--line); }
+#exam-status.bad { color: var(--bad-text); }
+#fs-panel, #loopdata-panel { border: 0; min-width: 0; padding: 0; margin: 0; }
 #fs-panel > .row:first-child { margin-top: 0; }
-#fs-panel .chk { padding: 0; white-space: normal; }
+#fs-panel .chk, #loopdata-panel .chk { padding: 0; white-space: normal; }
 #fs-panel > .chk { margin-top: 10px; }
-#fs-panel p { margin: 8px 0; }
+#fs-panel p, #loopdata-panel p { margin: 8px 0; }
 #fs-panel :is(p, #fs-code):empty { display: none; }
 #fs-guide { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); }
 #fs-guide summary { cursor: pointer; font-weight: 600; }

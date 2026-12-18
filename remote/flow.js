@@ -85,7 +85,7 @@ if (require.main === module && process.argv[2] === '--copy-project') {
 }
 
 module.exports = function flow({ HOME, CONF_DIR, localControl = process.env.VPSC_LOCAL_CONTROL === '1', edition = process.env.VPSC_EDITION || 'personal', features = require('./features.js').enabled(edition),
-  getAi, getFeishu, listClaude, usage, boardSecret, phoneSession }, opts = {}) {
+  getAi, getFeishu, listClaude, usage, boardSecret, phoneSession, plugins }, opts = {}) {
   const { capsOf, executorIds, slotsOn } = require('./executor-caps.js');
   const platform = require('./platform/index.js');
   const traces = require('./gateway-trace.js');
@@ -219,7 +219,10 @@ const procCpu = require('./proc-cpu.js');
   const batchMod = require('./flow-batch.js'); // ⑤ 小单合批 + 预审没过自动返工一轮（纯函数，有测试）
   const red = require('./redlines.js');
   const verifyMod = require('./flow-verify.js'); // 验收命令推荐 + 「验收命令本身跑不起来」识别
-  const usageMod = require('./flow-usage.js')({ CONF_DIR, freeProviders: () => cfg.autoModel?.freeProviders });
+  const verifiers = require('./plugins.js').workflow(plugins);
+  const usageMod = require('./flow-usage.js')({ CONF_DIR, freeProviders: () => cfg.autoModel?.freeProviders,
+    examIds: () => jobs.filter(j => j.exam).map(j => j.id),
+    gatewayDir: localControl ? platform.nodeGatewayDir(CONF_DIR) : undefined });
   const suggestMod = require('./flow-suggest.js'); // 队形建议（只建议期）
   const teamMod = require('./flow-team.js');
   const usageFiles = features.usageLocal && require('./codex-usage-files.js'); // 每单家目录里的 Codex 会话记录：删目录前归档，用量统计才看得到
@@ -268,6 +271,18 @@ const procCpu = require('./proc-cpu.js');
   const learn = require('./flow-learn.js')({ DIR, history: (cls, t) => ledger.history(cls, t),
     enabled: () => cfg.autoOpt?.learn !== false && cfg.autoOpt?.ledger !== false, beat: (ok, note) => beatMod.beat('learn', ok, note) });
   const ledger = ledgerMod({ DIR, getCfg: () => cfg, price: usageMod.costOf, observe: learn.observe, beat: (ok, note) => beatMod.beat('ledger', ok, note) });
+  const loopData = require('./loopdata.js')({ CONF_DIR, getCfg: () => cfg, now: nowMs, price: usageMod.costOf,
+    context(j) {
+      const previous = j.ledgerParent && jobs.find(p => p.id === j.ledgerParent);
+      const ticket = j.ticket || previous?.ticket;
+      return { previous, ticket: ticket && board.allTickets().find(t => t.id === ticket) };
+    } });
+  const collectCause = j => loopData.enabled() && !j.exam;
+  // 两个开关互相独立。撤销、补记学习结果等账本修订不算一次新的收尾。
+  function finishJob(j, account) {
+    ledger.job(j, account);
+    loopData.job(j);
+  }
   const rulesMod = require('./flow-rules.js')({ DIR, getCfg: () => cfg, jobs: () => jobs, create, lessons: lessonsMod, now: nowMs,
     beat: (ok, note) => beatMod.beat('rules', ok, note) });
   function noteRework(j, raw, fallback, source, kind) {
@@ -363,6 +378,8 @@ const procCpu = require('./proc-cpu.js');
     // 卡片只在手机真能批时给「批准」按钮，判断和 action approve 的手机规则一致（12-01 实测：没验收命令的单点了只回「请到电脑」）。
     phoneBlock: j => phoneBlockOf(j),
     isFree: (ex, model) => picker.isFree(ex, model), beat: (ok, msg) => beatMod.beat('board-snapshot', ok, msg) });
+  const mail = plugins && features.plugins
+    ? require('./mail-signal.js')({ CONF_DIR, plugins, board, now: nowMs, auto: !opts.noTimers }) : null;
   async function boardRun(j) {
     try { restoreSource(j); await board.onRun(j); } catch {
       if (!j.boardPending) log(j, '看板回写暂未成功，恢复后补写');
@@ -376,12 +393,19 @@ const procCpu = require('./proc-cpu.js');
   const orphan = !nodeOnly && require('./flow-orphan.js');
   try {
     jobs = JSON.parse(fs.readFileSync(JOBS_FILE, 'utf8'));
+    loopData.restore(jobs);
     // 等依赖的队列及其尚未开跑的上游可以重排；已经启动的任务仍按中断恢复。
     const upstream = neededUpstream(jobs);
     for (const j of jobs) {
+      // 重启丢失整批止损监视器，绝不能让排队中的考试单被节点重新领走。
+      if (j.exam && isRemote(j) && !TERMINAL.has(j.status)) {
+        if (['queued', 'awaiting-start', 'awaiting-impact'].includes(j.status)) {
+          j.status = 'cancelled'; j.cancelled = true; j.endedAt = Date.now(); ledger.job(j, j.useAcc || j.account);
+        } else j.cancelRequested = true;
+      }
       if (isRemote(j) || j.status === 'queued' && !j.startedAt && !j.pid && !j.wt && (j.waitFor?.length || upstream.has(j.id))) continue;
       if (j.autoRework?.cascade && !j.endedAt && ['awaiting', 'failed'].includes(j.status)) {
-        j.endedAt = j.upd || Date.now(); ledger.job(j, j.useAcc || j.account);
+        j.endedAt = j.upd || Date.now(); finishJob(j, j.useAcc || j.account);
       }
       const stopping = j.ticket && j.status === 'cancelled' && j.startedAt && !j.endedAt;
       if (!stopping && !['queued', 'preparing', 'running', 'verifying', 'settling'].includes(j.status)) continue;
@@ -390,7 +414,7 @@ const procCpu = require('./proc-cpu.js');
       j.status = stopping ? 'cancelled' : 'failed';
       j.error = stopping ? '任务已取消' : '控制台服务重启，任务中断';
       j.endedAt ||= Date.now();
-      ledger.job(j, j.useAcc || j.account);
+      finishJob(j, j.useAcc || j.account);
       if (j.wt || j.pid) interrupted.push(j); // 只读单也要：执行者可能还在后台跑、烧额度
     }
     // 自动重试派到一半服务停了：新单已经建了就补上单号，没建就复位、重新排队（不然 retried 一直是 pending，永远不再重试、也不报）
@@ -558,7 +582,7 @@ const procCpu = require('./proc-cpu.js');
   const CODE_FILE_RE = /\.(js|mjs|cjs|ts|tsx|jsx|vue|svelte|py|go|rs|java|kt|cs|rb|php|sh)$/i;
   const NO_TEST_MIN = 15; // 改动不到这么多行（改个文案、调个参数）不卡
   function noTests(j) {
-    if (j.lock?.length || !j.hasTests || !j.files || !j.files.length) return '';
+    if (verifiers.effective(j) || !j.hasTests || !j.files || !j.files.length) return '';
     if (j.files.some((f) => TEST_FILE_RE.test(f.path))) return '';
     const code = j.files.filter((f) => CODE_FILE_RE.test(f.path) && f.st !== 'D');
     const lines = code.reduce((s, f) => s + (f.add || 0) + (f.del || 0), 0);
@@ -592,7 +616,8 @@ const procCpu = require('./proc-cpu.js');
     const del = j.files.filter((f) => f.st === 'D');
     if (del.length) why.push(`删除了 ${del.length} 个文件`);
     if (j.files.some((f) => f.bin)) why.push('有二进制文件改动');
-    const locked = verifyMod.lockedFiles(j.lock, j.files);
+    if (j.verifyResult?.verifier && j.verifyResult.code) why.push('验证器未通过：' + j.verifyResult.verifier);
+    const locked = verifiers.lockedFiles(j, j.files);
     if (locked.length) why.push('改了锁定的验收文件：' + locked.join('、'));
     const paths = j.files.flatMap((f) => [f.from, f.path].filter(Boolean));
     for (const [re, label] of RISKY) {
@@ -951,9 +976,10 @@ const procCpu = require('./proc-cpu.js');
     },
     beat: (ok, why) => beatMod.beat('account-pick', ok, why) });
   async function chooseAccount(j, claim = false, switching = false, preferred) {
+    if (j.exam && !capsOf(j.executor).providerCredentials && !picking) throw Error('无法核对订阅额度');
     if (!picking) return { slot: 'default', ranked: [] };
     const wait = j.mode === 'write' && j.pick?.level === 'heavy' && !j.urgent;
-    const r = await accounts.select(j, { claim, wait, preferred, exclude: switching ? j.accTried : [],
+    const r = await accounts.select(j, { claim, wait, preferred, ...(j.exam && { stale: 0 }), exclude: switching ? j.accTried : [],
       fallback: capsOf(j.executor).accounts.homeEnv === 'CODEX_HOME' ? curCodexAcc() : 'default' });
     if (r.fixed && !r.slot) throw new Error(r.reason);
     if (r.slot) {
@@ -1269,7 +1295,7 @@ const procCpu = require('./proc-cpu.js');
     const start = Date.now();
     // 派单会把未提交的工作区也封进起点，不能只按原仓库的 HEAD 复用。
     try {
-      j.verifyBase = await cachedBase([j.cwd, revision, spec.verify, j.lock], async (timeout, started) => {
+      j.verifyBase = await cachedBase([j.cwd, revision, spec.verify, verifiers.effective(j)], async (timeout, started) => {
         // 测试可以写构建产物，也可以动 .git；起点这遍用独立副本。
         const scratch = { ...j, wt: path.join(j.tmp, 'exam-work'), gitCopy: path.join(j.tmp, 'exam.git') };
         const opts = { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE,
@@ -1289,7 +1315,7 @@ const procCpu = require('./proc-cpu.js');
     if (!spec.verify) return null;
     j.status = 'verifying'; log(j, '验收：' + spec.verify);
     const raw = await examCommand(j, spec, j);
-    const res = await verifyMod.judgeRound(j.verifyBase, raw, j.lock,
+    const res = await verifyMod.judgeRound(j.verifyBase, raw, verifiers.effective(j),
       args => examCommand(j, spec, j, args));
     flowView.verified(row, res, privateRun(j).redact, raw);
     j.nodeVerifies.push(res);
@@ -1299,14 +1325,15 @@ const procCpu = require('./proc-cpu.js');
   }
 
   async function verifyRound(j, spec, retry, row) {
-    if (j.redlines || j.lock?.length) {
+    const enabled = verifiers.applicable(j);
+    if (j.redlines || enabled.length) {
       const g = async (...args) => (await snapshotGit(j, args)).stdout;
       const files = row.tree ? row.files : await verifyMod.changed(g, j.base, (j.deps || []).map(d => ':(top,exclude,literal)' + d));
       if (j.redlines) {
         verifyMod.attachRed(j, red.actualFields(j, files), text => log(j, text));
         j.redResults = red.resultRows(j);
       }
-      const failed = verifyMod.lockResult(j.lock, files, j.verifyBase);
+      const failed = await verifiers.check(enabled, j, files, j.wt);
       if (failed) {
         flowView.verified(row, failed, privateRun(j).redact);
         j.verifyResult = failed; j.nodeVerifies.push(failed);
@@ -1330,7 +1357,7 @@ const procCpu = require('./proc-cpu.js');
         throw e;
       }
     }
-    return verifyMod.retryPrompt(spec.verify, j.verifyResult, j.redResults);
+    return verifyMod.retryPrompt(spec.verify, j.verifyResult, j.redResults, collectCause(j));
   }
 
   function roundGit(j) {
@@ -1458,7 +1485,7 @@ const procCpu = require('./proc-cpu.js');
       } catch (e) { log(j, '找旧进程时出错，临时副本先留着不删：' + e.message); keepWt = true; }
       j.pid = 0; j.pidStart = '';
       try {
-        if (j.mode === 'write' && j.base && j.wt && fs.existsSync(j.wt)) {
+        if (!j.exam && j.mode === 'write' && j.base && j.wt && fs.existsSync(j.wt)) {
           j.links = j.links || [];
           if (!j.sha256 || !fs.existsSync(patchFile(j))) receiveLocalPatch(j, await diff(j));
           if (j.files.length) {
@@ -1844,9 +1871,10 @@ const procCpu = require('./proc-cpu.js');
   function createRework(previous, fields, link) {
     const carry = link.fromRound ? previous.id : link.ticket ? fields.carry : previous.status === 'applied' ? '' : previous.id;
     // 上一单验收是代码挂了：返工单同样请执行者修好后留一句「教训：」（2c ①）
+    const lesson = verifyMod.lessonAsk(collectCause(previous));
     const ask = fields.mode === 'write' && fields.verify && fields.verify === previous.verify && verifyMod.lessonAsked(previous.verifyResult) &&
-      typeof fields.prompt === 'string' && !fields.prompt.includes(verifyMod.LESSON_ASK);
-    return create({ ...fields, ...(ask && { prompt: fields.prompt + '\n\n' + verifyMod.LESSON_ASK }), parent: previous.id, carry }, { ...link, previous, step: 'rework' });
+      typeof fields.prompt === 'string' && !fields.prompt.includes(lesson);
+    return create({ ...fields, ...(ask && { prompt: fields.prompt + '\n\n' + lesson }), parent: previous.id, carry }, { ...link, previous, step: 'rework' });
   }
   // 按意见返工：同样的设置新开一单，带上这版改动（没合并的接着改）；原来等批准的那单作废
   // 队伍视图「通讯」：记中间来回的话（验收打回、你 / 主控的打回和返工意见）。派单原文和执行者回复 flow-team 直接取 prompt / answer。
@@ -1915,7 +1943,7 @@ const procCpu = require('./proc-cpu.js');
       (b.autoReworkOf ? '预审没过，带着预审意见返工：' : '返工意见：') + (list ? '\n' + list : '') + (general ? '\n' + (list ? '整体：' : '') + general : ''));
     ledger.struggle(j);
     if (who !== '流程' && !b.autoReworkOf) noteRework(j, general || notes[0]?.text, '按批注返工', n.taint, 'rework');
-    if (j.status === 'awaiting') { j.status = 'rejected'; ledger.job(j, accOf(j)); if (j.ticket) await boardRun(j); }
+    if (j.status === 'awaiting') { j.status = 'rejected'; finishJob(j, accOf(j)); if (j.ticket) await boardRun(j); }
     j.ack = true; log(j, `${who}按 ${notes.length} 条批注${general ? '和整体意见' : ''}让它返工 → 新任务 ${n.id}`);
     save();
     return n;
@@ -1923,6 +1951,7 @@ const procCpu = require('./proc-cpu.js');
   const handoffWait = new WeakMap();
   const handoffConflict = message => Object.assign(Error(message), { status: 409 });
   async function handoffJob(j, b) {
+    if (j.exam) throw Error('重考单不能交棒');
     let status = j.status;
     if (['preparing', 'settling'].includes(status)) throw handoffConflict('正在准备 / 结算，稍等几秒再交棒');
     const live = ['running', 'verifying'].includes(status);
@@ -1989,6 +2018,7 @@ const procCpu = require('./proc-cpu.js');
       const recorded = ledger.struggle(j, 'handoff');
       if (status === 'awaiting') {
         if (!recorded) ledger.job(j, accOf(j));
+        loopData.job(j);
         if (j.ticket) await boardRun(j);
       }
       log(j, '交棒给 ' + nextName + ' → ' + n.id);
@@ -2037,7 +2067,7 @@ const procCpu = require('./proc-cpu.js');
     }
     if (j.impactOf && ['awaiting-start','queued'].includes(was)) void finishImpact(j);
     if (j.redlines && j.mode === 'write') j.risk = red.risk(j);
-    if (['queued', 'awaiting-start', 'awaiting-impact'].includes(was)) { j.endedAt = Date.now(); ledger.job(j, accOf(j)); save(); }
+    if (['queued', 'awaiting-start', 'awaiting-impact'].includes(was)) { j.endedAt = Date.now(); finishJob(j, accOf(j)); save(); }
     if (reportQueued && j.ticket && ['queued', 'awaiting-start', 'awaiting-impact'].includes(was)) return Promise.resolve(closed).then(() => boardRun(j));
     return closed;
   }
@@ -2103,6 +2133,7 @@ const procCpu = require('./proc-cpu.js');
         j.mergedFiles = work.files;
       } catch (e) {
         leaveSettlement(j, 'conflict'); j.error = '补丁合不进去：' + e.message; log(j, j.error);
+        if (j.endedAt || !j.startedAt) loopData.job(j);
         if (j.ticket && (j.endedAt || !j.startedAt)) await boardRun(j);
         return false;
       }
@@ -2110,7 +2141,7 @@ const procCpu = require('./proc-cpu.js');
       leaveSettlement(j, 'applied'); j.appliedAt = Date.now(); j.error = '';
       j.appliedHash = hash; j.mergedHead = mergedHead; j.mergedIndex = mergedIndex;
     } finally { await fsp.rm(tmp, { recursive: true, force: true }); }
-    if (j.endedAt || !j.startedAt) ledger.job(j, accOf(j)); // 人工或流程稍后批准
+    if (j.endedAt || !j.startedAt) finishJob(j, accOf(j)); // 人工或流程稍后批准
     await refreshJobDependencies();
     log(j, `已应用到 ${j.root}（${j.files.length} 个文件，SHA-256 ${hash}）`);
     if (j.ticket && (j.endedAt || !j.startedAt)) await boardRun(j);
@@ -2302,6 +2333,7 @@ const procCpu = require('./proc-cpu.js');
         j.ledgerParent && [s.original, s.source, s.last, s.relay].includes(j.ledgerParent))));
   }
   function triage(j) {
+    if (j.exam) return;
     if (j.role === 'impact' || j.status !== 'failed' || j.cancelled || j.budgetStop || j.pipe || j.role === 'review' || j.reviewOf || cfg.autoRetry === false) return;
     if (j.relayFor || j.reconcatOf || j.shotOf || j.recipe?.templateOnly || failedWithShots(j) || handledByConcat(j)) return;
     if (j.from === 'feishu' || j.triage === 'env' || (j.autoGen || 0) >= 1) return; // 飞书的一条消息只建一张单。
@@ -2385,6 +2417,7 @@ const procCpu = require('./proc-cpu.js');
   function beatProblems() { return beatMod.judge({ patrolEnabled: patrolEnabled(), hasBoardGithub: board.githubEnabled(), hasSignalFeed: board.feedConfigured(), hasBoard: board.active(), feishuConfigured: Boolean(getFeishu?.()?.status().configured), backupSince: backup?.since?.(), startedAt: STARTED, hasOpencode: Boolean(EXEC.opencode.bin()), jobs, scheds, monthly: changelogMod.missing(), chatPick: chatStats && chatStats() }); }
   // ⑩ 每小时：变更日志被删了就重建；上个月的现状说明还没有就生成（1 号那天服务没开，起来后补）
   function monthlyTick() {
+    loopData.maintain();
     try { changelogMod.ensure(jobs); } catch (e) { console.error('变更日志重建出错：' + e.message); }
     try {
       const f = changelogMod.monthly(() => ({ jobs, scheds: scheds.map(schedBrief), executors: executors(), auth: authBad(), beats: beatProblems() }));
@@ -2440,7 +2473,7 @@ const procCpu = require('./proc-cpu.js');
   function cancelBatched(o, who) {
     const m = jobs.find((x) => x.id === o.batchedInto);
     if (m && TERMINAL.has(m.status)) throw new Error(`合批单 ${m.id} 已经结束，到那张单上处理`);
-    o.status = 'cancelled'; o.cancelled = true; ledger.job(o, accOf(o)); log(o, who + '取消了（从合批里去掉）');
+    o.status = 'cancelled'; o.cancelled = true; finishJob(o, accOf(o)); log(o, who + '取消了（从合批里去掉）');
     if (!m) return save();
     if (m.status === 'queued' || m.status === 'awaiting-start') {
       m.batchOf = (m.batchOf || []).filter((id) => id !== o.id);
@@ -2475,7 +2508,7 @@ const procCpu = require('./proc-cpu.js');
     j.cascadeNext = n.id;
     if (j.status === 'awaiting') j.status = 'rejected';
     j.ack = true;
-    ledger.job(j, accOf(j));
+    finishJob(j, accOf(j));
     const sched = j.sched && scheds.find(s => s.id === j.sched && s.lastJob === j.id);
     if (sched) { sched.lastJob = n.id; sched.lastSt = n.status; if (!saveScheds()) log(n, '定时单号保存失败，稍后补存'); }
     log(j, `级联升到 ${n.pick.level} 档接着做 → ${n.id}`);
@@ -2538,7 +2571,7 @@ const procCpu = require('./proc-cpu.js');
     j.status = 'failed'; j.error = why; j.endedAt = Date.now();
     if (j.reconcatOf || j.relayFor || j.shotOf || j.ledgerParent)
       void shotResult(j).catch(e => log(j, '没能更新拼接单，' + sanitizeError(e.message)));
-    log(j, why); ledger.job(j, accOf(j)); save();
+    log(j, why); finishJob(j, accOf(j)); save();
     if (j.ticket) void boardRun(j);
   }
   const draftingImpact = new Set();
@@ -2583,7 +2616,7 @@ const procCpu = require('./proc-cpu.js');
   function makeSpec(j, notes = [], preview = false) {
     if (!preview && j.fixedTarget) verifyFixedTargetJob(j);
     let prompt = taskPrompt(j) + RULES + red.reminders(j) + (j.mode === 'write' ? RULE_COMMIT : '') + persistLine(j);
-    if (j.mode === 'write' && j.role !== 'review') {
+    if (!j.exam && j.mode === 'write' && j.role !== 'review') {
       j.mech = { les: false, ctx: false };
       const cleanOnly = isRemote(j) && !sandboxed(nodes.describe(j.node));
       const lesIds = [], previous = j.parent && jobs.find(p => p.id === j.parent);
@@ -2644,7 +2677,7 @@ const procCpu = require('./proc-cpu.js');
     const copies = chainMod.copies(j, inputs);
     return wire(proto.checkSpec, { v: 1, id: j.id, attempt: j.nodeAttempt || 1, project: j.project || sha256(j.cwd).slice(0, 32),
       subdir: j.subdir || '', mode: j.mode, executor: j.executor, ...(gateway && { gateway }), model: j.model || '', effort: j.effort || '',
-      ...(j.lock?.length && { lock: j.lock }),
+      ...(verifiers.effective(j) && { lock: j.lock }),
       ...(inputs.length && { inputs }),
       ...(j.relayFor && { relayFor: j.relayFor }),
       ...(j.shotOf && !j.recipe && { shotOf: j.shotOf }),
@@ -2653,7 +2686,9 @@ const procCpu = require('./proc-cpu.js');
       ...(j.impact?.approvedAt ? { impactSha256: sha256(j.impact.text) } : {}),
       ...(isRemote(j) && j.useAcc && !target.executors.find(e => e.id === j.executor)?.accounts?.find(a => a.slot === j.useAcc)?.implicit && { accountSlot: j.useAcc }), account: j.account || '', taint: Boolean(j.taint), prompt,
       ...(j.ticket && j.mention == null && nodeBoardTurns(target, j.executor) && { board: { ticket: j.ticket, ...(!j.carryRound && j.parent && { parent: j.parent }) } }),
-      ...(target?.redoPrompt && { retryPrompt: { rules: RULES, remind: red.reminders(j), impact: impactPrompt(j) } }),
+      // 节点只接收返工提示，闭环记录始终由派单方写。
+      ...(target?.redoPrompt && { retryPrompt: { rules: (j.verify && collectCause(j) ? '\n如果上面要求写「教训」，' + verifyMod.ROOT_CAUSE_ASK : '') + RULES,
+        remind: red.reminders(j), impact: impactPrompt(j) } }),
       verify: j.verify || '',
       ...(j.verifySource === 'auto' && { verifySource: 'auto' }),
       retries: isRemote(j) && nextCascadeLevel(j) ? 0 : (j.retries ?? cfg.retries),
@@ -2711,11 +2746,12 @@ const procCpu = require('./proc-cpu.js');
       for (const note of startNotes.get(j) || []) log(j, note);
       const ro = spec.mode === 'read';
       if (usesGateway(j)) await flowGateway.start(j);
-      await recovery.beforeStart(j);
+      if (!j.exam) await recovery.beforeStart(j);
       j.joinOpen = Boolean(j.ticket && j.mention == null);
       try {
         for (;;) {
-          await recovery.runSafe(j, () => runExec(j, ro, spec.timeouts.runMs));
+          if (j.exam) await runExec(j, ro, spec.timeouts.runMs);
+          else await recovery.runSafe(j, () => runExec(j, ro, spec.timeouts.runMs));
           if (!j.joinInbox?.length || j.out?.err) break;
           j.curPrompt = j.joinInbox.map(c => c.text).join('\n\n') + RULES + red.reminders(j) + impactPrompt(j) + persistLine(j);
           j.joinInbox = [];
@@ -2764,6 +2800,7 @@ const procCpu = require('./proc-cpu.js');
   // 命中当单凭据原文（noKeep）、取消、只读单照旧立即删。
   // 半截改动已经存成补丁（result.sha256）的不用再留副本。
   function keepOnFail(j, result) {
+    if (j.exam) return false;
     return Boolean(j.keepCopy || j.tmp && j.mode === 'write' && !j.noKeep && !j.cancelled && (j.round || 0) >= 1 && !result?.sha256);
   }
   async function work(j, pickError) {
@@ -3289,7 +3326,7 @@ const procCpu = require('./proc-cpu.js');
       if (r.failure?.kind === 'budget') j.budgetStop = '到预算';
     } else if (isRemote(j) && r.failure && (j.relayFor || j.shotOf || j.reconcatOf || handledByConcat(j))) j.nodeFailure = r.failure;
     if (isRemote(j) && r.runSlot) j.runSlot = r.runSlot;
-    if (!j.stopReason && !r.runUsage && !j.cancelled && !j.cancelRequested && j.useAcc && isRemote(j) && j.executor === 'codex' && r.status === 'failed' &&
+    if (!j.exam && !j.stopReason && !r.runUsage && !j.cancelled && !j.cancelRequested && j.useAcc && isRemote(j) && j.executor === 'codex' && r.status === 'failed' &&
         await quotaSwitch(j, r.error || '').catch(() => { log(j, '未找到可接手的账号'); return false; })) {
       if (r.patch) { j.carry = j.id; j.sha256 = r.sha256; }
       settlement.delete(j); j.settledAt = Date.now();
@@ -3347,10 +3384,12 @@ const procCpu = require('./proc-cpu.js');
       const failed = r.verifies.findLast(v => v.code);
       if (failed && !r.verifies.at(-1).code) j.lastFailedVerify = privateRun(j).redact(failed.out || '').split(/\r?\n/).slice(0,40).join('\n');
       const last = r.verifies.at(-1);
-      // 只有红线命令时，改回锁定文件的最后一轮没有主命令回执。
-      j.verifyResult = last.locked && !j.verify && !verifyMod.lockedFiles(j.lock, r.files).length ? null : last;
+      // 只有红线命令时，最后一轮恢复通过后不会产生主命令回执。
+      const recovered = last.locked && !verifiers.lockedFiles(j, r.files).length ||
+        last.verifier && !isRemote(j) && !j.verifyResult;
+      j.verifyResult = !j.verify && recovered ? null : last;
     }
-    for (const v of r.verifies) if (v.code && (!nextCascadeLevel(j) || verifyMod.envFail(v))) noteRework(j, privateRun(j).redact(v.out), '验收未通过', undefined, 'verify');
+    if (!j.exam) for (const v of r.verifies) if (v.code && (!nextCascadeLevel(j) || verifyMod.envFail(v))) noteRework(j, privateRun(j).redact(v.out), '验收未通过', undefined, 'verify');
     if (r.rounds && j.mech?.lesIds?.length) lessonsMod.markShown(j.cwd, j.mech.lesIds, j.startedAt);
     // 附上的验收教训管没管用：首轮验收一次就过算一次（首轮是环境类失败就不算）
     if (j.mode === 'write' && j.mech?.lesIds?.length && j.verify && r.verifies.length && (!r.verifies[0].code || lessonWorthy(r.verifies[0]))) {
@@ -3361,6 +3400,12 @@ const procCpu = require('./proc-cpu.js');
     try {
       if (r.handoff && r.checkpoints) receiveRounds(j, r);
       if (r.status === 'cancelled' || j.cancelled || j.cancelRequested) { j.cancelled = true; leaveSettlement(j, 'cancelled'); return; }
+      if (j.exam) {
+        // 补丁只交回独立判分，不生成提交、教训、预审、追单或任何合入机会。
+        if (r.status !== 'ok' || r.midErr) j.error = r.error || r.midErr || '执行失败';
+        leaveSettlement(j, j.error ? 'failed' : 'done');
+        return;
+      }
       if (r.checkpoints) receiveRounds(j, r);
       if (r.status === 'ok') verifyLesson(j, r, r.files?.length ? r.files : j.files || []);
       if (r.error === '起点验收超时') envStop(j, true);
@@ -3377,10 +3422,15 @@ const procCpu = require('./proc-cpu.js');
         leaveSettlement(j, 'done'); log(j, '只读任务完成');
         await event(j, `${nodeRunners[j.executor].name}：${j.title} 做完了（只读）`); return;
       }
+      // 节点已经用原逻辑检查了 lock。其余验证器由控制面针对节点交回的差异运行。
+      if (isRemote(j) && !j.verifyResult?.locked) {
+        const failed = await verifiers.check(verifiers.applicable(j, true), j, r.files, '');
+        if (failed) { j.verifyResult = failed; log(j, failed.out); }
+      }
       j.commitMsg = await commitMsgOf(j);
       if (j.cancelled || j.cancelRequested) { leaveSettlement(j, 'cancelled'); return; }
       if (isRemote(j) && j.verifySource !== 'dispatch') envStop(j);
-      const note = verifyMod.retryPrompt(j.verify, j.verifyResult, j.redResults);
+      const note = verifyMod.retryPrompt(j.verify, j.verifyResult, j.redResults, collectCause(j));
       if (note && nextCascadeLevel(j)) {
         leaveSettlement(j, j.files.length ? 'awaiting' : 'failed');
         j.autoRework = { state: 'pending', at: Date.now(), note, cascade: true };
@@ -3388,6 +3438,7 @@ const procCpu = require('./proc-cpu.js');
         return;
       }
       if (!j.files.length) {
+        if (j.verifyResult?.verifier && j.verifyResult.code) throw Error('验证器未通过：' + j.verifyResult.verifier);
         if (j.redVerify?.length && red.risk(j).length) throw Error(red.risk(j).join('；'));
         leaveSettlement(j, 'done'); log(j, '没有文件改动');
         if (j.from === 'feishu') await event(j, j.title + ' 做完了（没有文件改动）');
@@ -3438,16 +3489,16 @@ const procCpu = require('./proc-cpu.js');
       if (j.reviewOf) { try { await reviewDone(j); } catch (e) { log(j, '预审结论处理失败：' + e.message); } }
       // 结束测量要再查一次额度（agy 约 10 秒）。名额在 finish 的同步部分已让出，先结束这单、接着派下一单，
       // 账本这一行（要用测得的额度变化）等测量回来再记。
-      const measuring = picking && (async () => accounts.finish(j, ['done', 'applied', 'awaiting', 'conflict'].includes(j.status), cfg.autoOpt?.ledger !== false))();
+      const measuring = picking && (async () => accounts.finish(j, !j.exam && ['done', 'applied', 'awaiting', 'conflict'].includes(j.status), cfg.autoOpt?.ledger !== false))();
       for (const q of jobs) if (q.executor === j.executor && q.status === 'queued' && q.held) q.holdUntil = 0;
       j.endedAt = Date.now(); j.upd = Date.now(); j.proc = null; delete j.out; save(); pump();
       const quota = measuring && await measuring.catch(e => { log(j, '额度用量没量成：' + e.message); return null; });
       if (quota && cfg.autoOpt?.ledger !== false) j.ledgerQuota = quota;
       if (!j.recipe?.templateOnly && (!isRemote(j) || r.runUsage) && !usesGateway(j) && ['done', 'applied', 'awaiting', 'conflict'].includes(j.status)) authOk(j.executor, j.runSlot || accOf(j), isRemote(j) && j.node);
       if (j.ledgerParent) j.ledgerBase = jobs.find(p => p.id === j.ledgerParent)?.ledgerTotal || j.ledgerBase;
-      ledger.job(j, accOf(j));
+      finishJob(j, accOf(j));
       if (measuring) save(); // 上面那次存盘早于测量，账本累计（ledgerTotal / ledgerQuota）补存一次
-      await usageMod.record({ kind: 'job', ...flowGateway.usageFields(j), ...ledgerMod.segmentFields(j),
+      await usageMod.record({ kind: 'job', ...(j.exam && { exam: true }), ...flowGateway.usageFields(j), ...ledgerMod.segmentFields(j),
         ...(j.segs?.length && !j.tok && j.ledgerCost != null ? { cost: j.ledgerCost } : {}), id: j.id, executor: j.executor, account: accOf(j), model: j.model || '', level: (j.pick && j.pick.level) || '', auto: Boolean(j.pick && j.pick.auto), status: j.status, from: j.from, rounds: j.round || 0, title: String(j.title || '').slice(0, 40), role: j.role || 'job', verdict: j.verdict || '', ...(j.verifyBaseMs != null && { verifyBaseMs: j.verifyBaseMs }), secs: Math.max(0, Math.round((j.endedAt - (j.startedAt || j.endedAt) - (j.verifyBaseMs || 0)) / 1000)), tok: j.tok || null, ...(j.tok1 ? { tok1: j.tok1 } : {}), files: (j.files || []).length, parent: j.parent || '', ...(j.soloFrom ? { soloFrom: j.soloFrom } : {}), ...(j.mech ? { les: j.mech.les, ctx: j.mech.ctx, pre: Boolean(j.review) } : {}), ...(j.batchOf ? { batch: j.batchOf.length } : {}), ...(j.autoReworkOf ? { arw: j.autoReworkOf } : {}) });
       if (j.ticket) await boardRun(j);
       const pending = j.reviewOf ? jobs.find(t => t.id === j.reviewOf) : j;
@@ -3463,7 +3514,18 @@ const procCpu = require('./proc-cpu.js');
   const gating = new Set();
   const merging = new Set(); // 正在合批的原单，见 batchTick
   async function quotaGate(j, claim = false, preferred) {
-    const r = await chooseAccount(j, claim, false, preferred);
+    let r;
+    try {
+      r = await chooseAccount(j, claim, false, preferred);
+      if (j.exam && !capsOf(j.executor).providerCredentials && (!r.slot || !r.ranked.some(a => a.slot === r.slot && a.fit) || !(r.weekLeft >= 40)))
+        throw Error(r.reason || '订阅额度不足');
+    } catch (e) {
+      if (j.exam && !capsOf(j.executor).providerCredentials) {
+        const why = /40%/.test(e.message) ? '扣除预留后周剩余不足 40%' : '订阅账号或额度复查未通过';
+        j.examSkip = e.examSkip = why + '，跳过这一家';
+      }
+      throw e;
+    }
     if (r.slot) return true;
     if (!r.ranked.some((a) => a.eligible)) throw new Error(r.reason);
     j.holdUntil = r.retryAt || nowMs() + HOLD_MS;
@@ -4270,6 +4332,8 @@ const procCpu = require('./proc-cpu.js');
     }
     nodes.target(j.node, j.project, j.executor, j.subdir, j.recipe?.templateOnly);
     const target = nodes.describe(j.node);
+    if (j.exam && !capsOf(j.executor).providerCredentials && (!picking || !nodeAccounts(j) || !target.accountSlots))
+      throw Object.assign(Error('无法核对节点账号'), { examSkip: '节点无法核对订阅账号额度' });
     if (j.fixedTarget) verifyFixedTargetJob(j, target);
     let preferred;
     if (j.idle) {
@@ -4346,7 +4410,7 @@ const procCpu = require('./proc-cpu.js');
     }
     if (selection.cascade) selection.opt.push('cascade');
     const cleanHintsOnly = remote && !sandboxed(target);
-    const hint = await ledger.hint(selection.pick.cls, cleanHintsOnly ? cleanHint : undefined, row => { if (!j.taint) markHintSource(selection, row); });
+    const hint = !j.exam && await ledger.hint(selection.pick.cls, cleanHintsOnly ? cleanHint : undefined, row => { if (!j.taint) markHintSource(selection, row); });
     if (hint) {
       selection.reworkHint = j.handedFrom ? privateRun(previous).redact(hint) : hint;
       if (cleanHintsOnly) selection.cleanReworkHint = true;
@@ -4494,7 +4558,7 @@ const procCpu = require('./proc-cpu.js');
       verifyOptions = { ...verifyOptions, fixedTarget: { ...verifyOptions.previous.fixedTarget } };
     }
     b = destination(b);
-    const placed = placeJob(b, verifyOptions);
+    const placed = !verifyOptions.exam && placeJob(b, verifyOptions);
     if (placed?.split) {
       const made = [];
       for (const s of placed.split) {
@@ -4515,7 +4579,7 @@ const procCpu = require('./proc-cpu.js');
     for (const id of waitFor) if (typeof id !== 'string' || !jobs.some(j => j.id === id)) throw Error('上游派单不存在');
     // N1 ③ 没填上游、任务说「拼起来 / 合并 / 上一步」：同一文件夹最近一批单自动接成上游，拿它们的输出接着做
     const manualConcat = b.recipe?.id === 'concat' && b.recipe.useInputs === false;
-    const chained = !manualConcat && !waitFor.length && !verifyOptions.previous && !verifyOptions.ticket && !verifyOptions.fixedTarget && !b.pipe && b.node && b.node !== 'vps' &&
+    const chained = !verifyOptions.exam && !manualConcat && !waitFor.length && !verifyOptions.previous && !verifyOptions.ticket && !verifyOptions.fixedTarget && !b.pipe && b.node && b.node !== 'vps' &&
       chainMod.pick(jobs, { node: b.node, project: b.project, prompt: b.prompt, media: nodes.describe(b.node).projects?.find(p => p.id === b.project)?.kind === 'video' }, nowMs());
     if (chained) waitFor.push(...chained.ids);
     // N2 ⑦ 走查：只说「把这几个拼起来」、上一步都是视频 → 用「拼接」模板（原来变成只读 AI 单，反重力不让跑命令，直接失败）
@@ -4577,7 +4641,7 @@ const procCpu = require('./proc-cpu.js');
     if (b.model && !MODEL_RE.test(String(b.model))) throw new Error('模型名不对：' + b.model);
     if (b.effort && !EFFORT_RE.test(String(b.effort))) throw new Error('推理强度不对：' + b.effort);
     let account = !features.accounts ? '' : remote ? String(b.account || '') : localAccount(b, 'auto');
-    if (verifyOptions.step === 'handoff' && features.accounts && !remote && b.account && capsOf(b.executor).accounts.multiSlot)
+    if ((verifyOptions.exam || verifyOptions.step === 'handoff') && features.accounts && !remote && b.account && capsOf(b.executor).accounts.multiSlot)
       account = pickAcc(b.account, capsOf(b.executor).name);
     if (verifyOptions.step === 'handoff' && remote) {
       const allowed = target.projects.find(p => p.id === b.project)?.allowedExecutors;
@@ -4609,6 +4673,7 @@ const procCpu = require('./proc-cpu.js');
       redo: Boolean(previous || b.parent || b.up || b.autoGen || b.autoReworkOf || b.resendOf), cascadeLevel: verifyOptions.cascadeLevel };
     const j = {
       id: verifyOptions.ruleJob || Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      ...(verifyOptions.exam && { exam: true, examBatch: verifyOptions.exam }),
       sourceChecked: true, ...(taint && { taint }), node, ...(remote ? { project: b.project, subdir: b.subdir || '', nodeAttempt: 1, joinOpen: false } : {}),
       title: String(b.title || prompt.split('\n')[0]).slice(0, 60), executor: b.executor, prompt, cwd,
       ...(verifyOptions.ticket ? { ticket: verifyOptions.ticket, ...(verifyOptions.mention == null ?
@@ -4662,6 +4727,9 @@ const procCpu = require('./proc-cpu.js');
       const text = [j.title, prompt, verifyOptions.boardText].filter(Boolean).join('\n');
       Object.assign(j, red.dispatchFields(snapshot, parents.filter(p => p.cwd === cwd), text, j.verify));
       if (mode === 'write' && red.needsImpact(j)) j.status = 'awaiting-impact';
+      // 重考不得绕过项目红线，也不能在批次计量之外另派影响面说明单。
+      if (j.exam && j.status === 'awaiting-impact')
+        throw Object.assign(Error('重考需要影响面确认'), { examSkip: '项目要求额外派单确认影响面，跳过这一家' });
     }
     const replaced = previous || resend;
     const issue = verifyOptions.issueRepo ? verifyOptions : replaced;
@@ -4700,11 +4768,11 @@ const procCpu = require('./proc-cpu.js');
       if (verifyOptions.boardText) j.pendingBoardText = verifyOptions.boardText;
       if (!b.project && verifyOptions.saveVerify) j.pendingSaveVerify = true;
     }
-    const requested = verifyMod.lockPaths(b.lock);
-    const lock = verifyMod.lockPaths([...new Set([...(previous?.lock || []), ...requested])]);
+    const requested = verifiers.paths(b.lock);
+    const lock = verifiers.paths([...new Set([...(previous?.lock || []), ...requested])]);
     if (lock.length) {
       const missing = pendingProject ? '' : remote ? await nodes.missingLock(node, b.project, lock) :
-        await verifyMod.missingLock(lock, async ref => (await sh('/usr/bin/git', ['cat-file', '-e', ref], { cwd, clean: true })).code === 0);
+        await verifiers.missingLock(lock, async ref => (await sh('/usr/bin/git', ['cat-file', '-e', ref], { cwd, clean: true })).code === 0);
       if (missing) throw Error('锁定的验收文件不存在：' + missing);
       j.lock = lock;
       if (pendingProject) j.pendingLock = true;
@@ -4722,7 +4790,8 @@ const procCpu = require('./proc-cpu.js');
     } else {
       Object.assign(j, await selectJobModel(j, routing, catalog, target, previous, verifyOptions.note));
       // §6 敏感目录：建单不看请求体里的 allowCommunitySensitive，且不顶掉 awaiting-impact
-      applySensitiveToolsGate(j, target);
+      if (applySensitiveToolsGate(j, target) && j.exam)
+        throw Object.assign(Error('重考需要敏感目录确认'), { examSkip: '敏感目录需要额外批准插件，跳过这一家' });
       if (j.status !== 'awaiting-start') queueBatch(j);
     }
     if (priceScheduling(j)) log(j, '闲时网关单：按候选家的峰谷价和空位排队，没有峰谷价时使用原闲时窗口');
@@ -4736,7 +4805,7 @@ const procCpu = require('./proc-cpu.js');
     if (replaced?.issueRepo) {
       if (jobs.some(other => other !== previous && idleMod.holdsIssue(other, j.issueRepo, j.issueNumber))) throw Error('该 issue 已有进行中的单');
       if (!j.handedFrom && ['awaiting', 'conflict'].includes(replaced.status)) {
-        replaced.status = 'rejected'; ledger.job(replaced, accOf(replaced));
+        replaced.status = 'rejected'; finishJob(replaced, accOf(replaced));
       }
     }
     // 与新看板运行一起落盘，避免重启后上一份被接手的补丁仍可批准。
@@ -4748,6 +4817,7 @@ const procCpu = require('./proc-cpu.js');
     const supersede = carried?.status === 'awaiting' && j.mode === 'write';
     if (verifyOptions.batchParents) j.batchOf = verifyOptions.batchParents.map(o => o.id);
     if (!j.waitingPick) await prepareNode(j);
+    if (verifyOptions.signal?.aborted) { accounts?.release?.(j); verifyOptions.signal.throwIfAborted(); }
     // 等选模、拿账号期间可能已吊销或移除文件夹。写入任务、交给节点之前最后核对一次。
     if (verifyOptions.phoneCheck) {
       try { verifyOptions.phoneCheck(j); }
@@ -4777,10 +4847,10 @@ const procCpu = require('./proc-cpu.js');
       save(); throw Error('运行记录写入失败');
     }
     // 只建议期：人或 Claude 新派的单（不含流程里的、预审 / 终审 / 返工 / 定时 / 自动生成的）记一句队形建议，和实际派法对比
-    if (role === 'job' && !j.pipe && !j.reviewOf && !j.impactOf && !routing.redo && !j.sched && !j.ticket && !verifyOptions.ruleJob && !verifyOptions.batchParents)
+    if (!j.exam && role === 'job' && !j.pipe && !j.reviewOf && !j.impactOf && !routing.redo && !j.sched && !j.ticket && !verifyOptions.ruleJob && !verifyOptions.batchParents)
       j.sug = (await teamSuggest(j.id, { mode, prompt }, suggestMod.actualOf({ executor: j.executor })))?.team;
     if (supersede) {
-      ledger.job(carried, accOf(carried));
+      finishJob(carried, accOf(carried));
       // 本次派单持有看板写队列。旧运行的回执排在派单之后，重启也会补写。
       void boardRun(carried);
     }
@@ -4946,7 +5016,7 @@ const procCpu = require('./proc-cpu.js');
       ...(nodeTag && { nodeTag }),
       ...(remote ? { node: b.node, project: b.project, subdir: b.subdir || '' } : {}),
       executor: b.executor, prompt, cwd: remote ? (b.project ? 'node:' + b.node + '/' + b.project : String(b.cwd || '')) : pickDir(b.cwd), mode: b.mode === 'write' ? 'write' : 'read',
-      ...(b.lock !== undefined && { lock: verifyMod.lockPaths(b.lock) }),
+      ...(b.lock !== undefined && { lock: verifiers.paths(b.lock) }),
       verify: b.verify === undefined ? undefined : remote && nodes.describe(b.node).requiresApproval ? String(b.verify || '') : String(b.verify || '').trim().slice(0, 500), model: b.model ? String(b.model) : '', effort: b.effort ? String(b.effort) : '',
       level: LEVELS.includes(b.level) ? b.level : '',
       needs_approval: b.needs_approval === undefined ? approveDef : Boolean(b.needs_approval),
@@ -5280,10 +5350,13 @@ const procCpu = require('./proc-cpu.js');
     '/flow/patrol': { run: '手动跑夜间巡检' },
     '/flow/steps': { add: '建外部步骤 / 告知卡' },
     '/flow/feishu-app': { 'feishu-app': '设置飞书应用' },
+    '/flow/plugins': { 'plugin-enable': '启用插件', 'plugin-disable': '停用插件' },
     '/flow/backup-key': { 'backup-key': '设置备份公钥' },
     '/flow/idle-sources': { 'idle-sources': '设置取活仓库' },
     '/flow/learn': { learn: '恢复学习默认档位' },
+    '/flow/exam': { exam: '管理模型重考和选模型建议' },
     '/flow/auto-opt': { 'auto-opt': '设置省额度选项' },
+    '/flow/loopdata': { loopdata: '管理闭环数据' },
     '/flow/chat-auto-switch': { 'chat-auto-switch': '设置额度不足时自动接手' },
     '/flow/gateway': { 'gateway-calibrate': '校准套餐额度', 'gateway-caps': '改网关每单上限' },
     '/flow/allow': { allow: '加 Claude 命令白名单' },
@@ -5391,7 +5464,7 @@ const procCpu = require('./proc-cpu.js');
     // 4c 旧页继续只接受三个动作。手机和飞书各用自己的身份，只有批准时共用风险检查。
     const viaRelay = source === 'relay'; // 别叫 relay：会遮住外层的接力模块，/flow/relay 就永远 404
     if (viaRelay) {
-      if (!(M === 'GET' && ['/flow/summary', '/flow/job', '/board/needs', '/board/ticket', '/board/tickets'].includes(p) || M === 'POST' && p === '/flow/action')) return [403, { error: '请到电脑控制台操作' }];
+      if (!(M === 'GET' && ['/flow/summary', '/flow/job', '/flow/plugins', '/board/needs', '/board/ticket', '/board/tickets'].includes(p) || M === 'POST' && p === '/flow/action')) return [403, { error: '请到电脑控制台操作' }];
     }
     const feature = require('./features.js').routeFeature(p);
     if (feature && !features[feature] || ['/flow/account-rank','/flow/acct-pick'].includes(p) && !picking) return [404, { error: '没有这个功能' }];
@@ -5450,7 +5523,7 @@ const procCpu = require('./proc-cpu.js');
         : (isToolsReq ? { ...b, by: who } : { ...b, by: who, from: claude ? 'claude' : source === 'client' ? 'client' : 'page' });
     }));
     if (M !== 'POST' || !(signedRoute || accountRemove || ACT_NAME[p] || p === '/flow/jobs' || p === '/flow/config' || p === '/flow/tools')) return handle0(p, M, q, body, who, false, source, nodeName);
-    let b = {}; try { b = await body(); } catch (e) { return [e.status === 403 ? 403 : 400, { error: signedRoute || ['/flow/feishu-app', '/flow/idle-sources'].includes(p) ? '窗口请求格式不对' : e.message }]; }
+    let b = {}; try { b = await body(); } catch (e) { return [e.status === 403 ? 403 : 400, { error: signedRoute || ['/flow/feishu-app', '/flow/idle-sources', '/flow/plugins'].includes(p) ? '窗口请求格式不对' : e.message }]; }
     if ((feishu || viaRelay) && p !== '/flow/jobs' && !(p === '/flow/runs' ? b.action === 'continue' : (viaRelay ? ['approve', 'cancel', 'rework'] : ['approve', 'reject']).includes(b.action))) return [403, { error: '请到电脑控制台操作' }];
     if (['impact-approve','impact-rewrite','impact-cancel'].includes(b.action) && (claude || phone)) return [403, { error: '请到电脑控制台操作' }];
     if (claude && b.via === AGY_HOST && (p === '/flow/action' && b.action === 'approve' || p === '/flow/runs' && b.action === 'continue')) return [403, { error: '反重力当主控时不能点批准，请用户到控制台窗口核对改动并点「批准并合并」' }];
@@ -5476,11 +5549,12 @@ const procCpu = require('./proc-cpu.js');
       try { return [200, await getAi().removeAccount(b)]; }
       catch (e) { return [e.status || 500, { error: e.status ? e.message : '账号移除失败，请检查回收站和账号目录' }]; }
     }
-    if (['/flow/auto-opt', '/flow/chat-auto-switch', '/flow/idle-sources', '/flow/learn', '/flow/gateway'].includes(p) && !signedWindow) return [403, { error: '请在控制台窗口修改' }];
+    if (['/flow/auto-opt', '/flow/chat-auto-switch', '/flow/idle-sources', '/flow/learn', '/flow/gateway', '/flow/exam'].includes(p) && !signedWindow) return [403, { error: '请在控制台窗口修改' }];
     if (who !== 'you' && ((p === '/flow/jobs' && b.save_verify) || (p === '/flow/config' && (b.dir !== undefined || b.mcp_approve !== undefined || b.verify_first !== undefined)))) return [403, { error: '请在控制台保存目录的验收设置 / 批准权限' }];
     if (claude && (p === '/flow/pipes' && b.action !== 'run' || p === '/flow/runs' && !['continue', 'stop'].includes(b.action))) return [403, { error: '请在控制台管理流程' }];
     // 凭据请求与带 env 的工具写操作只走专用处理，用户输入和签名都不交给通用审计。
-    if (p === '/flow/idle-sources' || p === '/flow/tools' || (p === '/flow/feishu-app' && b.id === 'test'))
+    if (p === '/flow/idle-sources' || p === '/flow/tools' || (p === '/flow/feishu-app' && b.id === 'test') ||
+        (p === '/flow/plugins' && b.action === 'plugin-mail'))
       return handle0(p, M, q, body, who, signedWindow, source, nodeName);
     const praising = p === '/flow/jobs' && b.action === 'praise';
     const act = praising ? '记住做法' : p === '/flow/jobs' ? '派单' : p === '/flow/config' ? '改工作流设置' : (ACT_NAME[p] || {})[b.action];
@@ -6768,6 +6842,16 @@ const procCpu = require('./proc-cpu.js');
     const mobile = actor === 'feishu' || actor === 'relay' || actor === 'phone';
     try {
       if (localControl && p.startsWith('/flow/backup')) return [501, { error: '本机版不提供：备份' }];
+      if (p === '/flow/plugins') {
+        if (!mail) return [404, { error: '没有这个功能' }];
+        if (M === 'GET') return [200, { list: mail.describe(plugins.list(), isWindow) }];
+        if (M !== 'POST' || !signedWindow) return [403, { error: '请在控制台窗口管理插件' }];
+        const b = await body();
+        if (b.action === 'plugin-mail') return [200, { list: mail.describe(mail.configure(b), true) }];
+        const rows = plugins.setEnabled(b.id, b.version, b.action === 'plugin-enable');
+        if (b.id === mail.id) mail.reset();
+        return [200, { list: mail.describe(rows, true) }];
+      }
       if (p === '/flow/feishu-app') {
         if (M === 'GET' && isWindow) return [200, getFeishu().status()];
         if (M === 'POST' && signedWindow) return [200, await getFeishu().configure(await body())];
@@ -6793,6 +6877,25 @@ const procCpu = require('./proc-cpu.js');
         return [403, { error: '请在控制台窗口设置取活仓库' }];
       }
       if (p === '/flow/learn' && M === 'POST' && signedWindow) return [200, learn.reset((await body()).id)];
+      if (p === '/flow/loopdata') {
+        if (M === 'GET' && isWindow) return [200, loopData.status()];
+        if (M !== 'POST' || !signedWindow) return [403, { error: '请在控制台窗口管理闭环数据' }];
+        const { id } = await body();
+        if (id === 'on' || id === 'off') saveCfg(cfg.verify, { loopData: id === 'on' });
+        else if (id === 'export') {
+          try { return [200, { rows: await loopData.exportRows(), ...loopData.status() }]; }
+          catch { return [500, { error: '闭环数据导出失败，请检查目录权限' }]; }
+        } else if (id === 'delete') {
+          try { loopData.clear(); }
+          catch { return [500, { error: '闭环数据未能全部删除，请检查目录权限并重试' }]; }
+        } else return [400, { error: '闭环数据操作无效' }];
+        return [200, loopData.status()];
+      }
+      if (p === '/flow/exam') {
+        if (M === 'GET' && isWindow) return [200, await exams.view()];
+        if (M === 'POST' && signedWindow) return [200, await exams.act(await body())];
+        return [403, { error: '请在控制台窗口管理重考' }];
+      }
       if (p === '/flow/auto-opt' && M === 'GET') return [200, optionState()];
       if (p === '/flow/auto-opt' && M === 'POST') {
         const { id } = await body();
@@ -7161,10 +7264,20 @@ const procCpu = require('./proc-cpu.js');
       if (p === '/flow/action' && M === 'POST') {
         const b = await body();
         phoneCheck?.();
+        if (jobs.some(j => j.id === b.id && j.exam) && !['cancel', 'node-approve', 'ack'].includes(b.action))
+          return [403, { error: '重考单只用于判分，不合入、返工或重做' }];
         // 「知道了」：先不提醒；之后再报同样的错会重新提醒
         if (b.action === 'node-approve') {
           if (!signedWindow) return [403, { error: '请在本机窗口允许开跑' }];
           const j = find(b.id);
+          // 人可能隔很久才确认。重新查签名绑定的订阅号，不能因等待期间额度有变化而改用别的号。
+          if (j.exam && j.status === 'awaiting-start' && !capsOf(j.executor).providerCredentials) {
+            try { await quotaGate(j); }
+            catch {
+              if (j.status === 'awaiting-start') failBeforeStart(j, j.examSkip);
+              return [409, { error: j.examSkip }];
+            }
+          }
           // 先看状态：不在等开跑的单（已在跑、已结束）不因为原目录对不上被改成失败，交给 nodes.approve 报状态不对
           if (j.fixedTarget && j.status === 'awaiting-start') {
             try { verifyFixedTargetJob(j); }
@@ -7303,7 +7416,7 @@ const procCpu = require('./proc-cpu.js');
           const source = b.note ? externalText(b) : j.review?.id && sourceParent(j.review.id).taint;
           noteRework(j, b.note || lessonsMod.extract(j.review?.summary)[0] || (j.verifyResult?.code && j.verifyResult.out), '用户打回', source, 'reject');
           if (b.note) say(j, 'dm', actor === 'claude' ? 'lead' : 'me', j.executor, '打回：' + String(b.note));
-          j.status = 'rejected'; ledger.job(j, accOf(j)); log(j, who + '拒绝了这次改动');
+          j.status = 'rejected'; finishJob(j, accOf(j)); log(j, who + '拒绝了这次改动');
           await shotResult(j);
           await decided(j, 'reject', actor); save();
           await orphanReviewTick(j);
@@ -7654,7 +7767,7 @@ const procCpu = require('./proc-cpu.js');
           [j.title, j.prompt, j.pendingBoardText].filter(Boolean).join('\n'), j.verify));
         delete j.pendingBoardText;
       }
-      if (j.pendingLock && await nodes.missingLock(j.node, j.project, j.lock)) throw Error('节点缺少锁定的验收文件');
+      if (j.pendingLock && verifiers.effective(j) && await nodes.missingLock(j.node, j.project, j.lock)) throw Error('节点缺少锁定的验收文件');
       if (j.status !== 'queued') return;
       delete j.pendingProject; delete j.pendingLock;
       if (j.waitingPick) { await refreshJobDependencies(); return; }
@@ -7687,12 +7800,15 @@ const procCpu = require('./proc-cpu.js');
     },
     applied: (j, b) => nodeApplied(j, b)
   });
+  const exams = require('./exam-flow.js').connect({ HOME, CONF_DIR, getCfg: () => cfg, saveCfg: changes => saveCfg(cfg.verify, changes),
+    localControl, nodeOnly, nodes, accounts, picker, executors, models, create, cancel: cancelJob, patchFile,
+    jobs: () => jobs, now: nowMs, readUsage: usageMod.readAll, overrides: opts.exam });
   // 节点报来合入结果（单跳改派单原目录对不上、领单时就判失败的也走这里）
   async function nodeApplied(j, b) {
     j.status = b.cancelled ? 'cancelled' : b.ok ? 'applied' : b.conflict ? 'conflict' : 'failed';
     if (b.ok) { j.commit = b.commit || ''; j.appliedHash = j.sha256; j.appliedAt = Date.now(); j.error = ''; }
     else j.error = b.cancelled ? '已取消' : b.error || '节点合入失败';
-    log(j, b.ok ? '已应用到 ' + j.cwd : j.error); ledger.job(j, accOf(j));
+    log(j, b.ok ? '已应用到 ' + j.cwd : j.error); finishJob(j, accOf(j));
     await shotResult(j);
     if (j.ticket) await boardRun(j);
     if (j.sched) schedDone(j);
@@ -7729,7 +7845,7 @@ const procCpu = require('./proc-cpu.js');
         failedBeforeStart = true;
         j.status = 'failed'; j.error = blocked.message; j.endedAt = Date.now();
         delete j.retryAt;
-        log(j, j.error); ledger.job(j, accOf(j));
+        log(j, j.error); finishJob(j, accOf(j));
         if (j.ticket) void boardRun(j);
       }
     }
@@ -7746,6 +7862,9 @@ const procCpu = require('./proc-cpu.js');
   if (jobs.some(j => j.waitFor?.length && j.status === 'queued')) void refreshJobDependencies().then(pump);
   // 启动后：接住重启打断的写单，清扫过期临时副本（之后每天一次）
   if (!opts.noTimers) {
+    const examTick = () => exams.tick().catch(e => console.error('重考检查失败', e.message));
+    setTimeout(examTick, 10000).unref();
+    setInterval(examTick, 60000).unref();
     if (!nodeOnly) setInterval(() => {
       if (cfg.autoRun !== false || localQueue(nowMs()).some(priceScheduling)) pump();
     }, sampleInterval).unref();
@@ -7781,6 +7900,8 @@ const procCpu = require('./proc-cpu.js');
     if (patrol) setInterval(() => { patrol.tick(false).catch((e) => console.error('夜间巡检出错', e)); }, 60e3).unref();
     const onStop = (sig) => {
       try {
+        mail?.stop();
+        exams.stop();
         nodes.flushPresence();
         for (const j of jobs) if (j.proc) { log(j, '控制台服务停止，执行者一起停掉'); kill(j.proc); }
         saveNow();
@@ -7795,7 +7916,7 @@ const procCpu = require('./proc-cpu.js');
     return learn.adjust({ ...b, sensitive: picker.isSensitive(b.cwd) || picker.sensitiveList().some(p => p && b.prompt.includes(p)) });
   }
   return { isPhonePaired: relay?.isPaired, phoneChanged: relay?.changed,
-    handle, nodes, executors, accounts, deepseekKey, generateText, sideChatBtw, learnChat, usage: usageMod, ledger, rules: rulesMod, size, markAuth, authOk, accountInUse, clearAccount, cfg: () => cfg, acpAgents: () => additionalAgents, setChatStats: (fn) => { chatStats = fn; }, setChatInspect: (fn) => { chatInspect = fn; }, setChatCompact: (fn) => { chatCompact = fn; }, setChatDiag: (fn) => { chatDiag = fn; }, setCodeDiag: (fn) => { codeDiag = fn; }, setCodeNeeds: (fn) => { codeNeeds = fn; }, setCodeSched: (x) => { codeSched = x; }, schedCodeDone, setCodeSolo, findSoloJobs, findSoloJob, soloTurnEnded: (ev) => soloMod.onTurnEnded(ev), soloSessionDeleted: (ev) => soloMod.onSessionDeleted(ev?.sessionId, ev?.session), _t: { pump, create, runCheck, fire, scheds: () => scheds, soloMod, joinBoardComment, tick, retryTick, budgetTick, impactTick, idleAutoTick: idleAuto.tick, feishuJob, boxCommand, executorFiles, chooseAccount, quotaGate, quotaSwitch, dependencyMounts, backupTick, monthlyTick, changelogMod, audit, batchTick, reworkTick, orphanReviewTick, reviewDone, nextCascadeLevel, saveNow, pruneBoardSessions, beatCheck, beatProblems, beatMod, assess, patrol, patrolBusy, patrolCheck, jobVerification, nextAt, parseWhen, budgetOf, keepList, recoverInterrupted, sweepWorktrees, keepBlocked, keepOnFail, markStyle, triage, envStop, coolSet, refreshJobDependencies, makeSpec, catalogTick:scheduleCatalog, syncUpstreamNominations, toolsCatalog, toolsNominations, nodeOwn, toolsCheckCache, setToolsCheckCache, jobs: () => jobs, lessons: () => lessonsMod, doctorAction, setLastDoctor: (d) => { lastDoctor = d; } } };
+    handle, nodes, executors, accounts, deepseekKey, generateText, sideChatBtw, learnChat, usage: usageMod, ledger, rules: rulesMod, size, markAuth, authOk, accountInUse, clearAccount, cfg: () => cfg, acpAgents: () => additionalAgents, setChatStats: (fn) => { chatStats = fn; }, setChatInspect: (fn) => { chatInspect = fn; }, setChatCompact: (fn) => { chatCompact = fn; }, setChatDiag: (fn) => { chatDiag = fn; }, setCodeDiag: (fn) => { codeDiag = fn; }, setCodeNeeds: (fn) => { codeNeeds = fn; }, setCodeSched: (x) => { codeSched = x; }, schedCodeDone, setCodeSolo, findSoloJobs, findSoloJob, soloTurnEnded: (ev) => soloMod.onTurnEnded(ev), soloSessionDeleted: (ev) => soloMod.onSessionDeleted(ev?.sessionId, ev?.session), _t: { exams, pump, create, runCheck, fire, scheds: () => scheds, soloMod, joinBoardComment, tick, retryTick, budgetTick, impactTick, idleAutoTick: idleAuto.tick, feishuJob, boxCommand, executorFiles, chooseAccount, quotaGate, quotaSwitch, dependencyMounts, backupTick, monthlyTick, changelogMod, audit, batchTick, reworkTick, orphanReviewTick, reviewDone, nextCascadeLevel, saveNow, pruneBoardSessions, beatCheck, beatProblems, beatMod, assess, patrol, patrolBusy, patrolCheck, jobVerification, nextAt, parseWhen, budgetOf, keepList, recoverInterrupted, sweepWorktrees, keepBlocked, keepOnFail, markStyle, triage, envStop, coolSet, refreshJobDependencies, makeSpec, catalogTick:scheduleCatalog, syncUpstreamNominations, toolsCatalog, toolsNominations, nodeOwn, toolsCheckCache, setToolsCheckCache, jobs: () => jobs, lessons: () => lessonsMod, doctorAction, setLastDoctor: (d) => { lastDoctor = d; } } };
 };
 
 module.exports.publicTarget = publicTarget;

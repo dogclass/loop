@@ -152,13 +152,100 @@ static class Box {
     catch { File.Delete(tmp); if (!File.Exists(path)) throw; }
     return path;
   }
-  static int Inner() {
+  // 单独发布的插件：在 vpsc-runner 身份之上再建一次性 AppContainer。
+  // 不授予互联网或局域网能力。只给本次副本 RX，出网请求交给控制面检查。
+  [StructLayout(LayoutKind.Sequential)]
+  struct STARTUPINFOEX { public STARTUPINFO Info; public IntPtr Attributes; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct SECURITY_CAPABILITIES { public IntPtr Sid, Capabilities; public uint Count, Reserved; }
+  [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+  static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+  [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+  static extern int CreateAppContainerProfile(string name, string display, string description, IntPtr caps, uint count, out IntPtr sid);
+  [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+  static extern int DeleteAppContainerProfile(string name);
+  [DllImport("advapi32.dll")]
+  static extern IntPtr FreeSid(IntPtr sid);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr key, IntPtr value, IntPtr size, IntPtr prev, IntPtr saved);
+  [DllImport("kernel32.dll")]
+  static extern void DeleteProcThreadAttributeList(IntPtr list);
+  [DllImport("kernel32.dll")]
+  static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+  static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags,
+    IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+
+  static string GrantPlugin(string dir, string runner) {
+    string root = Path.GetFullPath(dir);
+    if (!string.Equals(Path.GetDirectoryName(root), AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ||
+        !Path.GetFileName(root).StartsWith(".plugin-", StringComparison.Ordinal) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+      Fail("插件副本目录不对");
+    string name = "Vpsc.Plugin." + Guid.NewGuid().ToString("N");
+    IntPtr sid;
+    if (DeriveAppContainerSidFromAppContainerName(name, out sid) != 0) Fail("无法获取插件隔离身份");
+    try {
+      var acl = Directory.GetAccessControl(root);
+      foreach (var who in new[] { new SecurityIdentifier(runner), new SecurityIdentifier(sid) })
+        acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(who,
+          System.Security.AccessControl.FileSystemRights.ReadAndExecute,
+          System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+          System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+      Directory.SetAccessControl(root, acl);
+    } finally { FreeSid(sid); }
+    return name;
+  }
+
+  static int Plugin(string name, string app, StringBuilder line, STARTUPINFO si, uint timeoutMs) {
+    IntPtr sid;
+    if (CreateAppContainerProfile(name, name, name, IntPtr.Zero, 0, out sid) != 0) return 126;
+    IntPtr size = IntPtr.Zero, list = IntPtr.Zero, caps = IntPtr.Zero;
+    bool initialized = false;
+    try {
+      InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+      if (size == IntPtr.Zero) return 126;
+      list = Marshal.AllocHGlobal(size);
+      initialized = InitializeProcThreadAttributeList(list, 1, 0, ref size);
+      if (!initialized) return 126;
+      int n = Marshal.SizeOf(typeof(SECURITY_CAPABILITIES));
+      caps = Marshal.AllocHGlobal(n);
+      Marshal.StructureToPtr(new SECURITY_CAPABILITIES { Sid = sid }, caps, false);
+      if (!UpdateProcThreadAttribute(list, 0, new IntPtr(0x20009), caps, new IntPtr(n), IntPtr.Zero, IntPtr.Zero)) return 126;
+      si.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+      var ex = new STARTUPINFOEX { Info = si, Attributes = list };
+      PROCESS_INFORMATION pi;
+      // 与 Linux 一致，插件可按相对路径读取包内资源。
+      if (!CreateProcessW(app, line, IntPtr.Zero, IntPtr.Zero, true, 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */,
+          IntPtr.Zero, Path.Combine(Environment.CurrentDirectory, "code"), ref ex, out pi)) return 126;
+      try {
+        // 先在低权限账户内结束插件，再清理该账户下的一次性配置。外层仍有整棵树的硬时限。
+        uint code, wait = WaitForSingleObject(pi.hProcess, timeoutMs);
+        if (wait == 258 /* WAIT_TIMEOUT */) {
+          TerminateProcess(pi.hProcess, 124);
+          WaitForSingleObject(pi.hProcess, 3000);
+          return 124;
+        }
+        if (wait != 0 || !GetExitCodeProcess(pi.hProcess, out code)) return 126;
+        return (int)code;
+      } finally { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    } finally {
+      if (initialized) DeleteProcThreadAttributeList(list);
+      Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(caps);
+      FreeSid(sid);
+      DeleteAppContainerProfile(name);
+    }
+  }
+
+  static int Inner(string plugin = null, uint timeoutMs = 0) {
     string app = Environment.GetEnvironmentVariable("VPSC_BOX_APP"), line = Environment.GetEnvironmentVariable("VPSC_BOX_CMD");
     Environment.SetEnvironmentVariable("VPSC_BOX_APP", null);
     Environment.SetEnvironmentVariable("VPSC_BOX_CMD", null);
     if (string.IsNullOrEmpty(app) || string.IsNullOrEmpty(line)) Fail("缺少要运行的程序");
     var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), dwFlags = 0x101 /* USESTDHANDLES|USESHOWWINDOW */, wShowWindow = 0,
       hStdInput = GetStdHandle(-10), hStdOutput = GetStdHandle(-11), hStdError = GetStdHandle(-12) };
+    if (plugin != null) return Plugin(plugin, app, new StringBuilder(line, line.Length + 1), si, timeoutMs);
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(app, new StringBuilder(line, line.Length + 1), IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, null, ref si, out pi))
       Fail("启动执行者失败 " + Err());
@@ -247,15 +334,20 @@ static class Box {
       watcher.Start();
     }
     if (argv.Length == 1 && argv[0] == "--inner") return Inner();
+    if (argv.Length == 3 && argv[0] == "--inner-plugin") return Inner(argv[1], uint.Parse(argv[2]));
     if (argv.Length == 1 && argv[0] == "agy-read") return Antigravity(false);
     if (argv.Length == 1 && argv[0] == "agy-write") return Antigravity(true);
     string cwd = Environment.CurrentDirectory;
     bool rawCmd = false, ownerJob = false;
+    uint pluginMs = 0;
     var envSet = new List<string>(); int i = 0;
     for (; i < argv.Length && argv[i] != "--"; i++) {
       if (argv[i] == "--cwd") cwd = argv[++i];
       else if (argv[i] == "--env") envSet.Add(argv[++i]);
       else if (argv[i] == "--owner-job") ownerJob = true;
+      else if (argv[i] == "--plugin") {
+        if (!uint.TryParse(argv[++i], out pluginMs) || pluginMs == 0) Fail("插件时限无效");
+      }
       else if (argv[i] == "--cmd") rawCmd = true;
       else Fail("未知助手参数");
     }
@@ -267,6 +359,7 @@ static class Box {
     }
     if (cmd.Length > 32000) Fail("命令行过长");
 
+    if (pluginMs > 0 && (ownerJob || rawCmd || envSet.Count != 0)) Fail("插件隔离参数不对");
     if (ownerJob) return OwnerJob(argv[i], cmd, cwd);
 
     // 密码：设置脚本用 DPAPI（本人账户）加密存放
@@ -323,7 +416,7 @@ static class Box {
       wShowWindow = 0, hStdInput = inR.DangerousGetHandle(), hStdOutput = outW.DangerousGetHandle(), hStdError = errW.DangerousGetHandle() };
     PROCESS_INFORMATION pi;
     // LOGON_WITH_PROFILE=1；CREATE_SUSPENDED=4 | CREATE_UNICODE_ENVIRONMENT=0x400
-    var innerCmd = new StringBuilder(Quote(inner) + " --inner");
+    var innerCmd = new StringBuilder(Quote(inner) + (pluginMs > 0 ? " --inner-plugin " + GrantPlugin(cwd, sid) + " " + pluginMs : " --inner"));
     if (!CreateProcessWithLogonW(User, ".", password, 1, inner, innerCmd, 0x4 | 0x400, envPtr, cwd, ref si, out pi)) Fail("以低权限账户启动失败 " + Err());
 
     IntPtr job = CreateJobObject(IntPtr.Zero, null);

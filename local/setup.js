@@ -338,10 +338,13 @@ module.exports = function setup(ctx) {
       }
     };
     walk(REMOTE_DIR, '');
-    const lines = ['set -e', 'umask 022', 'A="$HOME/vps-console"', 'mkdir -p "$A/web" "$A/setup"'];
+    const dirs = new Set(files.map(f => path.posix.dirname(f)));
+    const lines = ['set -e', 'umask 022', 'A="$HOME/vps-console"', ...[...dirs].map(d => `mkdir -p "$A"/${q(d)}`)];
     for (const f of files) {
-      const body = Buffer.from(remoteFile(f), 'utf8').toString('base64').replace(/.{1,76}/g, '$&\n');
-      lines.push(`base64 -d > "$A/${f}.vpsc-new" <<'__VPSC_EOF__'`, body.trimEnd(), '__VPSC_EOF__', `mv -f "$A/${f}.vpsc-new" "$A/${f}"`);
+      const bytes = f.startsWith('plugins/') ? fs.readFileSync(path.join(REMOTE_DIR, f)) : Buffer.from(remoteFile(f), 'utf8');
+      const body = bytes.toString('base64').replace(/.{1,76}/g, '$&\n');
+      const target = '"$A"/' + q(f);
+      lines.push(`base64 -d > ${target}.vpsc-new <<'__VPSC_EOF__'`, body.trimEnd(), '__VPSC_EOF__', `mv -f ${target}.vpsc-new ${target}`);
     }
     lines.push('chmod 755 "$A"/*.sh "$A"/setup/*.sh "$A/agent.js"', `echo "已上传 ${files.length} 个文件"`);
     return lines.join('\n') + '\n';
@@ -641,7 +644,7 @@ module.exports = function setup(ctx) {
       return send(e instanceof RangeError ? 400 : 500, { error: e.message });
     } finally { if (write) mutating = false; }
   };
-  // 开发自检用：不经服务器直接测密钥备份 / 恢复
-  if (process.env.VPSC_SETUP_SELFTEST === '1') handle._t = { exportKey, adoptKey, keyFp, backupOk, ensureKey };
+  // 开发自检用：不经服务器直接测密钥备份 / 恢复和程序上传脚本
+  if (process.env.VPSC_SETUP_SELFTEST === '1') handle._t = { exportKey, adoptKey, keyFp, backupOk, ensureKey, uploadScript };
   return handle;
 };

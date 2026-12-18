@@ -426,7 +426,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
     const attempt = j.nodeAttempt++;
     if (j.status === 'applying' && j.cancelRequested) { await applied(j, { cancelled: true }); return; }
     if (j.stopReason === 'handoff') { await terminal(j, 'failed', '中途交棒时节点失联，未收到快照'); return; }
-    if (j.cancelRequested) { await terminal(j, 'cancelled', '已取消'); return; }
+    if (j.cancelRequested || j.exam) { await terminal(j, 'cancelled', j.exam ? '重考单失联，不重派' : '已取消'); return; }
     j.nodeLosses = (j.nodeLosses || 0) + 1;
     if (j.nodeLosses >= 3) { await terminal(j, 'failed', '失联次数太多'); save(); return; }
     j.lost = { attempt, at: now(), node: j.node, status: j.status, startHash: j.startHash, answer: j.answer, sid: j.sid, tok: j.tok, segs: j.segs };
@@ -671,8 +671,8 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
         const blocked = dispatchError(j.taint, { ...info, name }, edition);
         if (blocked) throw blocked;
         if (j.useAcc && !info.accountSlots) throw Error('节点版本无法执行指定账号的单');
-        if (j.lock?.length && !info.lockCheck) throw Error('节点版本不支持锁定验收文件');
         const spec = makeSpec(j);
+        if (spec.lock?.length && !info.lockCheck) throw Error('节点版本不支持锁定验收文件');
         const unavailable = info.executors.find(e => e.id === j.executor)?.unavailableSlots;
         if (!spec.recipe?.templateOnly && !spec.gateway && unavailable?.includes(j.useAcc || (j.account !== 'auto' && j.account) || 'default') && !spec.switching?.account)
           throw Error('节点上的指定账号登录过期');

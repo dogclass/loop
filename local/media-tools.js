@@ -13,6 +13,7 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const { pipeline } = require('stream/promises');
+const { verifySignature, toolText: signedText } = require('../remote/release-manifest.js');
 
 const TOOL = 'ffmpeg';
 const PLATFORM = `${process.platform}-${process.arch}`;
@@ -20,9 +21,6 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 const NAMES = ['ffmpeg', 'ffprobe'];
 const MANIFEST_MAX = 64 * 1024;
 const FILE_MAX = 400 * 1024 ** 2;
-
-const signedText = (m) => JSON.stringify(['loop-tool-1', m.tool, m.platform, m.version, m.license || '', m.source || '',
-  (m.files || []).map(f => [f.name, f.gz, f.sha256, f.size, f.gzSize])]);
 
 // 各工具清单里必须有的文件（git 是官方 MinGit 压缩包整包，见 git-tool.js）
 const NEED = { ffmpeg: NAMES.map(n => n + EXE), git: ['MinGit.zip'] };
@@ -35,9 +33,7 @@ function verifyToolManifest(m, pubkey, { tool = TOOL, platform = PLATFORM } = {}
   if (!m || m.v !== 1 || m.tool !== tool || m.platform !== platform || typeof m.version !== 'string' || !/^[\w.-]{1,40}$/.test(m.version)
     || !Array.isArray(m.files) || !m.files.length || !m.files.every(fileOk)) throw new Error(label + '清单格式不对');
   for (const n of NEED[tool] || []) if (!m.files.some(f => f.name === n)) throw new Error(label + '清单缺 ' + n.replace(/.exe$/, ''));
-  let ok = false;
-  try { ok = typeof m.sig === 'string' && crypto.verify(null, Buffer.from(signedText(m)), crypto.createPublicKey(pubkey), Buffer.from(m.sig, 'base64')); } catch { ok = false; }
-  if (!ok) throw new Error(label + '清单签名不对，没有下载');
+  if (!verifySignature('tool', m, pubkey)) throw new Error(label + '清单签名不对，没有下载');
   return m;
 }
 

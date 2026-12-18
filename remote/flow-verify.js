@@ -181,13 +181,16 @@ async function runRed(results, run, allowed) {
 const ENV_NOTE = '\n验收环境能跑全部测试（包括要开嵌套沙箱的）。你这边跑不了某条测试不代表它是环境问题：按上面的报错原文找原因去修，不要为了过验收去改原有测试，也不要停下来要授权。';
 // 验收教训（排期 2c）：主验收是代码挂了（不是环境、超时）才请执行者修好后留一句教训，交给轻量模型核对改写后进踩坑清单。
 const LESSON_ASK = '修好后，在回复末尾单独写一行「教训：根因是……；以后……」（一句话：坏在哪、以后怎么避免，只写这次真改过的地方）。';
+const ROOT_CAUSES = ['env', 'logic', 'spec', 'test', 'dep', 'config', 'perf', 'security', 'ui', 'other', 'unknown'];
+const ROOT_CAUSE_ASK = '再单独写一行「根因类别：<英文词>」，只选一个：' + ROOT_CAUSES.join('、') + '。';
+const lessonAsk = collect => LESSON_ASK + (collect ? '\n' + ROOT_CAUSE_ASK : '');
 const lessonAsked = main => Boolean(main?.code) && !main.locked && !main.timeout && !main.timedOut && !envFail(main);
 // 从执行者回复里取最后一行「教训：……」；没写回空串
 function lessonLine(answer) {
   const m = [...String(answer || '').matchAll(/^[ \t>*_-]*(?:\*\*)?教训(?:\*\*)?[：:][ \t]*(.+?)[ \t]*\r?$/gm)];
   return m.length ? m.at(-1)[1].replace(/\*\*$/, '').trim().slice(0, 300) : '';
 }
-function retryPrompt(cmd, main, redResults = []) {
+function retryPrompt(cmd, main, redResults = [], collect = false) {
   if (main?.locked) return main.out;
   const { fixPrompt } = require('./node-proto.js');
   const reasons = [];
@@ -199,7 +202,7 @@ function retryPrompt(cmd, main, redResults = []) {
     if (row.code != null && row.code !== 0)
       reasons.push('红线验收「' + row.rule + '」：' + fixPrompt(row.cmd, row.code, row.out));
   }
-  if (reasons.length && lessonAsked(main)) reasons.push(LESSON_ASK);
+  if (reasons.length && lessonAsked(main)) reasons.push(lessonAsk(collect));
   return reasons.join('\n\n');
 }
 function attachRed(j, { redlines, redVerify, added }, log) {
@@ -509,4 +512,4 @@ async function renameCheck(git, base, work, exclude = []) {
   if (fresh.length) lines.push('这些文件在原来的文件里找不到同样的内容（新建的或改过内容）：' + names(fresh));
   return { code: 1, out: lines.join('\n'), at: Date.now() };
 }
-module.exports = { RENAME_CHECK, isBuiltin, renameCheck, TEST_FILE_RE, baseResult, baseCache, lockArgs, judgeRound, verifyLog, examRisks, suggest, commonEntry, hintText, lockPaths, missingLock, lockedFiles, lockResult, envFail, passed, changed, runRed, retryPrompt, attachRed, LESSON_ASK, lessonAsked, lessonLine };
+module.exports = { RENAME_CHECK, isBuiltin, renameCheck, TEST_FILE_RE, baseResult, baseCache, lockArgs, judgeRound, verifyLog, examRisks, suggest, commonEntry, hintText, lockPaths, missingLock, lockedFiles, lockResult, envFail, passed, changed, runRed, retryPrompt, attachRed, LESSON_ASK, ROOT_CAUSES, ROOT_CAUSE_ASK, lessonAsk, lessonAsked, lessonLine, baseFields };

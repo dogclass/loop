@@ -3,6 +3,7 @@
 // 全是估算（订阅账号实际不按 token 扣钱），不去各家后台抓账单。查不到价的模型记「未知」，绝不当 0。
 const { claudeCost } = require('./ai.js');
 const { isFreeModel } = require('./flow-model.js');
+const { capsOf } = require('./executor-caps.js');
 
 const TZ = 8 * 3600e3;
 const HINT = '订阅费还没填：在 VPS 的 ~/.config/vpsc/flow/subs.json 写 {"currency":"¥","subs":{"Codex 团队版":200}}'
@@ -119,7 +120,7 @@ function monthly(all, { now = Date.now(), months = 3, prices = {}, names = {}, f
   for (let i = 0; i < months; i++) {
     const key = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1)).toISOString().slice(0, 7);
     const recs = all.filter((r) => (r.kind === 'job' || r.kind === 'chat') && monthKey(r.t) === key);
-    if (!recs.length) continue;
+    if (!recs.length && !gwMonth.has(key)) continue;
     const by = new Map(), priced = []; // priced：按价目估美元的记录（网关单换成回退前那段，没有就不估）
     let jobs = 0, chats = 0, jobUsd = 0, jobCny = 0, jobPriced = 0, jobUnknown = 0, jobTok = 0, reTok = 0, reUsd = 0, reN = 0, split = 0;
     const row = (r, part) => {
@@ -128,10 +129,13 @@ function monthly(all, { now = Date.now(), months = 3, prices = {}, names = {}, f
       return by.get(id);
     };
     for (const r of recs) {
+      if (r.exam && !capsOf(r.executor).providerCredentials) continue;
       const last = r.segs?.at(-1)?.model ?? r.model;
       const gw = r.kind === 'job' ? gwRuns.get(r.id) : undefined;
       const fr = !gw ? r : r.legacyTok ? legacyOf(r) : null;
       if (fr) priced.push(fr);
+      // 考试只计入本月总花费，不改变普通模型行、派单数、单均成本和返工率。
+      if (r.exam) continue;
       for (const part of modelRows(r)) {
         const x = row(r, part);
         if (!gw) x.recs.push(part);

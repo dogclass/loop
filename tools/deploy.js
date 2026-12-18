@@ -99,7 +99,7 @@ const gitOut = (...a) => execFileSync('git', ['-C', ROOT, ...a], { encoding: 'ut
 const DEPLOYED = path.join(ROOT, '.state', 'deployed.json');
 const FULL_LOCAL = process.argv.includes('--full');
 
-const FILES = ['abort-timeout.js', 'features.js', 'actions.js', 'diagnostics-report.js', 'executor-caps.js', 'code-session.js', 'code-driver.js', 'code-view.js', 'code-base.js', 'code-fork.js', 'code-perm-mcp.js', 'code-codex.js', 'tools.js', 'tools-toml.js', 'tools-catalog.js', 'tools-catalog.json', 'tools-catalog-data.json', 'tools-directory.js', 'tools-policy.json', 'tools-policy.js', 'tools-overrides.js', 'tools-own.js', 'tools-nominate.js', 'tools-refresh/policy-doc.js', 'tools-icons.js', 'tools-control.js', 'tools-taxonomy.js', 'tools-score.js', 'tools-quarantine.js', 'tools-switch.js', 'tools-refresh/collect.js', 'tools-refresh/discover.js', 'tools-refresh/generate.js', 'tools-refresh/network.js', 'tools-refresh/run.js', 'tools-refresh/scan.js', 'tools-refresh/seeds.json', 'tools-refresh/vet.js', 'tools-refresh/wheel.js', 'acp-client.js', 'acp-policy.js', 'flow-chat-agy.js', 'text-model.js', 'tmux-idle.js', 'platform/account-cli.js', 'platform/account-procs.js', 'board.js', 'board-store.js', 'board-github.js', 'cloud-account.js', 'phone-relay.js', 'phone-push.js', 'gateway.js', 'gateway-core.js', 'gateway-trace.js', 'gateway-plan.js', 'node-gateway.js', 'gateway-sync.js', 'flow-gateway.js', 'run-slots.js', 'platform/run-sampler.js', 'agent.js', 'ws-client.js', 'feishu-frame.js', 'feishu-app.js', 'backup.js', 'window-proof.js', 'ai.js', 'ai-balance.js', 'opencode-auth.js', 'codex-usage-files.js', 'account-dedupe.js', 'account-reap.js', 'codex-mcp.js', 'flow.js', 'sandbox.js', 'flow-acct.js', 'flow-acct-cost.js', 'flow-mcp.js', 'flow-output-store.js', 'flow-outline.js', 'flow-job-file.js', 'flow-solo.js', 'flow-hook.js', 'flow-chat.js', 'flow-chat-pick.js', 'flow-allow.js', 'flow-pipe.js', 'flow-model.js', 'flow-preview.js', 'flow-team.js', 'flow-suggest.js', 'flow-size.js', 'flow-usage.js', 'flow-ledger.js', 'flow-rules.js', 'node-presence.js', 'reldate.js', 'file-update.js', 'flow-idle-auto.js', 'flow-learn.js', 'flow-classify.js', 'flow-private-output.js', 'flow-recovery.js', 'node-protection.js', 'free-health.js', 'agy-progress.js', 'agy-readonly.js', 'exec-act.js', 'proc-cpu.js', 'flow-batch.js', 'flow-place.js', 'flow-chain.js', 'flow-pace.js', 'flow-changelog.js', 'flow-relay.js', 'flow-context.js', 'flow-verify.js', 'redlines.js', 'flow-beat.js', 'flow-patrol.js', 'flow-steps.js', 'flow-month.js', 'flow-orphan.js', 'flow-nodes.js', 'node-proto.js', 'flow-view.js', 'flow-file.js', 'node-code.js', 'node-code-reference.json', 'node-output.js', 'platform/linux.js', 'platform/win32.js', 'platform/private-file.ps1', 'platform/ps-host.js', 'platform/ps-host.ps1', 'platform/proc-cpu.ps1', 'platform/account-lockers.ps1', 'platform/agy-credential.ps1', 'platform/job-power.ps1', 'platform/node-logon.ps1', 'platform/node-activity.ps1', 'platform/worker-update.js', 'platform/worker-ssh.js', 'platform/ssh-env.js', 'platform/index.js', 'platform/paths.js', 'jsonfile.js', 'time.js', 'push.js', 'quota-watch.js', 'claude-quota.js', 'flow-lessons.js', 'brief.js', 'sync.js', 'sync-conf.js', 'gate.js', 'notify.js', 'notify-hook.js', 'hooks.js', 'shadow.js', 'shadow-hook.js', 'vpsc-notify.js', 'vpsc-render.js', 'sessions.js', 'workbench.js', 'ops.js', 'claude-wb.sh', 'term.sh', 'desktop.sh', 'rotate-fec.sh', 'install.sh', 'harden.sh'];
+const FILES = ['plugins.js', 'plugin-manifest.js', 'plugin-sandbox.js', 'plugin-channel.js', 'mail-signal.js', 'release-manifest.js', 'plugins/loop.test-lock/plugin.json', 'plugins/loop.test-lock/index.js', 'abort-timeout.js', 'features.js', 'actions.js', 'diagnostics-report.js', 'executor-caps.js', 'code-session.js', 'code-driver.js', 'code-view.js', 'code-base.js', 'code-fork.js', 'code-perm-mcp.js', 'code-codex.js', 'tools.js', 'tools-toml.js', 'tools-catalog.js', 'tools-catalog.json', 'tools-catalog-data.json', 'tools-directory.js', 'tools-policy.json', 'tools-policy.js', 'tools-overrides.js', 'tools-own.js', 'tools-nominate.js', 'tools-refresh/policy-doc.js', 'tools-icons.js', 'tools-control.js', 'tools-taxonomy.js', 'tools-score.js', 'tools-quarantine.js', 'tools-switch.js', 'tools-refresh/collect.js', 'tools-refresh/discover.js', 'tools-refresh/generate.js', 'tools-refresh/network.js', 'tools-refresh/run.js', 'tools-refresh/scan.js', 'tools-refresh/seeds.json', 'tools-refresh/vet.js', 'tools-refresh/wheel.js', 'acp-client.js', 'acp-policy.js', 'flow-chat-agy.js', 'text-model.js', 'tmux-idle.js', 'platform/account-cli.js', 'platform/account-procs.js', 'board.js', 'board-store.js', 'board-github.js', 'cloud-account.js', 'phone-relay.js', 'phone-push.js', 'gateway.js', 'gateway-core.js', 'gateway-trace.js', 'gateway-plan.js', 'node-gateway.js', 'gateway-sync.js', 'flow-gateway.js', 'run-slots.js', 'platform/run-sampler.js', 'agent.js', 'ws-client.js', 'feishu-frame.js', 'feishu-app.js', 'backup.js', 'window-proof.js', 'ai.js', 'ai-balance.js', 'opencode-auth.js', 'codex-usage-files.js', 'account-dedupe.js', 'account-reap.js', 'codex-mcp.js', 'flow.js', 'sandbox.js', 'flow-acct.js', 'flow-acct-cost.js', 'flow-mcp.js', 'flow-output-store.js', 'flow-outline.js', 'flow-job-file.js', 'flow-solo.js', 'flow-hook.js', 'flow-chat.js', 'flow-chat-pick.js', 'flow-allow.js', 'flow-pipe.js', 'flow-model.js', 'flow-preview.js', 'flow-team.js', 'flow-suggest.js', 'flow-size.js', 'flow-usage.js', 'flow-ledger.js', 'loopdata.js', 'flow-rules.js', 'node-presence.js', 'reldate.js', 'file-update.js', 'flow-idle-auto.js', 'flow-learn.js', 'flow-classify.js', 'flow-private-output.js', 'flow-recovery.js', 'node-protection.js', 'free-health.js', 'agy-progress.js', 'agy-readonly.js', 'exec-act.js', 'proc-cpu.js', 'flow-batch.js', 'flow-place.js', 'flow-chain.js', 'flow-pace.js', 'flow-changelog.js', 'flow-relay.js', 'flow-context.js', 'flow-verify.js', 'redlines.js', 'flow-beat.js', 'flow-patrol.js', 'flow-steps.js', 'flow-month.js', 'flow-orphan.js', 'flow-nodes.js', 'node-proto.js', 'flow-view.js', 'flow-file.js', 'node-code.js', 'node-code-reference.json', 'node-output.js', 'platform/linux.js', 'platform/win32.js', 'platform/private-file.ps1', 'platform/ps-host.js', 'platform/ps-host.ps1', 'platform/proc-cpu.ps1', 'platform/account-lockers.ps1', 'platform/agy-credential.ps1', 'platform/job-power.ps1', 'platform/node-logon.ps1', 'platform/node-activity.ps1', 'platform/worker-update.js', 'platform/worker-ssh.js', 'platform/ssh-env.js', 'platform/index.js', 'platform/paths.js', 'jsonfile.js', 'time.js', 'push.js', 'quota-watch.js', 'claude-quota.js', 'flow-lessons.js', 'brief.js', 'sync.js', 'sync-conf.js', 'gate.js', 'notify.js', 'notify-hook.js', 'hooks.js', 'shadow.js', 'shadow-hook.js', 'vpsc-notify.js', 'vpsc-render.js', 'sessions.js', 'workbench.js', 'ops.js', 'claude-wb.sh', 'term.sh', 'desktop.sh', 'rotate-fec.sh', 'install.sh', 'harden.sh', 'exam.js', 'exam-advice.js', 'exam-budget.js', 'exam-room.js', 'exam-flow.js'];
 const WEB = ['web/viewer.html', 'web/wb-bar.js'];
 const ALL = [...FILES, ...WEB];
 
@@ -128,10 +128,13 @@ if (process.argv.includes('--rollback')) { sshScript(ROLLBACK); console.log('\n�
 
 // ---------------------------------------------------------------- 1. 本机检查
 console.log('== 本机检查');
+// 内置插件只签打包副本。--check 仍检查源文件，不依赖发行私钥。
+let pluginStage;
+const uploadFile = f => path.join(pluginStage && (f.startsWith('plugins/') || f === 'plugin-release.json') ? pluginStage : REMOTE, f);
 // 和远端一致：只有 .sh / .js / .html 远端会去掉 \r，其他（如 Windows 专用的 .ps1，本来就是 CRLF）按原字节核对
 const lf = (f) => /\.(sh|js|html)$/.test(f)
-  ? fs.readFileSync(path.join(REMOTE, f), 'utf8').replace(/\r\n/g, '\n')
-  : fs.readFileSync(path.join(REMOTE, f));
+  ? fs.readFileSync(uploadFile(f), 'utf8').replace(/\r\n/g, '\n')
+  : fs.readFileSync(uploadFile(f));
 for (const f of ALL) if (!fs.existsSync(path.join(REMOTE, f))) fail('上传清单里的文件不存在：remote/' + f);
 for (const f of ALL.filter((x) => x.endsWith('.js'))) {
   const r = spawnSync(process.execPath, ['--check', path.join(REMOTE, f)], { encoding: 'utf8' });
@@ -262,6 +265,13 @@ if (vpsJob) {
   const r = spawnSync(process.execPath, [path.join(__dirname, 'ledger.js'), 'status'], { encoding: 'utf8', timeout: 20e3 });
   if (r.status === 0 && r.stdout.trim()) console.log(r.stdout.trim());
 }
+if (!process.argv.includes('--check')) {
+  const { stageBuiltins, releaseKeys } = require('./publish-plugin.js');
+  pluginStage = path.join(ROOT, 'dist', 'vps-plugins');
+  stageBuiltins(pluginStage, fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf8').trim(), releaseKeys());
+  FILES.push('plugin-release.json');
+  ALL.push('plugin-release.json');
+}
 // sha256 按 LF 换行算（远端会先去掉 \r 再核对）
 const sums = ALL.map((f) => `${crypto.createHash('sha256').update(lf(f)).digest('hex')}  ${f}`).join('\n') + '\n';
 if (process.argv.includes('--check')) { console.log('本机检查通过（--check：没有上传）'); process.exit(0); }
@@ -285,9 +295,9 @@ console.log('== 上传到', target, '~/vps-console.incoming');
 // 清单里带子目录的（platform/x.js）按目录分批传、保留目录结构；远端切换时按相对路径落到 ~/vps-console/ 下
 const SUBDIRS = [...new Set(FILES.filter((f) => f.includes('/')).map((f) => path.posix.dirname(f)))];
 ssh('rm -rf ~/vps-console.incoming && mkdir -p ~/vps-console.incoming/web' + SUBDIRS.map((d) => ' ~/vps-console.incoming/' + d).join(''));
-run(SCP_BIN, [...common, '-P', PORT, ...FILES.filter((f) => !f.includes('/')).map((f) => path.join(REMOTE, f)), `${target}:vps-console.incoming/`]);
-for (const d of SUBDIRS) run(SCP_BIN, [...common, '-P', PORT, ...FILES.filter((f) => path.posix.dirname(f) === d).map((f) => path.join(REMOTE, f)), `${target}:vps-console.incoming/${d}/`]);
-run(SCP_BIN, [...common, '-P', PORT, ...WEB.map((f) => path.join(REMOTE, f)), `${target}:vps-console.incoming/web/`]);
+run(SCP_BIN, [...common, '-P', PORT, ...FILES.filter((f) => !f.includes('/')).map(uploadFile), `${target}:vps-console.incoming/`]);
+for (const d of SUBDIRS) run(SCP_BIN, [...common, '-P', PORT, ...FILES.filter((f) => path.posix.dirname(f) === d).map(uploadFile), `${target}:vps-console.incoming/${d}/`]);
+run(SCP_BIN, [...common, '-P', PORT, ...WEB.map(uploadFile), `${target}:vps-console.incoming/web/`]);
 
 // ---------------------------------------------------------------- 3 + 4. 远端核对、备份、切换
 console.log('== 核对并切换');

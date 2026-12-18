@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "kind": "plugin",
+  "id": "loop.test-lock",
+  "name": "验收测试锁",
+  "version": "1.0.0",
+  "type": "verifier",
+  "entry": "index.js",
+  "runtime": "builtin",
+  "files": [{ "path": "index.js", "sha256": "debae210a27d5f1de23f7e848022acaab666325919abbe34078d8b8e00ce4169", "size": 540 }],
+  "permissions": { "net": [], "fs": "none", "secrets": [] },
+  "minApp": "1.2.33",
+  "platforms": ["win32", "linux"]
+}

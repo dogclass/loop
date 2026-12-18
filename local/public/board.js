@@ -71,7 +71,9 @@ function bdSignalDetail(t) {
   const w = s.watch;
   const watch = w ? '<p class="bd-watch">修复验证 ' + bdWatchBadge(w) + ' ' + esc(bdWatchText(w)) +
     (w.state === 'waiting' && bdCan('POST', '/board/ticket') ? ' ' + bdButton('signal-live', '已发版') : '') + '</p>' : '';
-  return previous + watch + '<p class="bd-copy">' + esc(s.summary) + '</p>' +
+  const mail = s.source === 'mail' && s.kind === 'mail' && !s.feed
+    ? '<p class="small">邮件来自外部，标题和摘要仅供参考。派单前，请在需求单描述里写明任务。</p>' : '';
+  return previous + watch + mail + '<p class="bd-copy">' + esc(s.summary) + '</p>' +
     (metrics ? '<table><thead><tr><th>指标</th><th>数值</th></tr></thead><tbody>' + metrics + '</tbody></table>' : '') +
     (refs ? '<h3>去哪儿看详情</h3><ul>' + refs + '</ul>' : '') +
     '<details><summary>需求单描述</summary><div class="bd-copy">' + esc(t.description) + '</div></details>';

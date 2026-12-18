@@ -1,4 +1,5 @@
 'use strict';
+const { capsOf } = require('./executor-caps.js');
 const { AUTH_RE } = require('./flow-classify.js');
 const { rank } = require('./flow-acct.js');
 const { readJson, writeJson } = require('./jsonfile.js');
@@ -100,7 +101,7 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
       if (dup[a.slot] && list.some((b) => b.slot === dup[a.slot])) return { slot: a.slot, disabled: '和 ' + dup[a.slot] + ' 是同一个号（重复添加）' };
       const disabled = a.loggedIn === false && !(pinned && j.executor === 'claude') ? '账号没登录' : '';
       // 有 5 分钟内的读数就直接挑（后台重查）；读数旧时 cached 为真，下面按读数时刻判断这单能不能干净地量用量
-      return { slot: a.slot, disabled, ...(!disabled && await read(j, a.slot, claim, stale)) };
+      return { slot: a.slot, disabled, ...(!disabled && await read(j, a.slot, claim || !!j.exam, stale)) };
     }));
     step?.('预留额度');
     // 查询可以并发；从读取预留到登记新单之间没有 await。
@@ -113,14 +114,20 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
       r.until = saved?.until;
       r.bad ||= saved?.bad;
       r.reserved = { five: 0, week: 0 };
-      for (const x of active.values()) if (!x.released && x.scope === scope && x.tool === j.executor && x.slot === r.slot) {
+      // 本机窗口允许开跑时会复查已经预留的考试单，只扣其他单的预留。
+      for (const [job, x] of active) if (!(j.exam && job === j) && !x.released && x.scope === scope && x.tool === j.executor && x.slot === r.slot) {
         r.reserved.five += x.cost.five; r.reserved.week += x.cost.week;
+      }
+      // 考试只用空闲订阅额度。先过滤再排名，首选号不足时仍可选到另一合格号。
+      if (j.exam && !capsOf(j.executor).providerCredentials && !r.disabled) {
+        if (r.bad || !Number.isFinite(r.week?.left)) r.disabled = '查不到有效周额度';
+        else if (r.week.left - r.reserved.week < 40) r.disabled = '扣除预留后周剩余不足 40%';
       }
       if (exclude.length && (exclude.includes(r.slot) || r.until > now || r.five?.left <= 0 || r.week?.left <= 0)) r.disabled = '本单已试过、额度触顶或在冷却';
     }
     const healthy = rows.some((a) => !a.disabled && !a.bad);
     for (const a of rows) if (!pinned && healthy && a.bad) a.disabled ||= '登录已过期';
-    const result = rank(rows, { cost, current, now, wait });
+    const result = rank(rows, { cost, current, now, wait: j.exam ? true : wait });
     const bound = !fixed && keep && result.ranked.find((a) => a.slot === current);
     const idle = preferred && result.ranked.find(a => a.slot === preferred && a.fit);
     if (idle) { result.slot = idle.slot; result.reason = idle.reason; }
@@ -143,6 +150,10 @@ module.exports = function accounts({ file, getAi, listClaude, usage, state, exis
       else for (const other of others) other.clean = x.clean = false;
       active.set(j, x);
       beat(true, '挑 ' + slot + '：' + result.reason);
+    }
+    if (j.exam && result.slot) {
+      const r = rows.find(row => row.slot === result.slot);
+      if (r?.week) result.weekLeft = r.week.left - r.reserved.week;
     }
     return result;
   }
