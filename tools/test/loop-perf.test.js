@@ -6,6 +6,7 @@
 // - 同一输入跑两次结果一样（重画靠「内容没变不写 DOM」，结果里不能混进时间、随机数）。
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('./perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const fs = require('node:fs');
 const vm = require('node:vm');
 
@@ -78,14 +79,14 @@ for (const [name, make, N] of CASES) {
     const a = timed(small).ms, b = timed(big).ms;
     // 波动兜底：小规模太快时按 0.05 ms 算，免得分母趋近 0 误报
     const ratio = b / Math.max(a, 0.05);
-    assert.ok(ratio < 24, `${name} N=${N} ${a.toFixed(3)}ms → 8N ${b.toFixed(3)}ms，比 ${ratio.toFixed(1)}`);
+    perfLimit.below(ratio, 24, `${name} N=${N} ${a.toFixed(3)}ms → 8N ${b.toFixed(3)}ms，比 ${ratio.toFixed(1)}`);
   });
 }
 
 test('T9 大规模一档：2000 条消息 / 4000 个文件 / 200 KB 回复，单次 < 400 ms', () => {
   for (const [name, make, , L] of CASES) {
     const ms = best(make(L));
-    assert.ok(ms < 400, `${name} @${L} 用了 ${ms.toFixed(1)}ms`);
+    perfLimit.below(ms, 400,`${name} @${L} 用了 ${ms.toFixed(1)}ms`);
   }
 });
 

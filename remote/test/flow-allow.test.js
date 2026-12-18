@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('../../tools/test/perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -596,7 +597,7 @@ test('H2/H3 性能：4000 字病态输入（含网址、网络路径、海量路
       const t0 = performance.now();
       allow.phoneCommandBlock(cmd, () => false, scope);
       const ms = performance.now() - t0;
-      assert.ok(ms < 1000, `${label} ${cmd.slice(0, 28)} took ${ms.toFixed(1)}ms`);
+      perfLimit.below(ms, 1000, `${label} ${cmd.slice(0, 28)} took ${ms.toFixed(1)}ms`);
     }
   }
 });
@@ -1825,7 +1826,7 @@ test('H4 第二版：M1–M8 返工、裁定 1–7、豁免反向用例、误拦
       const { res } = runCase(platName, cmd);
       const ms = Number(process.hrtime.bigint() - t0) / 1e6;
       assert.match(res, expectRe, `${label} [${platName}] 判定不符: ${res}`);
-      assert.ok(ms < 1000, `${label} [${platName}] 耗时 ${ms.toFixed(1)}ms 超过 1 秒上限`);
+      perfLimit.below(ms, 1000, `${label} [${platName}] 耗时 ${ms.toFixed(1)}ms 超过 1 秒上限`);
     }
   }
 });
@@ -2417,7 +2418,7 @@ test('H4 第三版：收紧第二版免检回归（L1–L9、次要项）、修�
       const { res } = runCase(platName, cmd);
       const ms = Number(process.hrtime.bigint() - t0) / 1e6;
       assert.match(res, expectRe, `${label} [${platName}] 判定不符: ${res}`);
-      assert.ok(ms <= 1000, `${label} [${platName}] 耗时 ${ms.toFixed(1)}ms 超过 1 秒上限`);
+      perfLimit.below(ms, 1000, `${label} [${platName}] 耗时 ${ms.toFixed(1)}ms 超过 1 秒上限`);
     }
   }
   // 显式验证文字层次数预算（maxTextChecks）与总时间预算（maxTotalMs）超限时均按「看不全」拦

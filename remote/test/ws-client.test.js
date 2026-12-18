@@ -105,6 +105,24 @@ test('客户端拒绝伪造的握手摘要', { timeout: 10000 }, async t => {
   await new Promise(resolve => connect(server.url, { open() { opened = true; }, close: resolve }, server.agent));
   assert.equal(opened, false);
 });
+test('建应用向导测试真正的 TLS 和 WS 握手，成功立刻关闭，握手被拒不报成功', { timeout: 10000 }, async t => {
+  let finish, rejectHandshake = false;
+  const closed = new Promise(resolve => { finish = resolve; });
+  const server = await fakeServer(t, (sock, head) => {
+    if (rejectHandshake) return sock.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    reader(sock, op => { assert.equal(op, 8); sock.end(); finish(); });
+    sock.write(head);
+  });
+  const app = makeApp({ CONF_DIR: server.dir, connect: (url, h) => connect(url, h, server.agent),
+    fetch: async () => ({ ok: true, json: async () => ({ code: 0, data: { URL: server.url } }) }) });
+  const testApp = () => app.configure({ id: 'test', appId: 'cli_test', secret: 'fake' });
+  assert.deepEqual(await testApp(), { ok: true });
+  await closed;
+  rejectHandshake = true;
+  await assert.rejects(testApp(), /飞书长连接失败/);
+  assert.equal(app.status().configured, false);
+  assert.equal(app.status().connected, false);
+});
 test('长连接收到真实形状的私聊事件，绑定后同一消息重投只派一次，控制帧和数据回执可区分', { timeout: 10000 }, async t => {
   let peer, app;
   const received = new (require('events').EventEmitter)();
@@ -184,6 +202,5 @@ test('飞书断线重取 endpoint，按服务端间隔指数退避并封顶，�
   assert.equal(dials, requests);
   const { payload, ...envelope } = ack;
   assert.deepEqual(envelope, original);
-  const response = JSON.parse(payload); assert.equal(response.code, 200);
-  assert.equal(JSON.parse(Buffer.from(response.data, 'base64')).toast.content, '未绑定');
+  assert.deepEqual(JSON.parse(payload), { code: 200 }, '陌生人的卡片回调只确认收帧，不回提示');
 });

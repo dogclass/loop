@@ -636,12 +636,14 @@
           `<label class="lps-field"><span>${n}</span><input type="checkbox" data-lps-change="ntf" data-k="${k}"${lpNotify.pref(k) ? ' checked' : ''}></label>`).join('')}
           <div class="lps-field lps-row"><button type="button" class="btn sm ghost" data-lps="ntf-test">发一条试试</button></div></div></section>` : ''}
       <details id="lps-adv" class="lps-adv"${advOpen ? ' open' : ''}>
-        <summary class="lps-adv-sum"><span class="lps-grp-h">高级</span><span class="muted">挑号、按量 API、工作流、云端账号与手机接力</span></summary>
+        <summary class="lps-adv-sum"><span class="lps-grp-h">高级</span><span class="muted">挑号、按量 API、工作流、${window.LoopPhone ? '' : '飞书私聊、'}云端账号与手机接力</span></summary>
         <div class="lps-adv-body">
           <section class="lps-sec"><div class="lps-l"><h2>挑号</h2><p>同一家有好几个号时，派单怎么挑。</p></div>${pick}</section>
           ${typeof gwLoopPanel === 'function' ? `<section class="lps-sec"><div class="lps-l"><h2>按量 API</h2><p>用自己的按量账号，请先去「AI 账号」登录。这里管理另外配置的套餐和每单上限。</p></div>${gwLoopPanel()}</section>` : ''}
           <section class="lps-sec"><div class="lps-l"><h2>工作流</h2><p>自动选模型、接入 Claude / 反重力、派单记录和用量。</p></div>
             <div class="lps-panel">${textRow()}<div class="lps-field lps-row"><button class="btn sm" data-lp-view="set">工作流设置</button><button class="btn sm" data-lp-view="log">记录与用量</button><button class="btn sm" data-lp-view="jobs">全部派单记录</button></div></div></section>
+          ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>飞书私聊</h2><p>回环运行时，可以私聊自己的飞书机器人派单、查进展和处理卡片。有风险的改动仍需在电脑上批准。</p></div>
+            <div class="lps-panel" id="lps-feishu"></div></section>`}
           ${cloudSec()}
           ${relaySec()}
         </div>
@@ -657,6 +659,8 @@
     const scroll = page.querySelector('.lpx')?.scrollTop;
     const hadSkel = !!page.querySelector('.lp-skel-g');
     page.innerHTML = html; page.dataset.lpHtml = html;
+    // 移回同一份控件，保留输入、向导开合和监听器。密钥、绑定码都不进 lpHtml。
+    document.getElementById('lps-feishu')?.append(feishuPanel);
     if (hadSkel) page.querySelectorAll('.lp-skel-g').forEach(x => x.classList.add('now'));
     for (const field of drafts) {
       const next = document.getElementById(field.id);
@@ -664,7 +668,7 @@
     }
     if (f) {
       const attr = ['lps', 'lpsChange', 't', 'i', 'k', 'act'];
-      const el = f.id ? document.getElementById(f.id) : [...page.querySelectorAll('button, input, select, summary')]
+      const el = f.isConnected ? f : f.id ? document.getElementById(f.id) : [...page.querySelectorAll('button, input, select, summary')]
         .find(x => x.tagName === f.tagName && attr.every(k => x.dataset[k] === f.dataset[k]));
       el?.focus({ preventScroll: true });
       if (el && pos) el.setSelectionRange(...pos);
@@ -750,7 +754,9 @@
     const cl = P.cloud;
     let body = skel(2, '读取中…');
     if (cl && cl.failed) body = `<p class="lpa-note bad">读取失败：${esc(cl.failed)}</p><button class="btn sm" data-lps="cloud-refresh">重新读取</button>`;
-    else if (cl) body = cloudPolicy(cl.policy) + (cl.loggedIn ? cloudIn(cl) : cloudOut(cl)) + `<details id="lps-cloud-adv"${P.cloudAdv ? ' open' : ''}><summary>高级</summary>
+    else if (cl) body = cloudPolicy(cl.policy) + (cl.loggedIn ? cloudIn(cl) : cloudOut(cl)) + `
+      <div class="lps-field lps-row">${cloudSessionsLink(cl.base)}</div>
+      <details id="lps-cloud-adv"${P.cloudAdv ? ' open' : ''}><summary>高级</summary>
         <p class="lpa-note">云端地址 <span class="mono">${esc(cl.base)}</span>。默认是我们的云端，只有测试时才改。</p>
         ${cl.loggedIn || cl.login ? '<p class="lpa-note">先退出云端再改地址。</p>' : `<div class="lps-row"><input id="lps-cloud-base" class="lps-in" value="${esc(cl.base)}" aria-label="云端地址"><button class="btn sm" data-lps="cloud-base">保存地址</button>${cl.custom ? '<button class="btn sm ghost" data-lps="cloud-base-reset">恢复默认</button>' : ''}</div>`}</details>`;
     return `<section class="lps-sec" id="lps-cloud"><div class="lps-l"><h2>云端账号</h2><p>在电脑上用回环、用手机扫码，都不用登录云端。接收业务消息的额度以登录后显示的为准。</p></div>
@@ -775,11 +781,16 @@
         ${r.listError ? `<p class="lpa-note bad" role="alert">手机列表没取到：${esc(r.listError)}</p>` : ''}${list}
         ${r.phones?.length >= 3 ? '<p class="lpa-note">已经配对了 3 台手机。要换手机，请先吊销一台不用的。</p>' : ''}
         <div class="lps-field lps-row"><button class="btn primary sm" data-lps="relay-pair"${r.phones && r.phones.length >= 3 ? ' disabled title="最多 3 台，先吊销一台"' : ''}>用手机扫码</button><button class="btn sm ghost" data-lps="relay-refresh">刷新</button></div>
+        ${typeof r.directOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">家里直连</span>
+          <label class="sw"><input type="checkbox" data-lps-change="phone-direct" aria-label="家里直连"${r.directOn ? ' checked' : ''}${P.directBusy ? ' disabled' : ''}><i></i></label></div>
+          <p class="lpa-note">开启后会在局域网开放端口 ${esc(r.directPort)}，Windows 可能弹出防火墙提示，请只在可信网络允许。电脑需要联网核对配对状态。</p>
+          <p class="lpa-note">请用安卓 App 扫码配对，并允许访问本地网络。App 优先走局域网，其次走 Tailscale，连不上自动走云端中转。网页版只走云端。</p>
+          ${r.directOn && !r.directReady ? '<p class="lpa-note bad" role="status">暂时没有可用的直连地址，请检查网络或端口占用。电脑会自动重试。</p>' : ''}</div>` : ''}
         ${typeof r.pushOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">手机提醒</span>
           <label class="sw"><input type="checkbox" data-lps-change="phone-push" aria-label="手机提醒"${r.pushOn ? ' checked' : ''}${P.pushBusy ? ' disabled' : ''}><i></i></label></div>
           <p class="lpa-note">有单等你处理、做完或出错时，只发送类别和数量。还要在手机上点「开启提醒」。</p></div>` : ''}`;
     }
-    return `<section class="lps-sec" id="lps-relay"><div class="lps-l"><h2>手机接力</h2><p>手机扫码后，出门也能看单子进度和改动、批准合入、中止或打回。改动经回环云端转发，但全程加密，云端看不到内容；批准规则和飞书一样，有风险的单还是要回电脑上批。</p></div>
+    return `<section class="lps-sec" id="lps-relay"><div class="lps-l"><h2>手机接力</h2><p>手机扫码后，出门也能看单子进度和改动、批准合入、中止或打回。改动全程加密，云端看不到内容。批准规则和飞书一样，有风险的单还是要回电脑上批。</p></div>
       <div class="lps-panel">${body}</div></section>`;
   }
   async function relayLoad() {
@@ -799,6 +810,18 @@
       toast(on ? '手机提醒已开启' : '手机提醒已关闭', 'ok');
     } catch (e) { box.checked = !on; toast(err(e), 'err'); }
     finally { P.pushBusy = false; box.disabled = false; setPaint(); }
+  }
+  async function setPhoneDirect(box) {
+    if (P.directBusy || !showRelay()) return;
+    const on = box.checked;
+    P.directBusy = true; box.disabled = true;
+    try {
+      const r = await vps('/flow/relay', { method: 'POST', body: { action: 'direct', on } });
+      if (r?.directOn !== on) throw Error('没能确认家里直连是否已更改，请刷新后再试');
+      P.relaySeq++; Object.assign(P.relay, r);
+      toast(on ? '家里直连已开启' : '家里直连已关闭', 'ok');
+    } catch (e) { box.checked = !on; toast(err(e), 'err'); }
+    finally { P.directBusy = false; box.disabled = false; setPaint(); }
   }
   // 计时不等网络。只认这次生成的配对编号，兼容旧版本时必须有原名单才能判断新增。
   const QRD = { timer: 0, seq: 0, exp: 0, busy: false };
@@ -907,6 +930,7 @@
   async function settings() {
     const seq = ++P.loadSeq, nodeSeq = ++P.nodeSeq;
     P.composing = false; setPaint();
+    if (!window.LoopPhone) window.feishuSettings?.();
     if (typeof GW === 'object') GW.paint = setPaint;
     // 各卡片各自更新。云端或检查更新慢时也能操作本机设置。
     const display = (request, apply) => request.then(x => {
@@ -1085,6 +1109,8 @@
     if (awake) { const on = awake.checked; saveNode(() => ({ preventIdleSleep: on })); }
     const push = e.target.closest('#page-settings [data-lps-change="phone-push"]');
     if (push) setPhonePush(push);
+    const direct = e.target.closest('#page-settings [data-lps-change="phone-direct"]');
+    if (direct) setPhoneDirect(direct);
     const ntf = e.target.closest('#page-settings [data-lps-change="ntf"]');
     if (ntf && window.lpNotify) { lpNotify.setPref(ntf.dataset.k, ntf.checked); if (ntf.checked && ntf.dataset.k !== 'sound') lpNotify.ask(); if (ntf.checked && ntf.dataset.k === 'sound') lpNotify.chime(); }
     const patrol = e.target.closest('#page-settings [data-lps-change="patrol"]');

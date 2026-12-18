@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('../../tools/test/perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -1481,7 +1482,7 @@ test('§7 & 批注 6/7/10/15：三条代码路径（Linux 节点 + 回环/Window
   const tStart = Date.now();
   await worker.step(); // 收到 tools-check 后应异步派发并马上返回
   const stepMs = Date.now() - tStart;
-  assert.ok(stepMs < 1500, `tools-check 不应阻塞轮询心跳，实际耗时 ${stepMs}ms`); // 机器忙时几百毫秒正常，门槛定在一次慢应答以内
+  perfLimit.below(stepMs, 1500, `tools-check 不应阻塞轮询心跳，实际耗时 ${stepMs}ms`); // 机器忙时几百毫秒正常，门槛定在一次慢应答以内
   const beforeBeat = pollCount;
   await worker.step(); // 心跳照常进行
   assert.ok(pollCount > beforeBeat, '检查进行期间节点心跳必须照常发送');

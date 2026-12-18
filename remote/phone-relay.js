@@ -1,6 +1,6 @@
 'use strict';
 // 手机接力 · 电脑端（只有回环版，扫码不需要先登录）。
-// 手机打开云端的 /m 页，电脑和手机都只主动连云端（cloud/relay.js），云端按序号转发密文。
+// 浏览器只走云端（cloud/relay.js）。电脑打开「家里直连」后，安卓可以用同一条加密通道直送分片。
 // - 加密：每台手机一把 32 字节密钥，电脑生成、放在二维码网址 # 后面（不发给服务器），两边 AES-256-GCM；
 //   附加数据写明手机 id 和方向，防止把消息原样转回去。手机的指令带随机数和时间：超过 5 分钟、10 分钟内重复的一律丢掉。
 //   云端（哪怕被攻破）看不到内容，也伪造不了批准。
@@ -15,6 +15,7 @@ const SNAP_EVERY = 2000;
 const PULL_TIMEOUT = 35000;
 const SKEW = 5 * 60e3;
 const NONCE_TTL = 10 * 60e3;
+const DIRECT_CHECK = 2000;
 const PATCH_MAX = 200 * 1024;
 const LOG_TAIL = 30 * 1024;
 const DATA_MAX = 360000;
@@ -44,9 +45,32 @@ const err = (msg, status = 400) => Object.assign(Error(msg), { status });
 module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, features = require('./features.js').enabled('loop'), platform = require('./platform/index.js'), fetchImpl = (...a) => fetch(...a),
   now = Date.now, autoRun = true, version = readVersion(), every = SNAP_EVERY, pullTimeout = PULL_TIMEOUT, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const keyFile = path.join(dir, 'relay-keys.json');
+  // 每条中继消息、每次直连都要核对磁盘上的密钥。Windows 的受保护读取要同步起 PowerShell，
+  // 所以按文件身份、大小、修改时间缓存，文件一变（含被删、被改写）就重新读取。
+  const readKeyText = 'cachedPrivateRead' in platform ? platform.cachedPrivateRead() : () => platform.privateRead(keyFile, 0o600);
+  function readKeys() {
+    let data;
+    try { data = { phones: {}, pending: {}, ...JSON.parse(readKeyText(keyFile) || '{}') }; }
+    catch (e) { if (e.code === 'ENOENT') return { phones: {}, pending: {} }; throw e; }
+    if ([data.phones, data.pending].some(v => !v || typeof v !== 'object' || Array.isArray(v))) throw Error('手机配对记录不完整');
+    return data;
+  }
   let keys = { phones: {}, pending: {} };
-  try { keys = { phones: {}, pending: {}, ...JSON.parse(platform.privateRead(keyFile, 0o600) || '{}') }; } catch { /* 第一次 */ }
-  const saveKeys = () => platform.privateWrite(keyFile, JSON.stringify(keys));
+  try { keys = readKeys(); } catch { /* 本机无法读到密钥，不启用旧配对 */ }
+  const keyIds = () => [...Object.keys(keys.phones), ...Object.keys(keys.pending)];
+  let savedIds = keyIds();
+  function saveKeys() {
+    // 不能因另一台手机扫码或握手，把本机已经删掉的密钥从内存写回去。
+    if (savedIds.length) {
+      const disk = readKeys();
+      for (const id of savedIds) {
+        const entry = keys.phones[id] || keys.pending[id];
+        if (entry && (disk.phones[id] || disk.pending[id])?.key !== entry.key) drop(id);
+      }
+    }
+    platform.privateWrite(keyFile, JSON.stringify(keys));
+    savedIds = keyIds();
+  }
   const per = new Map(); // phoneId → { snap: 上次推的快照哈希, open, sent: { sig, logLen, logEnd } }
   let online = new Set(), running = false, timer = null, lastOk = 0, lastErr = '', pushing = null, stopped = false;
 
@@ -67,7 +91,7 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     if (newWindow) a = a.filter(x => x.k !== 'response');
     if (m.k === 'ack' || m.k === 'working') a = a.filter(x => x.rid !== m.rid || x.k !== m.k);
     if (m.k === 'welcome') a = a.filter(x => !['welcome', 'response', 'ack', 'working'].includes(x.k));
-    if (m.k === 'counts' || m.k === 'changed') a = a.filter(x => x.k !== m.k); // 离线积压时各留一条
+    if (['counts', 'changed', 'routes', 'routesChanged'].includes(m.k)) a = a.filter(x => x.k !== m.k); // 离线积压时各留一条
     a.push(m); outbox.set(id, a);
   };
   // 只经原有加密队列唤醒新版前台，不带会话信息或操作结果。手机按自己的权限补读。
@@ -77,8 +101,13 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     if (outbox.size) void flush();
   }
   const access = require('../local/phone-access.js');
-  const channel = require('../local/phone-channel.js').channel({ dir, platform, now, handle, features, seal, unseal, keyOf, queue });
   let generation = 0, retryAt = 0;
+  const direct = require('../local/phone-direct.js').phoneDirect({ dir, platform, exchange: directExchange, changed() {
+    for (const id of online) if (per.get(id)?.android) queue(id, { k: 'routesChanged' });
+    if (outbox.size) void flush();
+  } });
+  const channel = require('../local/phone-channel.js').channel({ dir, platform, now, handle, features, seal, unseal, keyOf, queue,
+    directReady: () => direct.status().directReady });
   function disconnect() {
     generation++;
     retryAt = 0;
@@ -92,6 +121,13 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     delete keys.phones[id]; delete keys.pending[id];
     per.delete(id); online.delete(id); outbox.delete(id);
     channel.remove(id);
+  }
+  // 密钥文件也可能在程序运行期间被清除。两路都核对磁盘，防止切回中继时仍信任内存里的旧配对。
+  function localKeyPresent(phone) {
+    const key = keys.phones[phone]?.key;
+    if (key && readKeys().phones[phone]?.key === key) return true;
+    drop(phone);
+    return false;
   }
   // 先把吊销写实，再清除防重放记录。即使中途关机，磁盘上也不会留下没有记录的旧密钥。
   async function saveRemoved(ids) {
@@ -166,6 +202,15 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     }
     return { url: new URL('/m#' + [r.pairId, r.code, key].join('.'), cloud.base()).href, expiresAt: exp, pairId: r.pairId };
   }
+  // 直连核对配对：同一时刻并发的请求共用一次云端查询（云端按电脑每秒限额计，别和 pull/push 抢）。
+  // 只合并“正在路上”的那一次，返回就清掉，不跨请求缓存结果。
+  let phoneListInflight = null;
+  function directPhoneList() {
+    if (phoneListInflight) return phoneListInflight;
+    const q = { at: now(), p: null };
+    q.p = call('GET', '/v1/relay/phones', null, DIRECT_CHECK).finally(() => { if (phoneListInflight === q) phoneListInflight = null; });
+    return (phoneListInflight = q);
+  }
   // 从云端拿手机列表：配上了的把待配的密钥转正，云端已经没有的（吊销、过期、电脑退出）把密钥删掉
   async function phones() {
     const known = Object.keys(keys.phones);
@@ -194,6 +239,46 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     if (!msg || typeof msg !== 'object' || typeof msg.n !== 'string' || !/^[\w-]{16,64}$/.test(msg.n) || !Number.isFinite(msg.t)) return false;
     if (Math.abs(now() - msg.t) > SKEW) return false;
     return channel.fresh(phone, msg.n, NONCE_TTL);
+  }
+
+  // 云端吊销可能先于长轮询返回。通过验密和验重后再向云端实时核对名单，不把直连正文带过去。
+  // 不缓存跨请求的授权。断网、过期、换身份、关监听或本机密钥消失，都不能凭上次的状态继续。
+  async function directExchange(phone, data, alive) {
+    const receivedAt = performance.now(), start = generation;
+    if (!isPaired(phone) || !alive()) return;
+    const pair = keys.phones[phone], key = keyOf(phone);
+    const msg = unseal(key, phone, 'p2d', data);
+    if (!['ping', 'request', 'next'].includes(msg?.op)) return;
+    const valid = () => start === generation && isPaired(phone) && keys.phones[phone] === pair && alive() && localKeyPresent(phone);
+    if (!valid() || !fresh(phone, msg)) return;
+    // 仅在这一个 HTTP 包内共用核对结果。后续写入和耗时较长的操作需要再次向云端确认。
+    let checkedAt, exp = 0;
+    async function confirm() {
+      exp = 0; // 复核异常也不能再用上一次的有效期发回答案
+      const q = directPhoneList();
+      checkedAt = q.at; // 按实际发出核对的时刻算时效，共用的请求也不会被当成更新的结果
+      const { list } = await q.p;
+      if (!valid() || now() < checkedAt || now() - checkedAt > DIRECT_CHECK || !Array.isArray(list) ||
+          !list.every(p => typeof p?.id === 'string' && /^rp_[\w-]{12}$/.test(p.id))) return false;
+      const matches = list.filter(p => p.id === phone);
+      if (!matches.length) { drop(phone); await saveRemoved([phone]); return false; }
+      if (matches.length !== 1 || !Number.isSafeInteger(matches[0].exp) || matches[0].exp <= now() ||
+          Math.abs(now() - msg.t) > SKEW) return false;
+      exp = matches[0].exp;
+      return true;
+    }
+    function check(force) {
+      if (!valid() || now() < checkedAt || now() >= exp || Math.abs(now() - msg.t) > SKEW) return false;
+      return !force && now() - checkedAt <= DIRECT_CHECK || confirm();
+    }
+    if (!await confirm()) return;
+    const items = [];
+    if (msg.op === 'ping') items.push({ k: 'pong' });
+    else await channel.receive(phone, msg, receivedAt, {
+      check,
+      reply: (_, item) => items.push(item),
+    });
+    if (items.length && await check(false)) return seal(key, phone, 'd2p', { n: msg.n, items });
   }
 
   async function act(phone, msg) {
@@ -238,13 +323,21 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
         const key = keyOf(phone);
         if (!key) continue;
         try { msg = unseal(key, phone, 'p2d', it.data); } catch { continue; } // 被改过 / 别的方向转回来的
-        if (!fresh(phone, msg)) continue;
+        if (!localKeyPresent(phone) || !fresh(phone, msg)) continue;
         const s = st(phone);
         if (msg.op === 'hello') {
-          const ui = channel.hello(phone, msg);
+          const ui = channel.hello(phone, msg, msg.direct === 1 ? direct.offer(key, phone, msg.ref, 0) : undefined);
+          s.android = ui && msg.direct === 1;
           if (Boolean(keys.phones[phone].ui) !== ui) { keys.phones[phone].ui = ui; saveKeys(); }
           s.snap = ''; s.sent = null;
           if (ui) s.open = '';
+          continue;
+        }
+        if (msg.op === 'routes') {
+          if (keys.phones[phone].ui && typeof msg.ref === 'string' && /^[\w-]{16,64}$/.test(msg.ref) && msg.serial > 0) {
+            s.android = true;
+            queue(phone, { k: 'routes', ref: msg.ref, direct: direct.offer(key, phone, msg.session, msg.serial) });
+          }
           continue;
         }
         if (msg.op === 'request' || msg.op === 'next') {
@@ -443,15 +536,15 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     loop();
     if (!timer) { timer = setInterval(() => { if (online.size) flush(); }, every); timer.unref?.(); }
   }
-  function stop() { stopped = true; disconnect(); if (timer) clearInterval(timer); timer = null; }
+  function stop() { stopped = true; direct.stop(); disconnect(); if (timer) clearInterval(timer); timer = null; }
 
   function status() {
     const ready = Boolean(relayToken());
     return { loggedIn: cloud.loggedIn(), paired: ready ? Object.keys(keys.phones).length : 0, connected: Boolean(ready && lastOk && now() - lastOk < 90e3), online: ready ? online.size : 0,
-      pushOn: reminders.enabled(), error: lastErr, pending: Object.values(keys.pending).some((x) => x.exp > now()) };
+      pushOn: reminders.enabled(), ...direct.status(), error: lastErr, pending: Object.values(keys.pending).some((x) => x.exp > now()) };
   }
 
-  // /flow/relay：GET 看状态（live=1 连云端取手机列表），POST action = pair / revoke / push
+  // /flow/relay：GET 看状态（live=1 连云端取手机列表），POST action = pair / revoke / push / direct
   async function route(M, q, body0) {
     try {
       if (M === 'GET') {
@@ -463,6 +556,7 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
       const b = await body0();
       if (b.action === 'pair') return [200, await pair()];
       if (b.action === 'revoke') return [200, await revoke(b.id)];
+      if (M === 'POST' && b.action === 'direct') return [200, await direct.set(b.on)];
       if (b.action === 'push') { remindedAt = -Infinity; return [200, reminders.set(b.on)]; } // 刚改开关，下一轮马上读数
       return [400, { error: '不认识的操作' }];
     } catch (e) { return [e.status && e.status < 500 ? e.status : 502, { error: e.message }]; }

@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('./perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -64,7 +65,7 @@ test('标签入口、空状态、300 张卡首屏分组、搜索和后台停刷�
   list[1].model = 'api_key=' + secret;
   const start = performance.now();
   await w.ctx.bdLoad();
-  assert.ok(performance.now() - start < 1000);
+  perfLimit.below(performance.now() - start, 1000, '看板渲染超过 1 秒');
   const lane = s => w.$('#bd-' + s + '-lane');
   for (const [i, s] of states.entries()) {
     if (s === 'cancelled') { assert.equal(lane(s).hidden, true); continue; }

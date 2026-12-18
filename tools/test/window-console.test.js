@@ -195,7 +195,9 @@ for (const product of [false, true]) test(product ? '3910 登录页、搭建和�
     assert.equal((await request(route)).code, 401);
     assert.equal((await request(route, cli)).code, 403);
   }
-  assert.equal((await request('/api/connection', { cookie })).data.host, 'example.invalid');
+  const connection = (await request('/api/connection', { cookie })).data;
+  assert.equal(connection.host, 'example.invalid');
+  assert.equal(connection.cloudBase, registry.defaultCloudBase());
   if (product) {
     upstream.stderr.write('fake-user@example.invalid: permission denied\n');
     upstream.emit('close', 255);

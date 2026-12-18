@@ -216,6 +216,29 @@ test('切换用量的账号类型后，迟到的查询不能贴到另一家名�
 });
 
 const local = { config: { enabled: true, projects: [{ id: '资料', path: '/资料', trusted: true }], concurrency: 1 }, running: [], today: 2 };
+test('回环和 VPS 设置都只链接到所用云端的浏览器列表，地址不带登录材料', () => {
+  const h = page({ feishuSettings: async () => {}, showBackups: async () => {}, STATE_TEXT: {}, pvIp: String });
+  const settings = h.add('page-settings');
+  h.ctx.S.page = 'settings'; h.P.st = local;
+  for (const loggedIn of [false, true]) {
+    h.P.cloud = { loggedIn, base: 'https://my-cloud.example.org', email: 'a@example.org' };
+    h.setPaint();
+    assert.match(settings.innerHTML, /id="lps-cloud"[\s\S]*href="https:\/\/my-cloud\.example\.org\/account#sessions" target="_blank" rel="noopener noreferrer">登录过的浏览器/);
+  }
+  for (const base of ['javascript:alert(1)', 'https://user:pass@example.org', 'http://example.org']) {
+    assert.equal(h.ctx.cloudSessionsLink(base), '');
+  }
+  assert.equal(h.ctx.cloudSessionsLink('https://my-cloud.example.org/path?code=secret#token'),
+    h.ctx.cloudSessionsLink('https://my-cloud.example.org'), '只取源站，路径、查询参数和片段都不带过去');
+
+  h.part('app.js', 'function renderSettings()', 'for (const [selector, option]');
+  for (const id of ['[data-act="idle-save"]', 'set-chat-switch', 'set-workdir']) h.add(id);
+  const connection = h.add('set-conn');
+  h.ctx.S = { ready: false, st: { local: {}, tunnel: {} }, connection: { cloudBase: 'http://127.0.0.1:3910' } };
+  h.ctx.renderSettings();
+  assert.match(connection.innerHTML, /云端账号.*href="http:\/\/127\.0\.0\.1:3910\/account#sessions".*登录过的浏览器/);
+});
+
 test('本机设置先显示，云端读完不抹掉源名称和光标；更改并发只提交这一项', async () => {
   const cloud = deferred(), patches = [];
   const h = page({

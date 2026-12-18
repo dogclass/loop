@@ -27,7 +27,7 @@ const waitFor = async fn => {
 };
 
 function page(t, { legacy, broken, failScript, vault = new Map(), old = new Map(), indexedDB, scan = true, base, loseWrite = false,
-  online = true, claim, writeReply, holdTimers = new Map(), store, pairError } = {}) {
+  online = true, claim, writeReply, holdTimers = new Map(), store, pairError, android } = {}) {
   const els = new Map(), blobs = new Map(), timers = new Set(), hooks = {}, wire = [], sent = [], requests = [], blocked = [];
   const mk = () => ({ hidden: false, children: [], remove() {}, append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; }, textContent: '', dataset: {}, className: '' });
@@ -71,15 +71,16 @@ function page(t, { legacy, broken, failScript, vault = new Map(), old = new Map(
     feed.push({ seq: ++seq, data: seal(key, phone, 'd2p', m) });
     wake?.();
   }
-  function desktop(m) {
-    sent.push(m);
+  function desktop(m, deliver = post) {
+    if (deliver === post) sent.push(m);
     if (m.op === 'hello') {
       if (!online) return;
       if (pairError) return post({ k: 'failed', code: 'pair_required', ref: m.ref, message: '请在电脑上重新配对' });
       if (legacy || !m.ui) return post(snap);
       post({ k: 'welcome', ref: 'unrelated', manifest: [], tiers: {} });
-      return post({ k: 'welcome', ref: m.ref, manifest, tiers });
+      return post({ k: 'welcome', ref: m.ref, manifest, tiers, direct: android?.grant(m.ref, 0) });
     }
+    if (m.op === 'routes') return post({ k: 'routes', ref: m.ref, direct: android.grant(m.session, m.serial) });
     if (m.op === 'open') return post({ k: 'job', id: m.id, detail: {
       id: m.id, title: '修排版', status: 'awaiting', files: [{ path: 'a', add: 1, del: 0 }], mode: 'write',
       phoneBlock: [], sha256: '0'.repeat(64), patch: 'diff --git a/a b/a\n+new\n',
@@ -93,7 +94,7 @@ function page(t, { legacy, broken, failScript, vault = new Map(), old = new Map(
     const write = batch[0].method === 'POST' && writeReply;
     const response = write && write(batch[0]);
     if (write && !response) return;
-    if (response?.k) return post({ rid: m.rid, ...response });
+    if (response?.k) return deliver({ rid: m.rid, ...response });
     const reply = batch.map(req => {
       if (response) return { id: req.id, ...response };
       const body = req.kind === 'files' ? req.hashes.map(sha256 => {
@@ -104,7 +105,7 @@ function page(t, { legacy, broken, failScript, vault = new Map(), old = new Map(
       return { id: req.id, status: 200, body };
     });
     const packet = Buffer.from(JSON.stringify(reply));
-    post({ k: 'response', part: 0, size: packet.length, sha256: hash(packet), rid: m.rid, data: packet.toString('base64') });
+    return deliver({ k: 'response', part: 0, size: packet.length, sha256: hash(packet), rid: m.rid, data: packet.toString('base64') });
   }
   async function fetch(url, o) {
     if (closed) return new Promise(() => {});
@@ -144,6 +145,14 @@ function page(t, { legacy, broken, failScript, vault = new Map(), old = new Map(
     LoopPhoneStore: indexedDB ? undefined : store || { get: async k => structuredClone(vault.get(k)), set: async (k, v) => vault.set(k, structuredClone(v)), delete: async k => vault.delete(k) },
   });
   ctx.window = ctx;
+  if (android) {
+    ctx.top = ctx;
+    Object.assign(location, { pathname: '/index.html', hostname: 'tauri.localhost', protocol: 'https:' });
+    document.querySelector = selector => selector === '.lp-head' ? get('header') : selector === '#v-pair .hint' ? get('hint') : null;
+    document.createElement = () => ({ ...mk(), setAttribute() {}, style: {} });
+    ctx.__TAURI__ = { core: { invoke: (cmd, args) => android.invoke(cmd, args, m => desktop(m, reply => reply)) } };
+    vm.runInContext(script('../web/direct.js').replace('__LOOP_DIRECT_BOOT__', android.proof), ctx, { filename: 'direct.js' });
+  }
   for (const file of ['m-channel.js', 'm-media.js', 'm-loader.js', 'm.js']) vm.runInContext(script(file), ctx, { filename: file });
   function close() {
     closed = true;
@@ -151,11 +160,236 @@ function page(t, { legacy, broken, failScript, vault = new Map(), old = new Map(
     timers.clear();
   }
   t.after(close);
-  return { ctx, sent, requests, vault, wire, get, close, hooks, blobs, blocked,
+  return { ctx, sent, requests, vault, wire, get, close, hooks, blobs, blocked, post,
     advance(ms) { now += ms; },
     computer(up, oldVersion) { online = up; legacy = oldVersion; wake?.(); },
     revoke() { gone = true; wake?.(); } };
 }
+
+// 模拟原生验签后的地址序号和网络通断，真实运行安卓脚本、WebCrypto、手机壳与分片代码。
+function nativePhone() {
+  const calls = [], packets = [];
+  const state = { proof: crypto.randomBytes(32).toString('hex'), calls, packets,
+    enabled: true, online: [false, true, true], slow: null, wrong: null, lost: false,
+    grant(session, serial) {
+      const list = state.enabled ? '192.168.2.3:43921,10.0.1.2:43921,100.90.20.3:43921' : '';
+      return { body: ['loop-direct:v1', phone, session, serial, list].join('|'), key: 'pinned-key', sig: 'test-signature' };
+    },
+    async invoke(cmd, args, answer) {
+      calls.push({ cmd, args });
+      if (cmd === 'phone_direct_clear') return;
+      if (cmd === 'phone_direct_routes') {
+        if (state.deny) return null;
+        return state.enabled ? [0, 0, 1] : [];
+      }
+      const { data, slot, probe } = args;
+      const m = unseal(key, phone, 'p2d', data);
+      packets.push({ slot, m });
+      if (!state.online[slot] || !probe && state.failData?.includes(slot)) throw Error('连接失败');
+      if (probe && state.slow?.slot === slot) await state.slow.hold;
+      const items = [probe ? { k: 'pong' } : answer(m)];
+      if (!probe && state.lost) { state.online.fill(false); throw Error('电脑已执行，回话丢了'); }
+      return seal(key, phone, 'd2p', { n: state.wrong === slot ? 'replayed' : m.n, items });
+    },
+  };
+  return state;
+}
+
+test('安卓直连启动脚本可以直接追加到原生脚本，只在安装包顶层入口注册', () => {
+  const boot = nativePhone().proof;
+  function init(changes, frame, proof = boot) {
+    const ctx = { location: { protocol: 'http:', hostname: 'tauri.localhost', pathname: '/index.html', ...changes } };
+    ctx.window = ctx; ctx.top = frame ? {} : ctx;
+    vm.runInNewContext('(()=>{})()' + script('../web/direct.js').replace('__LOOP_DIRECT_BOOT__', proof), ctx);
+    return ctx.LoopPhoneDirect;
+  }
+  const entry = init();
+  assert.equal(typeof entry, 'function');
+  assert.ok(!entry.toString().includes(boot));
+  for (const other of [{ hostname: 'app.invalid' }, { pathname: '/m' }, { port: '3000' }, { protocol: 'file:' }])
+    assert.equal(init(other), undefined);
+  assert.equal(init({}, true), undefined);
+  assert.equal(init({}, false, ''), undefined);
+});
+
+test('安卓工程只补家里直连所需的本地网络权限，重复处理不重复声明，不放开明文网页请求', t => {
+  const { directPermission } = require('../../product/mobile/overlay.js');
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'loop-direct-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'app/src/main/AndroidManifest.xml');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const internet = '<uses-permission android:name="android.permission.INTERNET" />';
+  const original = '<manifest>\n    ' + internet + '\n    <application android:usesCleartextTraffic="false" />\n</manifest>';
+  fs.writeFileSync(file, original);
+  directPermission(root);
+  directPermission(root);
+  assert.equal(fs.readFileSync(file, 'utf8'), original.replace(internet,
+    internet + '\n    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />'));
+  fs.writeFileSync(file, '<manifest />');
+  assert.throws(() => directPermission(root), /家里直连/);
+});
+
+test('安卓只让验密探测竞速，先局域网再 Tailscale，回话丢失回落中继保持批准编号，回家自动切回', async t => {
+  const android = nativePhone(), timers = new Map([[15000, null]]);
+  let release;
+  android.online[0] = true;
+  android.slow = { slot: 0, hold: new Promise(r => { release = r; }) };
+  const p = page(t, { android, base: 'https://app.invalid/', holdTimers: timers });
+  const label = () => p.get('header').children[0]?.textContent;
+  await waitFor(() => label() === '家里直连');
+  assert.match(p.get('hint').textContent, /家里直连.*云端中转.*加密/);
+  assert.equal(p.sent[0].direct, 1);
+  assert.equal(p.ctx.LoopPhoneDirect, undefined);
+  assert.equal(android.calls[0].args.proof, android.proof);
+  assert.ok(android.packets.every(x => x.slot !== 2), '局域网可用就不探测 Tailscale');
+  assert.deepEqual(android.packets.filter(x => x.m.op === 'request').map(x => x.slot), [1], '界面下载选延迟低的');
+  assert.equal(p.sent.some(m => m.op === 'request'), false);
+  release(); android.slow = null;
+  const api = p.ctx.LoopPhone;
+  android.online[0] = android.online[1] = false;
+  const result = await api.request('/flow/job?id=mine');
+  assert.equal(result.query, 'id=mine');
+  assert.equal(android.packets.at(-1).slot, 2);
+  assert.equal(label(), '家里直连');
+  android.lost = true;
+  const body = { action: 'approve', id: 'j1', sha256: 'b'.repeat(64) };
+  await api.request('/flow/action', { method: 'POST', body });
+  const first = android.packets.findLast(x => x.m.op === 'request').m;
+  const fallback = p.sent.find(m => m.op === 'request');
+  assert.equal(first.rid, fallback.rid);
+  assert.equal(first.data, fallback.data);
+  assert.notEqual(first.n, fallback.n);
+  assert.equal(JSON.parse(Buffer.from(first.data, 'base64'))[0].body.action, 'approve');
+  assert.equal(p.requests.at(-1).id, p.requests.at(-2).id);
+  assert.equal(label(), '云端中转');
+  const count = android.packets.length;
+  await api.request('/flow/job?id=away');
+  assert.equal(android.packets.length, count, '回落后不反复探测');
+  android.lost = false;
+  android.online[0] = true;
+  android.wrong = 0;
+  timers.get(15000)();
+  await waitFor(() => android.packets.at(-1).slot === 2);
+  assert.equal(label(), '云端中转', '旧探测回话不能把线路切回去');
+  android.wrong = null;
+  timers.get(15000)();
+  await waitFor(() => label() === '家里直连');
+  assert.equal((await api.request('/flow/job?id=back')).query, 'id=back');
+  assert.equal(android.packets.at(-1).slot, 0, '留在前台也会重新探测局域网');
+  p.ctx.document.hidden = true; p.hooks.visibilitychange();
+  p.ctx.document.hidden = false; p.hooks.visibilitychange();
+  await waitFor(() => label() === '家里直连' && android.calls.some(c => c.args.serial === 1));
+  assert.equal((await api.request('/flow/job?id=home')).query, 'id=home');
+  assert.equal(android.packets.at(-1).slot, 0);
+  const registered = () => android.calls.filter(c => c.cmd === 'phone_direct_routes');
+  assert.equal(registered().at(-1).args.proof, '', '挂载后不再传启动凭据');
+  android.enabled = false;
+  p.post({ k: 'routesChanged' });
+  await waitFor(() => label() === '云端中转');
+  const installs = registered().length;
+  p.post({ k: 'routes', ref: 'earlier', direct: android.grant(p.sent[0].ref, 1) });
+  await api.request('/flow/job?id=off');
+  assert.equal(registered().length, installs);
+  for (const c of android.calls.filter(c => c.cmd === 'phone_direct')) {
+    assert.deepEqual(Object.keys(c.args).sort(), ['data', 'probe', 'serial', 'session', 'slot']);
+    assert.match(c.args.data, /^[\w-]+$/);
+  }
+  assert.ok(p.wire.every(x => x.url.startsWith('https://app.invalid/v1/relay/')));
+  assert.doesNotMatch(JSON.stringify(p.wire), /192\.168\.|100\.90\.|approve|test-signature/);
+  p.revoke();
+  await waitFor(() => android.calls.some(c => c.cmd === 'phone_direct_clear'));
+  await assert.rejects(api.request('/flow/summary'), { code: 'revoked' });
+});
+
+test('安卓直连等待期间已取消的请求不会再发去中继，后续请求仍能发送', async t => {
+  const android = nativePhone(), p = page(t, { android, base: 'https://app.invalid/' });
+  await waitFor(() => p.ctx.order?.length === 3);
+  const invoke = android.invoke;
+  let release;
+  android.invoke = (cmd, args, answer) => {
+    if (cmd !== 'phone_direct' || args.probe || release) return invoke(cmd, args, answer);
+    return new Promise((_, reject) => { release = () => reject(Error('已断开')); });
+  };
+  const api = p.ctx.LoopPhone, controller = new AbortController();
+  const pending = api.request('/flow/job?id=cancel', { signal: controller.signal });
+  await waitFor(() => release);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  release();
+  assert.equal((await api.request('/flow/job?id=next')).query, 'id=next');
+  assert.ok(!p.sent.some(m => m.op === 'request'));
+  assert.ok(!p.requests.some(r => r.query === 'id=cancel'));
+});
+
+test('安卓直连失败后在后台等中继，期间取消的请求回到前台也不能补发', async t => {
+  const android = nativePhone(), p = page(t, { android, base: 'https://app.invalid/' });
+  await waitFor(() => p.ctx.order?.length === 3);
+  const invoke = android.invoke;
+  android.invoke = async (cmd, args, answer) => {
+    if (cmd !== 'phone_direct' || args.probe) return invoke(cmd, args, answer);
+    android.invoke = invoke;
+    p.ctx.document.hidden = true;
+    p.hooks.visibilitychange();
+    throw Error('已断开');
+  };
+  const controller = new AbortController();
+  const pending = p.ctx.LoopPhone.request('/flow/job?id=cancel', { signal: controller.signal });
+  await waitFor(() => p.ctx.document.hidden);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  p.ctx.document.hidden = false;
+  p.hooks.visibilitychange();
+  assert.equal((await p.ctx.LoopPhone.request('/flow/job?id=next')).query, 'id=next');
+  assert.ok(!p.requests.some(r => r.query === 'id=cancel'));
+});
+
+test('两个局域网地址能回探测却传不了正文，安卓仍会用同一编号转到 Tailscale', async t => {
+  const android = nativePhone();
+  const p = page(t, { android, base: 'https://app.invalid/' });
+  const label = () => p.get('header').children[0]?.textContent;
+  await waitFor(() => label() === '家里直连');
+  android.online.fill(true);
+  android.failData = [0, 1];
+  const at = android.packets.length;
+  await p.ctx.LoopPhone.request('/flow/action', { method: 'POST', body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } });
+  const attempts = android.packets.slice(at).filter(p => p.m.op === 'request');
+  assert.deepEqual(attempts.map(x => x.slot), [1, 0, 2]);
+  assert.equal(new Set(attempts.map(x => x.m.rid)).size, 1);
+  assert.equal(new Set(attempts.map(x => x.m.data)).size, 1);
+  assert.equal(new Set(attempts.map(x => x.m.n)).size, 3);
+  assert.ok(!p.sent.some(m => m.op === 'request'));
+  assert.equal(label(), '家里直连');
+});
+
+test('安卓在家里直连关闭时启动，清单变化通知丢失后仍会按时更新并切回局域网', async t => {
+  const android = nativePhone(), timers = new Map([[15000, null]]);
+  android.enabled = false;
+  const p = page(t, { android, base: 'https://app.invalid/', holdTimers: timers });
+  const label = () => p.get('header').children[0]?.textContent;
+  await waitFor(() => label() === '云端中转');
+  assert.equal(android.packets.length, 0);
+  android.enabled = true;
+  p.advance(60000);
+  timers.get(15000)();
+  await waitFor(() => label() === '家里直连');
+  assert.ok(p.sent.some(m => m.op === 'routes' && m.session === p.sent[0].ref));
+  assert.equal((await p.ctx.LoopPhone.request('/flow/summary')).path, '/flow/summary');
+  assert.equal(android.packets.at(-1).slot, 1);
+});
+
+test('网页版不请求直连地址，安卓原生拒绝清单时也能正常用中继', async t => {
+  const browser = page(t);
+  const android = nativePhone();
+  android.deny = true;
+  const app = page(t, { android, base: 'https://app.invalid/' });
+  await waitFor(() => app.ctx.order?.length === 3 && browser.ctx.order?.length === 3);
+  assert.equal(browser.sent[0].direct, undefined);
+  assert.equal(browser.get('header').children.length, 0);
+  assert.equal(app.get('header').children[0].textContent, '云端中转');
+  assert.equal(android.packets.length, 0);
+  assert.equal((await app.ctx.LoopPhone.request('/flow/summary')).path, '/flow/summary');
+  assert.equal(app.sent.at(-1).op, 'request');
+});
 
 test('第一个窗口脚本运行前封住直接联网，壳仍用原生请求收发密文', async t => {
   const p = page(t);

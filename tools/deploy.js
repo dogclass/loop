@@ -225,7 +225,10 @@ if (vpsFull && !process.argv.includes('--check')) {
     console.log('VPS 全量：已在后台开跑（' + head.slice(0, 7) + '），和本机测试同时进行');
   }
 }
-if (tests.length) {
+// --skip-local-tests：本机只做语法和清单检查，单元测试全靠 VPS 全量（同一提交必须已在 VPS 跑过或这次一起跑）。
+// 用在本机只剩已知的性能误报、又急着部署的时候。
+if (tests.length && process.argv.includes('--skip-local-tests')) console.warn('本机单元测试：按 --skip-local-tests 跳过（' + tests.length + ' 个文件），以 VPS 全量为准');
+else if (tests.length) {
   // 和 npm test（tools/run-tests.js）同一个环境：Windows 上预加载删临时目录的重试，不然满负载时真机测试收尾偶发失败
   const env = { ...process.env };
   if (process.platform === 'win32') env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require=' + JSON.stringify(path.join(__dirname, 'test', 'win-rm-preload.js'))].filter(Boolean).join(' ');

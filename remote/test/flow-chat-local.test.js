@@ -134,6 +134,9 @@ for (const local of [false, true]) test((local ? '本机回环' : 'VPS') + '：�
   await h.chat.handle('/flow/chat', 'POST', null, async () => ({ action: 'send', id, text: '手机上接着聊' }), 'feishu');
   const third = h.runs[2].args;
   assert.notDeepStrictEqual(fixed(third), prefix);
+  const bridge = JSON.parse(arg(third, '--mcp-config')).mcpServers.flow;
+  assert.ok(bridge.args.includes('--feishu'));
+  assert.deepStrictEqual(bridge.env, local ? { ...h.local.env, VPSC_FLOW_CHAT: id, VPSC_FLOW_VIA: '飞书对话' } : undefined);
   const restricted = tools(h.runs[2]);
   assert.ok(!restricted.equals(definitions));
   assert.doesNotMatch(restricted.toString(), /"name":"control"/);

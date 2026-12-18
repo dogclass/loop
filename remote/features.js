@@ -3,6 +3,22 @@
 // 「需要云端账号」列（cloud，第 4a 批 ④）：为 true 的功能要先登录回环云端，没登录时界面写「登录云端后可用」。
 // 登录由云端服务确认（设备码），本表只标哪些功能要它；目前有「业务信号自动成单」「手机接力」两行。
 const loopBrand = { title: '回环', data: 'VPSCLoop', runtime: 'loop-node.exe', window: 'loop-ui.exe' };
+
+// 回环登录和 VPS 控制台的账号页链接共用云端地址。VPS 版不带 cloud-account.js。
+const OFFICIAL_BASE = 'https://loop.dogclass.cn';
+function defaultCloudBase(env = process.env) {
+  const raw = String(env.VPSC_CLOUD_BASE || '').trim();
+  if (!raw) return OFFICIAL_BASE;
+  try { return checkCloudBase(raw); } catch { return OFFICIAL_BASE; }
+}
+// 只认 https，或本机 http://127.0.0.1（测试、自己在本机起云端）；只留源站，不要路径和账号密码
+function checkCloudBase(raw) {
+  let u;
+  try { u = new URL(String(raw || '').trim()); } catch { throw Error('云端地址格式不对'); }
+  if (u.username || u.password || !(u.protocol === 'https:' || u.protocol === 'http:' && u.hostname === '127.0.0.1')) throw Error('云端地址要用 https://（本机测试可以用 http://127.0.0.1）');
+  return u.origin;
+}
+
 function feature(description, loop, files, routes) {
   return { description, personal: true, product: true, loop, cloud: false, files, routes: routes ? routes.split(' ') : [] };
 }
@@ -48,7 +64,7 @@ const table = {
   // 回环云端：设备码登录、额度、信号源；登录后看板的信号清单自动接到云端（手配过 signalFeed 的不覆盖）
   cloudSignals: { ...feature('业务信号自动成单（回环云端账号、额度和信号源）', true, ['remote/cloud-account.js'], '/flow/cloud'), personal: false, product: false, cloud: true },
   // 手机接力（第 4c 批）：扫码配对、手机看看板和改动、批准 / 中止 / 打回；经云端转发、端到端加密
-  phoneRelay: { ...feature('手机接力（扫码配对，手机看改动和批单）', true, ['remote/phone-relay.js', 'remote/phone-push.js', 'remote/phone-tiers.js', 'local/phone-access.js', 'local/phone-local.js', 'local/phone-channel.js', 'local/public/loop/qr.js'], '/flow/relay'), personal: false, product: false, cloud: true },
+  phoneRelay: { ...feature('手机接力（扫码配对，手机看改动和批单）', true, ['remote/phone-relay.js', 'remote/phone-push.js', 'remote/phone-tiers.js', 'local/phone-access.js', 'local/phone-local.js', 'local/phone-channel.js', 'local/phone-direct.js', 'local/public/loop/qr.js'], '/flow/relay'), personal: false, product: false, cloud: true },
   // 连接 GitHub：用户自己的 GitHub App 设备码登录，列授权仓库、克隆到本机并登记成项目；令牌只在本机窗口服务进程里
   githubConnect: { ...feature('连接 GitHub（设备码登录、克隆授权仓库并登记成项目）', true, ['local/github-connect.js', 'local/public/loop/loop-github.js'], '/api/github'), personal: false, product: false },
   // 回环萌宠（第 1 版）：浮窗、状态联动、动作包导入（导入的包存数据目录 control/pets）；只给本机窗口，手机页不带
@@ -72,4 +88,4 @@ function routeFeature(route) {
   else if (route.startsWith('/api/flow/')) route = route.slice(4);
   return Object.keys(table).find(key => table[key].routes.some(p => route === p || route.startsWith(p + '/')));
 }
-module.exports = { table, enabled, excluded, routeFeature, loopBrand };
+module.exports = { table, enabled, excluded, routeFeature, loopBrand, OFFICIAL_BASE, defaultCloudBase, checkCloudBase };

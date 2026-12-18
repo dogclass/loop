@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('../../tools/test/perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const fs = require('node:fs');
 const fsp = fs.promises;
 const os = require('node:os');
@@ -1405,7 +1406,7 @@ test('性能：30 轮 × 300 文件真 git 仓库预览在 3 秒内且 git 进�
   assert.equal(prev.files.length, 295);
   assert.equal(prev.conflicts.length, 5);
   assert.ok(gitSpawns <= 2 * N_TURNS + 10, `git 进程数 ${gitSpawns} 应 <= ${2 * N_TURNS + 10}`);
-  assert.ok(elapsed < 3000, `预览耗时 ${elapsed}ms 应 < 3000ms`);
+  perfLimit.below(elapsed, 3000, `预览耗时 ${elapsed}ms 应 < 3000ms`);
   t.diagnostic(`30 轮 × 300 文件真 git 预览：${elapsed}ms，git 进程数=${gitSpawns}`);
 });
 

@@ -5480,7 +5480,8 @@ const procCpu = require('./proc-cpu.js');
     if (who !== 'you' && ((p === '/flow/jobs' && b.save_verify) || (p === '/flow/config' && (b.dir !== undefined || b.mcp_approve !== undefined || b.verify_first !== undefined)))) return [403, { error: '请在控制台保存目录的验收设置 / 批准权限' }];
     if (claude && (p === '/flow/pipes' && b.action !== 'run' || p === '/flow/runs' && !['continue', 'stop'].includes(b.action))) return [403, { error: '请在控制台管理流程' }];
     // 凭据请求与带 env 的工具写操作只走专用处理，用户输入和签名都不交给通用审计。
-    if (p === '/flow/idle-sources' || p === '/flow/tools') return handle0(p, M, q, body, who, signedWindow, source, nodeName);
+    if (p === '/flow/idle-sources' || p === '/flow/tools' || (p === '/flow/feishu-app' && b.id === 'test'))
+      return handle0(p, M, q, body, who, signedWindow, source, nodeName);
     const praising = p === '/flow/jobs' && b.action === 'praise';
     const act = praising ? '记住做法' : p === '/flow/jobs' ? '派单' : p === '/flow/config' ? '改工作流设置' : (ACT_NAME[p] || {})[b.action];
     // 先记下对象名字（删除之后就查不到了）
@@ -6769,7 +6770,7 @@ const procCpu = require('./proc-cpu.js');
       if (localControl && p.startsWith('/flow/backup')) return [501, { error: '本机版不提供：备份' }];
       if (p === '/flow/feishu-app') {
         if (M === 'GET' && isWindow) return [200, getFeishu().status()];
-        if (M === 'POST' && signedWindow) return [200, getFeishu().configure(await body())];
+        if (M === 'POST' && signedWindow) return [200, await getFeishu().configure(await body())];
         return [403, { error: '请在控制台窗口设置飞书应用' }];
       }
       if (p === '/flow/acct-pick' && (M === 'GET' || M === 'POST')) {

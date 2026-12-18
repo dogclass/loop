@@ -8,6 +8,15 @@ const store = {
   set(k, v) { try { localStorage.setItem('vpsc.' + k, JSON.stringify(v)); } catch { /* 无痕模式 */ } },
 };
 
+// 网页会话只在浏览器里管理，两个版本的设置页都只打开账号页。
+function cloudSessionsLink(base) {
+  if (!base) return '';
+  let u;
+  try { u = new URL(base); } catch { return ''; }
+  if (u.username || u.password || !(u.protocol === 'https:' || u.protocol === 'http:' && u.hostname === '127.0.0.1')) return '';
+  return `<a class="btn sm" href="${esc(u.origin)}/account#sessions" target="_blank" rel="noopener noreferrer">登录过的浏览器 ↗</a>`;
+}
+
 async function api(p, opts = {}) {
   if (typeof window !== 'undefined' && typeof window.LoopPhone?.request === 'function') return window.LoopPhone.request(p, opts);
   const o = { ...opts, headers: { ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) } };
@@ -1607,22 +1616,97 @@ async function showBackups() {
   } catch (e) { status = e.message; }
   $('#bk-status').textContent = [status, local.status].filter(Boolean).join(' · ');
 }
-async function feishuSettings(id) {
-  const input = $('#fs-app-secret');
-  const fields = id === 'save' ? { appId: $('#fs-app-id').value.trim(), secret: input.value } : {};
-  if (id === 'save') input.value = '';
-  const r = await vps('/flow/feishu-app', id ? { method: 'POST', body: { action: 'feishu-app', id, ...fields } } : {});
-  const board = $('#fs-board-cards');
-  board.checked = r.boardCards !== false;
-  board.disabled = r.boardCards === undefined;
-  const fallback = $('#fs-agy-fallback');
-  fallback.checked = r.agyFallback !== false;
-  fallback.disabled = r.agyFallback === undefined;
-  $('#fs-app-id').value = r.appId;
-  input.placeholder = r.configured ? '已设置' : '';
-  $('#fs-status').textContent = r.configured ? (r.connected ? '长连接已连接' : '等待连接') + ' · ' + (r.bound ? '手机已绑定' : '手机未绑定') : '尚未设置应用';
-  if (['save', 'bind', 'unbind'].includes(id) || r.bound) $('#fs-code').textContent = r.code ? '请在 10 分钟内私聊机器人发送：绑定 ' + r.code : '';
+// 本机版切换导航时会清空原设置页，保留表单节点供回环设置页复用。
+const feishuPanel = $('#fs-panel');
+let feishuSeq = 0, feishuTimer;
+function feishuCopyRow(value, label = '') {
+  return `<div class="fs-copy">${label && `<span>${esc(label)}</span>`}<code>${esc(value)}</code><button type="button" class="btn sm" data-act="fs-copy" aria-label="复制${esc(value)}">复制</button></div>`;
 }
+function feishuSteps({ permissions, event, callback }) {
+  return `<li>登录 <a href="https://open.feishu.cn/" target="_blank" rel="noopener noreferrer">飞书开放平台</a>，进入开发者后台。
+      ${feishuCopyRow('创建企业自建应用')}${feishuCopyRow('机器人', '添加并启用')}</li>
+    <li>在权限管理中，逐项搜索并开通以下权限。
+      ${permissions.map(p => feishuCopyRow(p)).join('')}</li>
+    <li>订阅事件和卡片回调，两处都选「长连接」。
+      ${feishuCopyRow(event, '事件')}${feishuCopyRow(callback, '卡片回调')}${feishuCopyRow('长连接', '订阅方式')}
+      <p class="small">如果平台提示还未连接，请先在下方保存应用并开启私聊，再回去完成订阅。</p></li>
+    <li>从应用后台把这两项的值填到下方。这里的按钮只复制字段名。
+      <div class="fs-keys">${feishuCopyRow('App ID')}${feishuCopyRow('App Secret')}</div>
+      <p class="small">点「测试连接」核对凭据和长连接。测试不会保存应用，也无法检查权限和订阅。首次保存会开启私聊。</p></li>`;
+}
+function showFeishu(r) {
+  const guide = $('#fs-guide'), appId = $('#fs-app-id');
+  if (!guide.dataset.ready && r.setup) {
+    $('#fs-steps').innerHTML = feishuSteps(r.setup);
+    guide.open = !r.configured;
+    guide.dataset.ready = '1';
+  }
+  if (!r.setup) $('#fs-steps').textContent = '请更新控制台服务端后查看向导。';
+  if (appId.value === appId.defaultValue) appId.value = r.appId;
+  appId.defaultValue = r.appId;
+  $('#fs-app-secret').placeholder = r.configured ? '已保存，测试原应用可留空' : '';
+  const on = r.enabled ?? r.configured;
+  $('#fs-enabled').checked = on;
+  $('#fs-enabled').disabled = !r.configured || r.enabled === undefined;
+  for (const [selector, value] of [['#fs-board-cards', r.boardCards], ['#fs-agy-fallback', r.agyFallback]]) {
+    $(selector).checked = value !== false;
+    $(selector).disabled = value === undefined;
+  }
+  $('#fs-status').textContent = !r.configured ? '尚未设置应用' :
+    (on ? r.connected ? '长连接已连接' : '等待连接' : '已关闭') + ' · ' + (r.bound ? '已绑定' : '未绑定');
+  const bind = $('[data-act="fs-bind"]');
+  bind.hidden = r.bound;
+  bind.disabled = !on;
+  bind.textContent = r.pending ? '重新生成绑定码' : '获取绑定码';
+  $('[data-act="fs-unbind"]').hidden = !r.bound;
+  $('#fs-pair-hint').textContent = !r.bound ? '在飞书发布应用后，私聊机器人发送绑定码。' :
+    (on && r.needsPrivateChat ? '请先私聊机器人发「进展」，让卡片能核对私聊来源。' : '') + '换人前请先解绑。';
+  if (r.code) $('#fs-code').innerHTML = '请在 10 分钟内私聊机器人发送以下内容。绑定码只能用一次，最多试 10 次，别发给其他人。' + feishuCopyRow('绑定 ' + r.code);
+  else if (r.bound || !on || r.pending === false) $('#fs-code').textContent = '';
+}
+function refreshFeishu() {
+  if (S.page !== 'settings' || window.LoopPhone) return;
+  if (document.hidden || feishuPanel.disabled) feishuTimer = setTimeout(refreshFeishu, 3000);
+  else feishuSettings();
+}
+async function feishuSettings(id) {
+  if (window.LoopPhone || feishuPanel.disabled) return;
+  // 读取可以和试连并行。只有新读取或成功写入才让旧状态作废，避免向导一直停在「正在读取」。
+  const seq = id ? feishuSeq : ++feishuSeq, result = $('#fs-result'), input = $('#fs-app-secret');
+  const fields = id === 'save' || id === 'test' ? { appId: $('#fs-app-id').value.trim(), secret: input.value } : {};
+  if (id === 'test') { result.className = 'small'; result.textContent = '正在测试飞书长连接…'; }
+  if (id) feishuPanel.disabled = true;
+  try {
+    const r = await vps('/flow/feishu-app', id ? { method: 'POST', body: { action: 'feishu-app', id, ...fields } } : {});
+    if (seq !== feishuSeq) return;
+    if (id === 'test') {
+      if (r.ok !== true) throw Error('没有收到飞书长连接的确认');
+      result.className = 'small ok';
+      result.textContent = '测试通过，飞书长连接可用。' + (fields.secret ? '新填的凭据还未保存。' : '');
+      return;
+    }
+    if (id) feishuSeq++;
+    if (id === 'save') {
+      input.value = '';
+      $('#fs-app-id').value = r.appId;
+      result.textContent = '';
+      toast('飞书应用已保存', 'ok');
+    }
+    showFeishu(r);
+    clearTimeout(feishuTimer);
+    if (r.pending || r.enabled && (!r.connected || r.needsPrivateChat)) feishuTimer = setTimeout(refreshFeishu, 3000);
+  } catch (e) {
+    if (!id && seq !== feishuSeq) return;
+    if (id === 'test') {
+      result.className = 'small bad';
+      result.textContent = '测试失败，' + friendlyErr(e) + '。请核对凭据和网络后再试。';
+    } else if (!id) $('#fs-status').textContent = friendlyErr(e);
+    else throw e;
+  } finally { if (id) feishuPanel.disabled = false; }
+}
+feishuPanel.addEventListener('input', e => {
+  if (e.target.id === 'fs-app-id' || e.target.id === 'fs-app-secret') $('#fs-result').textContent = '';
+});
 function idleRepoRow(r = {}) {
   return `<div class="row"><input aria-label="取活仓库" placeholder="owner/repo" value="${esc(r.repo)}"><input aria-label="工作目录" placeholder="项目目录或 node:节点/项目" value="${esc(r.cwd)}"><button class="btn" data-act="idle-remove">移除</button></div>`;
 }
@@ -1635,7 +1719,7 @@ function showIdleSources(s) {
 function renderSettings() {
   $('[data-act="idle-save"]').disabled = true;
   if (!document.documentElement.hasAttribute('data-loop')) vps('/flow/idle-sources').then(showIdleSources).catch(e => { $('#idle-status').textContent = friendlyErr(e); });
-  feishuSettings().catch(e => { $('#fs-status').textContent = friendlyErr(e); });
+  feishuSettings();
   showBackups().catch(e => { $('#bk-status').textContent = e.message; });
   const st = S.st; if (!st) return;
   const sw = $('#set-chat-switch');
@@ -1650,14 +1734,15 @@ function renderSettings() {
   if (st.notify) { const c = st.notify.cfg; $('#set-nt-on').checked = c.on; $('#set-nt-toast').checked = c.toast; $('#set-nt-toast').disabled = !c.on; $('#set-nt-st').textContent = st.notify.err ? '取事件出错：' + st.notify.err : ''; }
   $('#set-conn').innerHTML = `<dt>服务器</dt><dd>${esc(S.connection.user)}@${esc(pvIp(S.connection.host))}</dd>
     <dt>本机端口</dt><dd>界面 ${location.port} · agent ${st.local.agent} · 终端 ${st.local.ttyd} · 桌面 ${st.local.novnc}</dd>
-    <dt>隧道</dt><dd>${esc(STATE_TEXT[st.tunnel.state])}${st.tunnel.err ? ' · ' + esc(st.tunnel.err) : ''}</dd>`;
+    <dt>隧道</dt><dd>${esc(STATE_TEXT[st.tunnel.state])}${st.tunnel.err ? ' · ' + esc(st.tunnel.err) : ''}</dd>
+    <dt>云端账号</dt><dd>${cloudSessionsLink(S.connection.cloudBase)}</dd>`;
   if (document.activeElement !== $('#set-workdir')) $('#set-workdir').value = st.workDir;
   if (st.kiwiConfigured && !$('#set-apikey').value) $('#set-apikey').placeholder = '已保存（不显示）';
 }
-for (const [selector, option] of [['#fs-agy-fallback', 'fallback'], ['#fs-board-cards', 'board']]) $(selector).addEventListener('change', async ({ target }) => {
-  target.disabled = true;
-  try { await feishuSettings(option + (target.checked ? '-on' : '-off')); }
-  catch (e) { target.checked = !target.checked; target.disabled = false; toast(friendlyErr(e), 'err'); }
+for (const [selector, option] of [['#fs-enabled', ''], ['#fs-agy-fallback', 'fallback-'], ['#fs-board-cards', 'board-']]) $(selector).addEventListener('change', async ({ target }) => {
+  const checked = target.checked;
+  try { await feishuSettings(option + (checked ? 'on' : 'off')); }
+  catch (e) { target.checked = !checked; toast(friendlyErr(e), 'err'); }
 });
 $('#set-auto-opt').addEventListener('change', async ({ target }) => {
   target.disabled = true;
@@ -1829,9 +1914,11 @@ const ACTS = {
   'upd-show': doUpdate,
   'upd-check': checkUpdate,
   'pv-wizard': () => { location.href = '/setup.html'; },
+  'fs-copy': b => copyText(b.previousElementSibling.textContent),
+  'fs-test': () => feishuSettings('test'),
   'fs-save': () => feishuSettings('save'),
   'fs-bind': () => feishuSettings('bind'),
-  'fs-unbind': async () => { if (await ask('解绑飞书手机', { text: '当前手机将失去操作权限。', ok: '解绑' })) await feishuSettings('unbind'); },
+  'fs-unbind': async () => { if (await ask('解绑飞书账号', { text: '当前飞书账号将失去操作权限。', ok: '解绑' })) await feishuSettings('unbind'); },
   'fs-status': () => feishuSettings(),
   'bk-dir': async () => {
     await api('/api/backup/dir', { method: 'POST', body: { dir: $('#bk-dir').value.trim() } });

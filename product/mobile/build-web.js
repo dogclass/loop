@@ -8,7 +8,7 @@
 //   1. 网页推送脚本 m-push.js 换成 app.js（安卓网页视图没有网页推送；app.js 管扫码，并收走提醒用的令牌入口）
 //   2. 配对页加一个「扫一扫」按钮（手机自带相机扫码会打开浏览器，不会回到 App）和扫码层
 // 云端地址写死在 app-boot.js（App 的页面在 tauri.localhost 上，不能用「当前站点」）。从哪来（前面的优先）：
-//   --base → 环境变量 VPSC_CLOUD_BASE（和电脑端回环换云端用的是同一个）→ 官方地址（remote/cloud-account.js 的 OFFICIAL_BASE，全仓库只此一处）
+//   --base → 环境变量 VPSC_CLOUD_BASE（和电脑端回环换云端用的是同一个）→ 官方地址（remote/features.js 的 OFFICIAL_BASE，全仓库只此一处；remote/cloud-account.js 转出）
 // App 的 CSP（src-tauri/tauri.conf.json）里放行的云端也要跟着换：命令行跑时另写 product/mobile/tauri.build.json
 // （不进仓库：这次的版本号 + 换好云端的 CSP），构建 App 时 cargo tauri … --config ../tauri.build.json 合进去。
 //   node product/mobile/build-web.js [--base https://loop.dogclass.cn]

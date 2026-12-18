@@ -8,6 +8,13 @@ const load = require('node:module').createRequire(process.argv[1]);
 const data = process.env.VPSC_DATA, dir = path.join(data, 'control');
 const home = require('node:os').homedir(), project = path.join(home, 'project');
 const marker = 'session-fixture-7a9312';
+// 让暂存包真的走窗口签名、控制面启动和拨号入口，但不访问飞书，也不把返回的凭据写进窗口。
+const fetch = globalThis.fetch, feishuCalls = [];
+globalThis.fetch = async (url, options) => {
+  if (!String(url).startsWith('https://open.feishu.cn/')) return fetch(url, options);
+  feishuCalls.push(url);
+  return { ok: false, json: async () => ({ code: 123, msg: marker }) };
+};
 fs.mkdirSync(project);
 const cp = require('node:child_process'), spawn = cp.spawn;
 gitRepo(project, { 'check.js': 'process.exit(0)' }, { message: '初始', gpgSign: false });
@@ -71,6 +78,17 @@ async function exercise() {
   assert.ok(html.indexOf('src="loop/loop-task.js"') > html.indexOf('src="loop/loop-shell.js"'), '任务页脚本跟在外壳后面'); assert.match(await request('/loop/loop-task.js'), /window\.LPT/);
   assert.ok(html.indexOf('src="loop/loop-pages.js"') > html.indexOf('src="loop/loop-task.js"'), 'AI 账号 / 设置页脚本跟在任务页后面'); assert.match(await request('/loop/loop-pages.js'), /window\.LPP/);
   assert.match(await request('/loop/loop.css'), /html\[data-loop\]/); assert.match(await request('/loop/loop-shell.js'), /pageHook/);
+  assert.match(html, /id="fs-panel"[\s\S]*?建应用向导[\s\S]*?测试连接/);
+  const feishu = '/api/vps/flow/feishu-app', app = { action: 'feishu-app', appId: 'cli_fixture', secret: marker };
+  assert.equal((await request(feishu)).configured, false);
+  assert.equal(feishuCalls.length, 0);
+  assert.match((await request(feishu, { ...app, id: 'test' }, 400)).error, /123/);
+  assert.equal(feishuCalls.length, 1);
+  assert.equal((await request(feishu)).configured, false);
+  assert.equal((await request(feishu, { ...app, id: 'save' })).enabled, true);
+  assert.ok(feishuCalls.length >= 2, '回环控制面保存后应主动建立长连接');
+  assert.ok(feishuCalls.every(url => url === 'https://open.feishu.cn/callback/ws/endpoint'));
+  assert.equal((await request(feishu, { action: 'feishu-app', id: 'off' })).enabled, false);
   const starts = spawns;
   for (const row of Object.values(features.table)) if (!row.loop) {
     for (const p of row.routes) await request(p.startsWith('/api/') ? p : '/api/vps' + p, null, 404);

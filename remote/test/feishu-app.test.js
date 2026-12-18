@@ -18,19 +18,35 @@ function fixture(t, opts = {}) {
     status: 'waiting', steps: [{ type: 'confirm' }], i: 1, name: '测试流程', log: [], jobs: [] };
   const review = { ...run, id: 'manual', wait: { kind: 'approve', job: 'j1', at: Date.now(), manual: true } };
   fs.writeFileSync(path.join(dir, 'flow/runs.json'), JSON.stringify([run, review]));
-  const sign = testWindow(dir), messages = [], chats = [];
+  const sign = testWindow(dir), messages = [], chats = [], endpoints = [], sockets = [];
   let now = Date.now(), app, tokens = 0;
-  const flow = makeFlow({ CONF_DIR: dir, HOME: home, getFeishu: () => app }, { noTimers: true, offlineExecutors: opts.offlineExecutors });
+  const flow = makeFlow({ CONF_DIR: dir, HOME: home, getFeishu: () => app, ...(opts.loop && { edition: 'loop', localControl: true }) },
+    { noTimers: true, offlineExecutors: opts.offlineExecutors });
   const chat = opts.chat || { handle: async (p, m, q, body) => {
     if (m === 'GET') return [200, { id: 'c1', slot: 'one', cwd: opts.chatCwd, msgs: [{ n: 1, role: 'assistant', text: '这次的完整回复' }] }];
     chats.push(await body()); return [200, { id: 'c1' }]; } };
   const fetch = async (url, request) => {
+    if (url.endsWith('/callback/ws/endpoint')) {
+      endpoints.push(JSON.parse(request.body));
+      if (opts.endpoint) return opts.endpoint();
+      return { ok: true, json: async () => ({ code: 0, data: { URL: 'wss://fixture.invalid/ws?service_id=17' } }) };
+    }
     if (url.includes('/auth/')) { tokens++; return { ok: true, json: async () => ({ code: 0, tenant_access_token: 'token', expire: 7200 }) }; }
     assert.ok(url.includes('/messages?')); messages.push(JSON.parse(request.body));
     if (opts.failSend) throw Error('发送失败');
-    return { ok: true, json: async () => ({ code: 0 }) };
+    return { ok: true, json: async () => ({ code: 0, data: { chat_id: opts.sentChatId } }) };
   };
-  const restart = () => { app?.stop(); app = make({ CONF_DIR: dir, flow, chat, fetch, now: () => now }); };
+  const connect = (url, handlers) => {
+    const socket = { url, handlers, frames: [], send(bytes) { this.frames.push(bytes); }, close() { this.closed = true; handlers.close(); } };
+    sockets.push(socket);
+    queueMicrotask(() => opts.failHandshake ? handlers.close() : handlers.open());
+    return socket;
+  };
+  const restart = () => {
+    app?.stop();
+    app = make({ CONF_DIR: dir, flow, chat, fetch, connect, now: () => now });
+    if (opts.loop) app.start();
+  };
   restart();
   t.after(() => app.stop());
   const call = (method, b, from = 'console', route = 'feishu-app') =>
@@ -38,12 +54,312 @@ function fixture(t, opts = {}) {
   const set = (id, fields = {}) => call('POST', sign({ action: 'feishu-app', id, ...fields }), 'client', 'window-action');
   let seq = 0;
   const msg = (who, text, type = 'p2p', message_id) => app.receive({ header: { event_type: 'im.message.receive_v1', event_id: String(++seq) },
-    event: { sender: { sender_type: 'user', sender_id: { open_id: who } }, message: { message_id, chat_type: type, message_type: 'text', content: JSON.stringify({ text }) } } });
-  const click = (value, who = 'me') => app.receive({ header: { event_type: 'card.action.trigger', event_id: String(++seq) },
-    event: { operator: { open_id: who }, action: { value } } });
-  return { dir, home, sign, flow, chat, now: () => now, call, set, msg, click, messages, chats, restart, app: () => app, advance: ms => { now += ms; }, tokens: () => tokens };
+    event: { sender: { sender_type: 'user', sender_id: { open_id: who } },
+      message: { message_id, chat_id: type === 'p2p' ? 'oc_' + who : 'oc_group', chat_type: type, message_type: 'text', content: JSON.stringify({ text }) } } });
+  const click = (value, who = 'me', chatId = 'oc_' + who) => app.receive({ header: { event_type: 'card.action.trigger', event_id: String(++seq) },
+    event: { operator: { open_id: who }, context: { open_chat_id: chatId }, action: { value } } });
+  return { dir, home, sign, flow, chat, now: () => now, call, set, msg, click, messages, chats, endpoints, sockets, restart, app: () => app, advance: ms => { now += ms; }, tokens: () => tokens };
 }
 const creds = { appId: 'cli_test', secret: SECRET };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+test('回环在未配置或已关闭时不拨号，开启、关闭和重启都沿用窗口签名和同一份绑定', async t => {
+  const f = fixture(t, { loop: true });
+  f.app().start();
+  await f.app().tick(); await f.msg('other', '进展');
+  assert.equal((await f.call('GET', {}))[1].enabled, false);
+  assert.equal((await f.set('on'))[0], 400);
+  assert.deepEqual([f.endpoints.length, f.sockets.length, f.tokens()], [0, 0, 0]);
+  for (const id of ['save', 'test', 'on', 'off', 'bind', 'unbind']) {
+    const b = { action: 'feishu-app', id, ...creds };
+    for (const source of ['client', 'console', 'mcp', 'feishu']) assert.equal((await f.call('POST', b, source))[0], 403);
+    assert.equal((await f.call('POST', { ...f.sign(b), id: id === 'off' ? 'on' : 'off' }, 'client', 'window-action'))[0], 403);
+  }
+  assert.equal(f.endpoints.length, 0);
+  await bound(f); await flush();
+  assert.deepEqual(f.endpoints, [{ AppID: creds.appId, AppSecret: SECRET }]);
+  assert.equal(f.app().status().connected, true);
+  const first = f.sockets[0], [, off] = await f.set('off');
+  assert.equal(first.closed, true);
+  assert.deepEqual([off.enabled, off.configured, off.bound, off.connected], [false, true, true, false]);
+  first.handlers.open(); first.handlers.close();
+  assert.equal(f.app().status().connected, false);
+  f.restart(); await flush();
+  await f.msg('me', '派单'); await f.app().notification({ ev: 'Notify', msg: '提醒' }); await f.app().tick();
+  assert.deepEqual([f.endpoints.length, f.sockets.length, f.messages.length, f.chats.length], [1, 1, 1, 0]);
+  assert.equal((await f.set('on'))[1].enabled, true); await flush();
+  assert.equal(f.sockets.length, 2); assert.equal(f.app().status().connected, true);
+  await f.msg('me', '风险审批');
+  assert.equal(JSON.parse(f.messages.at(-1).content).text, '请到电脑控制台操作');
+  f.restart(); await flush();
+  assert.equal(f.sockets.length, 3); assert.equal(f.app().status().bound, true);
+});
+test('回环忽略不完整的旧配置，关闭时丢弃迟到的长连接地址，重复开启不再拨号', async t => {
+  let resolve;
+  const endpoint = new Promise(done => { resolve = done; });
+  const f = fixture(t, { loop: true, endpoint: () => endpoint });
+  const file = path.join(f.dir, 'feishu-app.json');
+  for (const old of [null, { secret: SECRET }, { appId: creds.appId, secret: '  ' }, { boardCards: false }]) {
+    fs.writeFileSync(file, JSON.stringify(old)); f.restart();
+    assert.equal(f.app().status().configured, false);
+  }
+  assert.equal(f.endpoints.length, 0);
+  fs.writeFileSync(file, JSON.stringify(creds)); f.restart();
+  assert.equal(f.endpoints.length, 1, '没有开关字段的旧版应用照常收信');
+  await f.set('off');
+  resolve({ ok: true, json: async () => ({ code: 0, data: { URL: 'wss://fixture.invalid/ws?service_id=17' } }) });
+  await flush();
+  assert.equal(f.sockets.length, 0);
+  await f.set('on'); await f.set('on'); await flush();
+  assert.equal(f.endpoints.length, 2); assert.equal(f.sockets.length, 1);
+});
+test('关闭私聊时主控仍在回应，迟到的额度错误不能再派单，没发出的回复不能当作已发', async t => {
+  const f = fixture(t, { loop: true, chatCwd: '/repo' });
+  await bound(f); await f.msg('me', '读说明');
+  const jobs = captureJobs(t, f), before = f.messages.length;
+  const handle = f.chat.handle;
+  let finish;
+  f.chat.handle = () => new Promise(resolve => { finish = resolve; });
+  f.app().replyReady({ id: 'c1', slot: 'one' }, { n: 1 });
+  const tick = f.app().tick();
+  await f.set('off');
+  finish([200, { msgs: [{ n: 1, text: '读完了' }] }]); await tick;
+  assert.equal(f.messages.length, before);
+  await f.set('on'); f.chat.handle = handle;
+  await f.app().tick();
+  assert.equal(f.messages.length, before + 1);
+  f.chat.handle = (p, m, ...args) => m === 'GET' ? handle(p, m, ...args) : new Promise(resolve => { finish = resolve; });
+  const msg = f.msg('me', '读文档');
+  await flush(); await f.set('off');
+  finish([400, { error: 'usage credits' }]); await msg;
+  assert.equal(jobs.length, 0); assert.equal(f.messages.length, before + 1);
+});
+test('回环关闭后马上重开，旧连接排队的消息和迟到的额度错误不能触发新任务', async t => {
+  const f = fixture(t, { loop: true, chatCwd: '/repo' });
+  await bound(f); await f.msg('me', '查一下进度');
+  const jobs = captureJobs(t, f), before = f.messages.length, handle = f.chat.handle;
+  let finish;
+  f.chat.handle = (p, m, ...args) => m === 'GET' ? handle(p, m, ...args) :
+    new Promise(resolve => { finish = resolve; });
+  const first = f.msg('me', '查磁盘');
+  await flush();
+  const queued = f.msg('me', '改好这份文档');
+  await f.set('off'); await f.set('on');
+  f.chat.handle = handle;
+  finish([400, { error: 'usage credits' }]);
+  await Promise.all([first, queued]);
+  assert.deepEqual([jobs.length, f.chats.length, f.messages.length], [0, 1, before]);
+  await f.msg('me', '继续查进度');
+  assert.equal(f.chats.at(-1).text, '继续查进度');
+});
+test('回环绑定码正好 10 分钟失效，10 次猜错作废，重投不多扣，换人须解绑后重新取码', async t => {
+  const f = fixture(t, { loop: true });
+  await f.set('save', creds);
+  const code = async () => (await f.set('bind'))[1].code;
+  const old = await code();
+  f.advance(600000);
+  await f.msg('me', old); await f.msg('me', '绑定 ' + old);
+  assert.equal(f.app().status().bound, false);
+  const used = await code(), wrong = used === '000000' ? '999999' : '000000';
+  await f.msg('other', '绑定 ' + used, 'group');
+  const state = () => JSON.parse(fs.readFileSync(path.join(f.dir, 'feishu-app.json')));
+  await f.msg('other', wrong, 'p2p', 'retry'); await f.msg('other', wrong, 'p2p', 'retry');
+  assert.equal(state().challenge.tries, 9);
+  f.restart();
+  for (let i = 0; i < 8; i++) await f.msg('other', '绑定 ' + wrong);
+  assert.equal(state().challenge.tries, 1);
+  await f.msg('other', wrong);
+  assert.equal(state().challenge, null);
+  await f.msg('me', used); await f.msg('me', '进展');
+  assert.equal(f.app().status().bound, false);
+  assert.deepEqual([f.tokens(), f.messages.length, f.chats.length], [0, 0, 0]);
+  const valid = await code();
+  f.advance(599999);
+  await Promise.all([f.msg('me', valid), f.msg('stranger', valid)]);
+  assert.equal(state().challenge, null); assert.equal(state().owner, 'me');
+  f.restart();
+  await f.msg('stranger', '进展'); await f.msg('stranger', '派单'); await f.msg('me', '派单', 'group');
+  assert.equal(await f.click({ action: 'approve' }, 'stranger'), undefined);
+  assert.deepEqual(f.messages.map(m => [m.receive_id, JSON.parse(m.content).text]), [['me', '绑定成功']]);
+  assert.equal(f.chats.length, 0);
+  assert.equal((await f.set('bind'))[0], 400);
+  await f.set('unbind');
+  assert.equal(state().p2pHash, undefined);
+  await f.msg('stranger', '绑定 ' + valid);
+  assert.equal(f.app().status().bound, false);
+  const cancelled = await code();
+  await f.set('off'); assert.equal((await f.set('bind'))[0], 400); await f.set('on');
+  await f.msg('stranger', cancelled);
+  assert.equal(f.app().status().bound, false);
+  await f.msg('stranger', '绑定 ' + await code());
+  assert.equal(state().owner, 'stranger');
+});
+test('已绑定的旧 VPS 只从本人私聊或给本人发卡的回执补齐会话信息，不采信转发卡片的来源', async t => {
+  const opts = {}, f = fixture(t, opts);
+  await bound(f);
+  const { h, get } = settingsWindow(f);
+  const value = { action: 'node-approve' };
+  for (const via of ['收到私聊', '发卡回执']) {
+    appConfig(f, { p2pHash: undefined });
+    await h.ctx.ACTS['fs-status']();
+    assert.match(get('fs-pair-hint').textContent, /进展/);
+    // 没有会话信息时只提示本人先私聊，不执行，也不采信这次点击的会话
+    assert.match((await f.click(value, 'me', 'oc_group')).toast.content, /进展/);
+    assert.equal(await f.click(value, 'stranger', 'oc_group'), undefined);
+    if (via === '收到私聊') await f.msg('me', '进展');
+    else {
+      opts.sentChatId = 'oc_me';
+      await f.app().notification({ ev: 'Notify', title: '提醒', msg: '待确认' });
+    }
+    f.restart();
+    await h.ctx.ACTS['fs-status']();
+    assert.doesNotMatch(get('fs-pair-hint').textContent, /进展/);
+    assert.equal(await f.click(value, 'me', 'oc_group'), undefined);
+    assert.equal((await f.click(value)).toast.content, '请到电脑控制台操作');
+    assert.doesNotMatch(fs.readFileSync(path.join(f.dir, 'feishu-app.json'), 'utf8'), /oc_me|oc_group/);
+  }
+});
+test('测试连接实际完成握手，不写凭据、不收信，失败不回显供应商原文，已连接时不重复拨号', async t => {
+  const opts = { loop: true }, f = fixture(t, opts);
+  const b = { action: 'feishu-app', id: 'test', ...creds };
+  assert.equal((await f.call('POST', { ...f.sign(b), secret: 'changed' }, 'client', 'window-action'))[0], 403);
+  assert.equal((await f.set('test', { appId: creds.appId }))[0], 400);
+  assert.equal(f.endpoints.length, 0);
+  assert.deepEqual(await f.set('test', creds), [200, { ok: true }]);
+  assert.equal(f.sockets[0].closed, true);
+  assert.equal(f.app().status().configured, false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'feishu-app.json')), false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'flow/audit.jsonl')), false);
+  opts.failHandshake = true;
+  assert.match((await f.set('test', creds))[1].error, /长连接失败/);
+  opts.failHandshake = false;
+  opts.endpoint = () => ({ ok: false, json: async () => ({ code: 123, msg: SECRET }) });
+  const [status, failed] = await f.set('test', creds);
+  assert.equal(status, 400); assert.match(failed.error, /123/);
+  assert.ok(!JSON.stringify(failed).includes(SECRET));
+  delete opts.endpoint;
+  await bound(f); await flush();
+  const count = f.sockets.length;
+  assert.deepEqual(await f.set('test', { appId: creds.appId }), [200, { ok: true }]);
+  assert.equal(f.sockets.length, count); assert.equal(f.app().status().connected, true);
+  assert.equal((await f.set('test', { appId: 'cli_other' }))[0], 400);
+  assert.deepEqual(f.endpoints.at(-1), { AppID: creds.appId, AppSecret: SECRET });
+});
+function settingsWindow(f, read = async () => (await f.call('GET', {}))[1]) {
+  const { fixture: windowFixture, source } = require('./helpers/loop-window.js');
+  const copied = [], calls = [];
+  const h = windowFixture({ AI: {}, ACTS: {}, copyText: s => copied.push(s), api: async () => ({}), nodeApi: async () => ({}),
+    vps: async (route, options) => {
+      if (route !== '/flow/feishu-app') return {};
+      calls.push(options?.body?.id || 'status');
+      if (!options?.body) return read();
+      assert.equal(options.method, 'POST'); assert.equal(options.body.action, 'feishu-app');
+      const [code, r] = await f.call('POST', f.sign(options.body), 'client', 'window-action');
+      if (code !== 200) throw Error(r.error);
+      return r;
+    } });
+  const form = source('index.html').match(/<fieldset id="fs-panel"[\s\S]*?<\/fieldset>/)[0];
+  assert.match(form, /id="fs-app-secret" type="password"/);
+  assert.match(form, /data-act="fs-test">测试连接/);
+  for (const [, id] of form.matchAll(/id="([^"]+)"/g)) h.add(id, { defaultValue: '' });
+  for (const [, act] of form.matchAll(/data-act="([^"]+)"/g)) h.add('[data-act="' + act + '"]');
+  const get = id => h.elements.get(id);
+  const toggle = get('fs-enabled');
+  toggle.addEventListener = (name, fn) => { toggle[name] = fn; };
+  h.ctx.S.page = 'settings';
+  h.part('app.js', 'const feishuPanel =', 'function idleRepoRow');
+  h.part('app.js', 'for (const [selector, option] of', "$('#set-auto-opt').addEventListener");
+  h.run('Object.assign(ACTS, {' + source('app.js').match(/  'fs-copy':[\s\S]*?(?=  'bk-dir':)/)[0] + '});');
+  return { h, get, copied, calls, toggle };
+}
+test('VPS 设置首次读取尚未完成时测试连接，向导照常显示，保留输入且不自动保存', async t => {
+  const f = fixture(t), initial = require('./helpers/loop-window.js').deferred();
+  const { h, get, calls } = settingsWindow(f, () => initial.promise);
+  h.ctx.document.documentElement.hasAttribute = () => false;
+  h.ctx.S.st = null;
+  h.add('[data-act="idle-save"]');
+  h.ctx.showBackups = async () => {};
+  h.ctx.showIdleSources = () => {};
+  h.part('app.js', 'function renderSettings()', 'for (const [selector, option] of');
+  h.ctx.renderSettings();
+  get('fs-app-id').value = creds.appId; get('fs-app-secret').value = SECRET;
+  await h.ctx.ACTS['fs-test']();
+  assert.match(get('fs-result').textContent, /测试通过/);
+  initial.resolve(f.app().status()); await flush();
+  assert.deepEqual(calls, ['status', 'test']);
+  assert.equal(get('fs-guide').open, true);
+  assert.match(get('fs-pair-hint').textContent, /发布应用/);
+  assert.match(get('fs-steps').innerHTML, /im:message:send_as_bot/);
+  assert.equal(get('fs-app-id').value, creds.appId);
+  assert.equal(get('fs-app-secret').value, SECRET);
+  assert.equal(f.app().status().configured, false);
+});
+test('两版共用向导：逐项复制三项权限，用页面列出的事件和回调走回环长连接收帧', async t => {
+  const { encode, decode } = require('../feishu-frame.js');
+  const opts = { loop: true }, f = fixture(t, opts);
+  const { h, get, copied, calls, toggle } = settingsWindow(f);
+  const page = h.add('page-settings');
+  let panel;
+  h.add('lps-feishu', { append: el => { panel = el; } });
+  h.part('app.js', 'function renderUpdate(', '// ---------------------------------------------------------------- 连接状态');
+  const pages = h.load('pages', 'settings, setPaint, P');
+  await pages.settings(); await flush();
+  assert.equal(panel, get('fs-panel')); assert.equal(get('fs-guide').open, true);
+  const steps = get('fs-steps').innerHTML;
+  assert.match(steps, /自建应用[\s\S]*机器人[\s\S]*权限[\s\S]*事件和卡片回调，两处都选「长连接」[\s\S]*App ID[\s\S]*App Secret/);
+  for (const item of steps.split('<li>').slice(1)) assert.match(item, /data-act="fs-copy"/);
+  for (const [, textContent] of steps.matchAll(/<code>([^<]+)<\/code><button [^>]*data-act="fs-copy"/g))
+    h.ctx.ACTS['fs-copy']({ previousElementSibling: { textContent } });
+  assert.deepEqual(copied.slice(0, 2), ['创建企业自建应用', '机器人']);
+  assert.deepEqual(copied.slice(-3), ['长连接', 'App ID', 'App Secret']);
+  assert.deepEqual(copied.filter(s => s.startsWith('im:')), ['im:message', 'im:message:send_as_bot', 'im:message.p2p_msg:readonly']);
+  const [event, callback] = copied.filter(s => /^(im|card)\./.test(s));
+  assert.deepEqual([event, callback], ['im.message.receive_v1', 'card.action.trigger']);
+  get('fs-app-id').value = creds.appId; get('fs-app-secret').value = SECRET;
+  pages.P.ver = '2'; pages.setPaint();
+  assert.equal(panel, get('fs-panel')); assert.ok(!page.dataset.lpHtml.includes(SECRET));
+  opts.failHandshake = true; await h.ctx.ACTS['fs-test']();
+  assert.match(get('fs-result').textContent, /测试失败/);
+  opts.failHandshake = false; await h.ctx.ACTS['fs-test']();
+  assert.match(get('fs-result').textContent, /测试通过/);
+  assert.equal(f.app().status().configured, false);
+  await h.ctx.ACTS['fs-save'](); await flush();
+  assert.equal(get('fs-app-secret').value, '');
+  assert.equal(toggle.checked, true);
+  await h.ctx.ACTS['fs-bind']();
+  const text = get('fs-code').innerHTML.match(/绑定 \d{6}/)[0], ws = f.sockets.at(-1);
+  async function frame(type, event_type, data) {
+    const payload = Buffer.from(JSON.stringify({ header: { event_type, app_id: creds.appId, event_id: 'frame' + ws.frames.length }, event: data }));
+    await ws.handlers.message(encode({ service: 17, method: 1, headers: { type }, payload }));
+    return JSON.parse(decode(ws.frames.at(-1)).payload);
+  }
+  const message = { chat_id: 'oc_private', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }) };
+  const sender = { sender_type: 'user', sender_id: { open_id: 'me' } };
+  assert.deepEqual(await frame('event', event, { sender, message }), { code: 200 });
+  assert.equal(f.messages.length, 1); assert.equal(f.messages[0].receive_id, 'me');
+  const card = { operator: { open_id: 'me' }, context: { open_chat_id: message.chat_id }, action: { value: { action: 'node-approve' } } };
+  const ack = await frame('card', callback, card);
+  assert.equal(JSON.parse(Buffer.from(ack.data, 'base64')).toast.content, '请到电脑控制台操作');
+  assert.deepEqual(await frame('card', callback, { ...card, operator: { open_id: 'other' } }), { code: 200 });
+  assert.deepEqual(await frame('card', callback, { ...card, context: { chat_type: 'group' } }), { code: 200 });
+  // 回调只带 open_chat_id 时，也不能在另一个会话里操作转发的卡片。
+  assert.deepEqual(await frame('card', callback, { ...card, context: { open_chat_id: 'oc_group' } }), { code: 200 });
+  assert.deepEqual(await frame('event', event, { sender, message: { ...message, chat_type: 'group' } }), { code: 200 });
+  assert.equal(f.messages.length, 1);
+  get('fs-code').textContent = text; // 模拟 DOM 对 innerHTML 的文本同步
+  assert.ok(!page.dataset.lpHtml.includes(text));
+  const timer = [...h.timers.values()].find(x => x.ms === 3000);
+  timer.fn(); await flush();
+  assert.match(get('fs-status').textContent, /长连接已连接.*已绑定/);
+  assert.equal(get('fs-code').textContent, '');
+  toggle.checked = false; await toggle.change({ target: toggle });
+  assert.match(get('fs-status').textContent, /已关闭.*已绑定/);
+  assert.equal(ws.closed, true);
+  const seen = calls.length;
+  h.ctx.LoopPhone = { can: () => false };
+  await pages.settings();
+  assert.doesNotMatch(page.innerHTML, /id="lps-feishu"/);
+  assert.equal(calls.length, seen);
+});
 test('配置只认窗口签名并绑定实际字段，Secret 不出回包、日志和事件', async t => {
   const f = fixture(t), b = { action: 'feishu-app', id: 'save', ...creds };
   const responses = [];
@@ -68,13 +384,13 @@ test('只收私聊，绑定码十分钟失效且一次性，换人必须在窗�
   const code = async () => (await f.set('bind'))[1].code;
   const old = await code(); f.advance(600001);
   await f.msg('stranger', '绑定 ' + old);
-  assert.match(f.messages.at(-1).content, /未绑定/);
+  assert.equal(f.messages.length, 0);
   const valid = await code();
   await f.msg('stranger', '绑定 ' + valid, 'group');
   await f.msg('me', '绑定 ' + valid);
   await f.msg('stranger', '绑定 ' + valid);
   await f.msg('stranger', '做个任务');
-  assert.match(f.messages.at(-1).content, /未绑定/);
+  assert.deepEqual(f.messages.map(m => [m.receive_id, JSON.parse(m.content).text]), [['me', '绑定成功']]);
   assert.equal(f.chats.length, 0);
   assert.notEqual((await f.set('bind'))[0], 200);
   assert.notEqual((await f.set('save', { ...creds, appId: 'cli_other' }))[0], 200);
@@ -90,9 +406,12 @@ test('只收私聊，绑定码十分钟失效且一次性，换人必须在窗�
   await f.msg('me', '进展'); assert.equal(f.chats.length, 1);
   for (let n = 0; n < 7; n++) assert.ok(JSON.parse(f.messages.at(-1).content).text.includes('工作 ' + n));
   assert.equal(f.tokens(), 1);
-  await f.set('unbind'); f.advance(6900001);
+  f.advance(6900001); await f.msg('me', '进展');
+  assert.equal(f.tokens(), 2);
+  const sent = f.messages.length;
+  await f.set('unbind');
   await f.msg('stranger', '绑定 ' + valid);
-  assert.match(f.messages.at(-1).content, /未绑定/); assert.equal(f.tokens(), 2);
+  assert.equal(f.messages.length, sent); assert.equal(f.app().status().bound, false);
 });
 async function bound(f) {
   await f.set('save', creds);
@@ -100,6 +419,55 @@ async function bound(f) {
   assert.match(code, /^\d{6}$/);
   await f.msg('me', '绑定 ' + code);
 }
+test('回环飞书派单仍等电脑允许开跑，卡片批准核对风险和补丁哈希后只交给原节点', async t => {
+  const f = fixture(t, { loop: true }), node = 'local-pc';
+  await bound(f);
+  const post = (route, b) => f.flow.nodes.handle(node, '/node/' + route, { v: 1, ...b });
+  await f.flow.nodes.register(f.sign({ action: 'add', name: node, id: node }));
+  await post('hello', { node, version: 'test', platform: process.platform, concurrency: 1, requiresApproval: true,
+    projects: [{ id: 'demo', label: '测试', path: f.home }], executors: [{ id: 'codex' }] });
+  const [status, job] = await f.call('POST', { entry: 'feishu', via: '飞书对话', executor: 'codex', project: 'demo',
+    mode: 'write', prompt: '修改说明', model: 'fixture', needs_approval: true, pre_review: false, batch: false }, 'mcp', 'jobs');
+  assert.equal(status, 200, job.error);
+  assert.equal(job.status, 'awaiting-start');
+  const notify = async () => {
+    await f.app().notification({ ev: 'Flow', sid: job.id, msg: '等你批准' });
+    return JSON.parse(f.messages.at(-1).content);
+  };
+  const start = await notify();
+  assert.match(JSON.stringify(start), /请到电脑控制台允许开跑/);
+  assert.ok(!start.elements.some(e => e.tag === 'action'));
+  const detail = async source => (await f.flow.handle('/flow/job', 'GET', new URLSearchParams({ id: job.id }), () => ({}), source))[1];
+  const allow = { action: 'node-approve', id: job.id, specHash: require('../node-proto.js').specHash((await detail('console')).start) };
+  assert.equal((await f.call('POST', allow, 'feishu', 'action'))[0], 403);
+  assert.equal((await f.call('POST', f.sign(allow), 'client', 'window-action'))[0], 200);
+  const [spec] = (await post('poll', { running: [] })).jobs;
+  const result = require('./helpers/fake-node.js').fixtureResult(spec);
+  await post('result', result);
+  const j = f.flow._t.jobs().find(x => x.id === job.id);
+  assert.equal(j.status, 'awaiting');
+  const approve = async () => (await notify()).elements.at(-1).actions[0].value;
+  const risky = await approve();
+  j.risk = ['动了防火墙'];
+  assert.ok((await detail('feishu')).phoneBlock.length);
+  assert.equal((await f.click(risky)).toast.content, '请到电脑控制台操作');
+  j.risk = [];
+  assert.deepEqual((await detail('feishu')).phoneBlock, []);
+  const stale = await approve(), patch = path.join(f.dir, 'flow', job.id + '.patch');
+  fs.appendFileSync(patch, '\n');
+  assert.equal((await f.click(stale)).toast.content, '补丁已变，请重新看');
+  assert.equal(j.status, 'awaiting');
+  fs.writeFileSync(patch, Buffer.from(result.patch, 'base64'));
+  const safe = await approve();
+  f.restart();
+  assert.equal(await f.click(safe, 'me', 'oc_group'), undefined, '绑定人在群里点转发卡片也不操作、不回复');
+  assert.equal(j.status, 'awaiting');
+  assert.match((await f.click(safe)).toast.content, /等待节点合入/);
+  assert.equal(j.status, 'applying');
+  assert.equal(j.node, node);
+  const { apply } = await post('poll', { running: [] });
+  assert.deepEqual(apply.map(a => [a.id, a.project, a.sha256]), [[job.id, 'demo', result.sha256]]);
+});
 test('真实 flow 补丁：旧卡哈希、风险和外人被拒；新卡双击只合一次，重启后仍拒重放', { skip: process.platform === 'win32' }, async t => { // 工作流只在 VPS（Linux）上跑，Windows 上目录校验不同
   const f = fixture(t); await bound(f);
   const cwd = path.join(f.home, 'repo'); fs.mkdirSync(cwd);
@@ -149,7 +517,7 @@ test('真实 flow 补丁：旧卡哈希、风险和外人被拒；新卡双击�
   assert.equal((await f.click((await buttons())[0])).toast.content, '请到电脑控制台操作');
   job.pipe = '';
   const [approve] = await buttons();
-  assert.equal((await f.click(approve, 'other')).toast.content, '未绑定');
+  assert.equal(await f.click(approve, 'other'), undefined);
   assert.equal((await f.click({ ...approve, extra: '0'.repeat(64) })).toast.content, '卡片已失效');
   const outcomes = await Promise.all([f.click(approve), f.click(approve)]);
   assert.deepEqual(outcomes.map(r => r.toast.content).sort(), ['已处理', '已处理过这个按钮'].sort());
@@ -315,7 +683,7 @@ test('有没用掉的绑定码时只发 6 位数字也能绑定；码过期后�
   await f.set('save', creds);
   const old = (await f.set('bind'))[1].code; f.advance(600001);
   await f.msg('me', old);
-  assert.match(f.messages.at(-1).content, /未绑定/);
+  assert.equal(f.messages.length, 0);
   assert.equal(f.app().status().bound, false);
   const code = (await f.set('bind'))[1].code;
   await f.msg('me', code);

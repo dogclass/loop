@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const access = require('./phone-access.js');
 const PART = 180 * 1024, WINDOW = 3, MAX = 16 << 20, IDLE = 180000;
 const MAX_LOG = 32 << 20, RECEIPT_TTL = 7 * 864e5, MAX_RUNNING = 2;
+const MAX_VIEWS = 256;
 const ID = /^[\w-]{16,64}$/;
 const REQUEST_KEYS = new Set(['id', 'method', 'path', 'query', 'body', 'headers', 'encoding']);
 const digest = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -16,6 +17,7 @@ const fingerprint = req => digest(JSON.stringify(req, (_, v) => v && typeof v ==
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v));
 const error = (status, text, code) => [status, { error: text, code }];
 const interrupted = () => error(409, '上次操作的结果还没确认，请先在电脑上核对。', 'uncertain');
+const conflict = () => error(409, '请求编号已经用过，请重新核对。', 'id_conflict');
 
 // 只计手机发消息这一路。步骤名全由本机代码给出，编号、路径、账号、内容和报错一律不进日志。
 function sendTimer({ receivedAt, verifiedAt, assembledAt }) {
@@ -140,7 +142,7 @@ function journal({ dir, platform, phone, key, now, seal, unseal }) {
     if (size > MAX_LOG - (2 << 20) && expires < at) prune(at);
     const prior = receipts.get(id);
     if (prior) {
-      if (prior.hash !== hash) return error(409, '请求编号已经用过，请重新核对。', 'id_conflict');
+      if (prior.hash !== hash) return conflict();
       if (pending.has(id)) return pending.get(id);
       return prior.data ? useLog(() => unseal(key, phone, aad, prior.data)) : interrupted();
     }
@@ -166,17 +168,17 @@ function journal({ dir, platform, phone, key, now, seal, unseal }) {
     pending.set(id, result);
     try { return await result; } finally { pending.delete(id); }
   }
-  return { fresh, once, get failed() { return failed; } };
+  return { fresh, once, has: id => receipts.has(id), get failed() { return failed; } };
 }
 
-function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, queue }) {
+function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, queue, directReady }) {
   const clients = new Map();
   function client(phone) {
     if (!clients.has(phone)) {
       const key = keyOf(phone);
       if (!key || !/^rp_[\w-]{12}$/.test(phone)) throw Error('手机配对已失效');
       const log = journal({ dir, platform, key, phone, now, seal, unseal });
-      clients.set(phone, { phoneId: phone, log, stop: new AbortController(), running: new Set() });
+      clients.set(phone, { phoneId: phone, log, stop: new AbortController(), running: new Set(), views: new Map(), viewBytes: 0 });
     }
     return clients.get(phone);
   }
@@ -188,19 +190,34 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
     for (const c of clients.values()) c.stop.abort();
     clients.clear();
   }
+  // 读请求不写盘。换路补发可能晚于下一批甚至一次重新握手，按手机和请求编号保留在途与最近的读取。
+  // 每部手机最多保留一个最大应答的字节数，同时限制小项数。尚未完成的读取不能被重试挤走。
+  function trimViews(c) {
+    const before = now() - IDLE;
+    for (const [id, item] of c.views) {
+      if (item.at >= before && c.views.size <= MAX_VIEWS && c.viewBytes <= MAX) break;
+      if (item.bytes == null) continue;
+      c.viewBytes -= item.bytes;
+      c.views.delete(id);
+    }
+  }
   function expire() {
-    for (const c of clients.values()) if (c.transfer?.at < now() - IDLE) c.transfer = null;
+    for (const c of clients.values()) {
+      if (c.transfer?.at < now() - IDLE) c.transfer = null;
+      trimViews(c);
+    }
   }
   // 每次握手按当前窗口重新取清单。同一手机的这轮下载固定读这份内容，不受另一部手机刷新影响。
   const currentUI = c => c.ui ||= require('./loop-html.js').phoneUI(features);
-  function hello(phone, msg) {
+  function hello(phone, msg, direct) {
     const c = client(phone);
     c.transfer = c.ui = null;
+    c.android = !!direct;
     if (!msg.ui || typeof msg.ref !== 'string' || !ID.test(msg.ref)) return false;
     // 界面文件缺失也要应答，手机才能区分「本次校验失败」和「老版本电脑」。
     let manifest;
     try { manifest = currentUI(c).manifest; } catch { manifest = []; }
-    queue(phone, { k: 'welcome', ref: msg.ref, tiers: access.tiers, manifest });
+    queue(phone, { k: 'welcome', ref: msg.ref, tiers: access.tiers, manifest, direct });
     return true;
   }
   function assets(c, req) {
@@ -218,12 +235,11 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
     return ref ? c.log.once({ id: digest('4c:' + ref), body }, run, signal) : run();
   }
 
-  async function execute(c, req, timing) {
+  async function execute(c, req, timing, tier) {
     const signal = c.stop.signal;
     if (signal.aborted) return access.revoked();
     if (req.kind === 'files') return assets(c, req);
     const { method, path: p, query = '', body, headers = {} } = req;
-    const tier = access.level(method, p, body?.action);
     if (tier === 'pc' || Object.keys(req).some(k => !REQUEST_KEYS.has(k)) ||
         req.encoding !== undefined && (req.encoding !== 'base64' || typeof body !== 'string') ||
         typeof query !== 'string' || query.length > 8192 || !headers || typeof headers !== 'object' || Array.isArray(headers) ||
@@ -250,60 +266,90 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
     if (!timer) return tier === 'view' ? run() : c.log.once(req, run, signal);
     try { return await c.log.once(req, run, signal); } finally { timer.done(); }
   }
-  async function answer(c, input, timing) {
+  async function answer(c, input, timing, direct) {
     const requests = JSON.parse(input);
     if (!Array.isArray(requests) || !requests.length || requests.length > 16 ||
         requests.some(x => !x || typeof x.id !== 'string' || !ID.test(x.id)) ||
         new Set(requests.map(x => x.id)).size !== requests.length) throw Error('请求编号不对');
+    const remember = direct || c.android || directReady?.();
+    trimViews(c);
     const replies = [];
     let length = 2;
     for (const req of requests) {
-      const r = await execute(c, req, timing);
+      const pack = r => JSON.stringify({ id: req.id, status: r[0], body: r[1], headers: r[2], encoding: r[3] });
+      const tier = req.kind === 'files' ? 'files' : access.level(req.method, req.path, req.body?.action);
+      // 正常手机单独发送写操作。即使收到混合批次，也不能沿用首项的名单执行之后的批准。
+      if (replies.length && direct && !await direct.check(tier === 'act')) return;
+      const view = tier === 'view' || tier === 'files';
+      const prior = c.views.get(req.id);
+      let item;
+      if (prior) item = view && prior.hash === fingerprint(req) ? await prior.result : pack(conflict());
+      else if (view && c.log.has(req.id)) item = pack(conflict());
+      else if (view && remember) {
+        const entry = { at: now(), hash: fingerprint(req), result: execute(c, req, timing, tier).then(pack) };
+        c.views.set(req.id, entry);
+        try {
+          item = await entry.result;
+          entry.bytes = Buffer.byteLength(item);
+          c.viewBytes += entry.bytes;
+          trimViews(c);
+        } catch (e) { c.views.delete(req.id); throw e; }
+      } else item = pack(await execute(c, req, timing, tier));
       if (c.stop.signal.aborted) return;
-      const item = JSON.stringify({ id: req.id, status: r[0], body: r[1], headers: r[2], encoding: r[3] });
       const len = Buffer.byteLength(item);
       if (length + len <= MAX - 4096) { replies.push(item); length += len + 1; }
-      else replies.push(JSON.stringify({ id: req.id, status: 413, body: { code: 'too_large', error: '内容太大，请分开查看。' } }));
+      else replies.push(pack(error(413, '内容太大，请分开查看。', 'too_large')));
     }
     return Buffer.from('[' + replies.join(',') + ']');
   }
-  function sendWindow(phone, x, next) {
+  function sendWindow(phone, x, next, reply) {
     const { output, rid, hash } = x;
     const total = Math.ceil(output.length / PART);
     x.start = next;
     x.sent = Math.min(total, next + WINDOW);
     for (let i = next; i < x.sent; i++) {
-      queue(phone, { k: 'response', rid, part: i, size: output.length, sha256: hash,
+      reply(phone, { k: 'response', rid, part: i, size: output.length, sha256: hash,
         data: output.subarray(i * PART, (i + 1) * PART).toString('base64') }, i === next);
     }
   }
-  async function receive(phone, msg, receivedAt = performance.now()) {
+  // 两条路线只换回话的出口。分片、执行名额、吊销信号、随机数和写入回执都按同一台手机管理。
+  async function receive(phone, msg, receivedAt = performance.now(), direct) {
+    const reply = direct?.reply || queue;
     const verifiedAt = performance.now();
     const c = client(phone), { rid, part, size, sha256, data } = msg;
     if (typeof rid !== 'string' || !ID.test(rid)) return;
     let x = c.transfer;
-    const reset = () => queue(phone, { k: 'reset', rid });
+    const reset = () => reply(phone, { k: 'reset', rid });
     if (x?.at < now() - IDLE) c.transfer = x = null;
     if (msg.op === 'next') {
       const n = msg.next;
       if (!x?.output || x.rid !== rid || x.hash !== sha256 || !Number.isInteger(n) || n < x.start || n > x.sent) return reset();
       x.at = now();
       if (n * PART >= x.output.length) c.transfer = null;
-      else sendWindow(phone, x, n);
+      else sendWindow(phone, x, n, reply);
       return;
     }
     if (!Number.isSafeInteger(size) || size < 1 || size > MAX || !Number.isInteger(part) || part < 0 || part * PART >= size ||
         typeof data !== 'string' || data.length > PART * 4 / 3 || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return reset();
     // 换 rid、重新握手或分片超时都不会释放还在执行的名额。满了也不能挤掉当前传输。
-    if (c.running.has(rid) || part === 0 && c.running.size >= MAX_RUNNING)
-      return queue(phone, { k: 'working', rid });
+    if (c.running.has(rid) || part === 0 && c.running.size >= MAX_RUNNING) {
+      // 直连等回话时断开，换路补来的同一片接着等原执行，完成后把结果交给新线路。
+      if (x?.rid === rid && x.direct && x.sha256 === sha256) {
+        await x.direct;
+        if (c.stop.signal.aborted) return;
+        if (c.transfer !== x || !x.output) return reset();
+        sendWindow(phone, x, 0, reply);
+        return;
+      }
+      return reply(phone, { k: 'working', rid });
+    }
     if ((!x || x.rid !== rid) && part === 0) {
       x = c.transfer = { rid, size, sha256, next: 0, chunks: [], timing: { receivedAt, verifiedAt } };
     }
     if (!x || x.rid !== rid || x.size !== size || x.sha256 !== sha256) return reset();
     x.at = now();
-    if (x.output) return sendWindow(phone, x, x.start);
-    const ack = () => queue(phone, { k: 'ack', rid, next: x.next });
+    if (x.output) return sendWindow(phone, x, x.start, reply);
+    const ack = () => reply(phone, { k: 'ack', rid, next: x.next });
     if (part !== x.next) return ack();
     const bytes = Buffer.from(data, 'base64');
     if (bytes.length !== Math.min(PART, size - part * PART) || bytes.toString('base64') !== data) return reset();
@@ -315,18 +361,21 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
     if (digest(input) !== sha256) { c.transfer = null; return reset(); }
     c.running.add(rid);
     try {
-      const output = await answer(c, input, x.timing);
+      const result = answer(c, input, x.timing, direct);
+      if (direct) x.direct = result;
+      const output = await result;
       if (c.stop.signal.aborted || c.transfer !== x) return;
+      if (!output) { c.transfer = null; return reset(); }
       x.output = output;
       x.hash = digest(output);
       x.at = now();
-      sendWindow(phone, x, 0);
+      sendWindow(phone, x, 0, reply);
     } catch (e) {
       if (c.stop.signal.aborted) return;
       if (c.log.failed) throw e;
       if (c.transfer !== x) return;
       c.transfer = null;
-      queue(phone, { k: 'failed', rid, message: '电脑没能保存或核对这次请求，请先刷新查看结果。' });
+      reply(phone, { k: 'failed', rid, message: '电脑没能保存或核对这次请求，请先刷新查看结果。' });
     } finally { c.running.delete(rid); }
   }
   return { hello, receive, legacy, remove, forget: phone => forget(dir, phone), stop, expire,

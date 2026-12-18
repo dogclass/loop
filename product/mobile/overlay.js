@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // 安卓工程是每次构建时由 `cargo tauri android init` 现生成的（src-tauri/gen/android，不进仓库）。
-// 这个脚本在生成之后把我们自己的几处改动补上：应用名、签名。找不到要改的位置就直接失败，
+// 这个脚本在生成之后把我们自己的几处改动补上：应用名、家里直连权限、签名。找不到要改的位置就直接失败，
 // 免得 Tauri 升级后模板变了、我们的改动悄悄没生效。
 //   node product/mobile/overlay.js            （在仓库任意位置跑都行）
 // 签名从环境变量取：ANDROID_KEYSTORE（.jks 路径）、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD。
@@ -11,8 +11,8 @@ const path = require('path');
 const GEN = path.join(__dirname, 'src-tauri', 'gen', 'android');
 const APP_NAME = '回环';
 
-function patch(rel, edits) {
-  const file = path.join(GEN, rel);
+function patch(rel, edits, root = GEN) {
+  const file = path.join(root, rel);
   if (!fs.existsSync(file)) throw Error('没有这个文件（先跑 cargo tauri android init）：' + rel);
   let text = fs.readFileSync(file, 'utf8');
   for (const [what, from, to] of edits) {
@@ -24,6 +24,17 @@ function patch(rel, edits) {
   fs.writeFileSync(file, text);
   console.log('已改', rel);
 }
+
+// 安卓 17 起，目标 SDK 37 的 App 还要声明本地网络权限。只在原生端核对过直连清单后才申请。
+function directPermission(root) {
+  const internet = '<uses-permission android:name="android.permission.INTERNET" />';
+  patch('app/src/main/AndroidManifest.xml', [
+    ['家里直连', internet, internet + '\n    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />'],
+  ], root);
+}
+module.exports = { directPermission };
+if (require.main !== module) return;
+directPermission(GEN);
 
 // 1. 应用名：工程名用英文（中文工程名在 Gradle / Xcode 里容易出问题），桌面图标下显示「回环」
 patch('app/src/main/res/values/strings.xml', [

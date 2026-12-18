@@ -8,6 +8,13 @@
   const shell = globalThis.LoopPhoneShell;
   const db = typeof LoopPhoneStore !== 'undefined' ? LoopPhoneStore : webStore();
   const base = globalThis.LoopPhoneBase; // App 打包时指定固定地址。网页版始终用当前站点，不从网址接收地址。
+  const makeDirect = base && globalThis.LoopPhoneDirect;
+  delete globalThis.LoopPhoneDirect;
+  if (makeDirect) {
+    const hint = document.querySelector('#v-pair .hint');
+    if (hint) hint.textContent = '在电脑的「手机接力」里开启「家里直连」后，App 会优先直连。直连和云端中转都全程加密。';
+  }
+  let direct;
   const fetchRelay = globalThis.LoopPhoneFetch || fetch.bind(globalThis);
   let channel, probe, probeTimer, loadAbort, downloading, deskOnline, readOnly = false, launched = false, mountTried = false, mode = 'old';
   const ST = {
@@ -122,6 +129,7 @@
     clearTimeout(toastT);
     pollAbort?.abort();
     loadAbort?.abort();
+    direct?.stop(); direct = null;
     channel?.stop();
     let cleared;
     if (cred) {
@@ -259,6 +267,7 @@
   function simple(message, locked, retry = true) {
     if (stopped || launched) return;
     clearTimeout(probeTimer);
+    direct?.stop(); direct = null;
     channel?.stop(); channel = null;
     mode = 'old'; readOnly = locked;
     $('loading').hidden = true;
@@ -291,7 +300,7 @@
     if (mode === 'checking') {
       probe = rand(18);
       clearTimeout(probeTimer);
-      await send('hello', { ui: 1 }, true, probe);
+      await send('hello', { ui: 1, ...(makeDirect && { direct: 1 }) }, true, probe);
       if (stopped || document.hidden) return;
       probeTimer = setTimeout(() => {
         if (mode === 'checking' && !document.hidden) simple('电脑还没送来新版界面，已打开简版。', false);
@@ -392,8 +401,22 @@
       if (!m.tiers || typeof m.tiers !== 'object' || Array.isArray(m.tiers)) throw shell.broken();
       const writes = await pendingWrites(cred.phone);
       if (stopped) return;
+      if (makeDirect) {
+        try {
+          direct = makeDirect({ phone: cred.phone, session: probe, rand, seal, unseal, invalid,
+            refresh: (fields, ref) => send('routes', fields, true, ref) });
+          await direct.start(m.direct);
+        } catch { direct?.stop(); direct = null; } // 旧安装包或直连不可用，继续用中继
+        if (stopped) return;
+      }
       channel = shell.channel({
-        tiers: m.tiers, send: (op, fields) => send(op, fields, true), onRevoke: invalid, onChange: changed,
+        tiers: m.tiers, onRevoke: invalid, onChange: changed,
+        async send(op, fields, check) {
+          if (!direct) return send(op, fields, true);
+          const items = await direct.send(op, fields, check);
+          if (!items) { check?.(); return send(op, fields, true, undefined, check); }
+          for (const item of items) channel?.take(item);
+        },
         remember: writes.remember, received: writes.received, duplicate: writes.duplicate, onWriteTimeout: req => writes.recover(req, true),
         progress(received, total) {
           const n = Math.floor(received * 100 / total);
@@ -412,6 +435,7 @@
       await shell.mount(files, channel, loadAbort.signal);
       if (stopped) return;
       mode = 'ready';
+      direct?.show();
       if (needsRefresh) changed();
       for (const req of writes.saved) void writes.recover(req);
     } catch (e) {
@@ -432,19 +456,21 @@
     lastView = next.catch(() => {}); // 原调用者仍收到错误，下一次换单可以继续
     return next;
   }
-  async function sendNow(op, extra = {}, silent = false, ref = rand(9)) {
+  async function sendNow(op, extra = {}, silent = false, ref = rand(9), check) {
     if (!cred || stopped) throw Object.assign(Error('配对已失效'), { status: 401, code: 'revoked' });
     const n = rand(18);
     // 轮到发送时再加密并取时间戳，避免页面在后台排队超过 5 分钟后带着旧时间戳发出被电脑按过期丢掉。
     const pack = async () => {
       if (!cred || !aes || stopped) throw Object.assign(Error('配对已失效'), { status: 401, code: 'revoked' });
-      return { data: await seal({ op, n, t: Date.now(), ref, ...extra }) };
+      const data = await seal({ op, n, t: Date.now(), ref, ...extra });
+      check?.(); // 直连切回中继时，等前台或限流、加密期间也可能已经取消。
+      return { data };
     };
     // 云端每台手机每秒 3 次（拉取也算）：连着点碰上限流就按它说的等一下再发，最多三次
     let r;
     for (let i = 0; ; i++) {
       try { r = await api('POST', '/v1/relay/send', pack); break; }
-      catch (e) { if (!['hello', 'open', 'close', 'request', 'next'].includes(op) || e.status !== 429 || i >= 2) throw e; }
+      catch (e) { if (!['hello', 'open', 'close', 'request', 'next', 'routes'].includes(op) || e.status !== 429 || i >= 2) throw e; }
     }
     if (r.desk) channel?.link(r.desk.online);
     if (!silent && r.desk && !r.desk.online) toast('电脑现在不在线：5 分钟内连上才会处理，超过就作废，到时请重新操作', 6000); // 电脑只收 5 分钟内发出的消息（remote/phone-relay.js SKEW）
@@ -512,12 +538,13 @@
     channel?.link(d.online, d.seenAt);
     if (launched) return;
     if (back && mode === 'old' && !readOnly && shell?.mount && shell.media) recheck('电脑已上线，正在重新连接…');
-    if (d.online) dot('on', '电脑在线');
+    if (d.online) dot('on', makeDirect ? '电脑在线 · 云端中转' : '电脑在线');
     else dot('off', '电脑不在线' + (d.seenAt ? '（' + ago(d.seenAt) + '在线过）' : ''));
     $('board-at').textContent = d.online ? '' : '电脑不在线，看到的是' + (snap ? ago(snap.at) : '之前') + '的内容。';
   }
   document.addEventListener('visibilitychange', () => {
     channel?.pause(document.hidden);
+    direct?.visibility();
     if (document.hidden) {
       // 不再拉取时，也不能因等不到电脑给的界面而误退回简版。
       if (mode === 'checking' && probe) { clearTimeout(probeTimer); needHello = true; }
@@ -535,6 +562,7 @@
 
   function take(m) {
     if (stopped || !m) return;
+    if (m.k === 'routes' || m.k === 'routesChanged') { direct?.take(m); return; }
     if (m.k === 'failed' && m.code === 'pair_required') {
       if (mode === 'checking' && m.ref === probe) {
         clearTimeout(probeTimer);

@@ -1,6 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('./perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -717,7 +718,7 @@ test('插防护脚本不被畸形文档头拖慢：1 MiB 的 doctype + 空格 + 
   const evil = '<!doctype html' + ' '.repeat(MAX_HTML_BYTES - 64) + '<script>evil()</script>';
   const t0 = Date.now();
   const out = injectGuardScript(evil);
-  assert.ok(Date.now() - t0 < 1000, '插脚本耗时 ' + (Date.now() - t0) + ' 毫秒');
+  perfLimit.below(Date.now() - t0, 1000, '插脚本耗时 ' + (Date.now() - t0) + ' 毫秒');
   assert.ok(out.indexOf(GUARD_SCRIPT) >= 0 && out.indexOf(GUARD_SCRIPT) < out.indexOf('evil()'));
   for (const ok of ['<!DOCTYPE html>', '<!doctype html >', '<!DOCTYPE html SYSTEM "about:legacy-compat">']) {
     assert.ok(injectGuardScript(ok + '<p>x</p>').startsWith(ok + GUARD_SCRIPT), ok);

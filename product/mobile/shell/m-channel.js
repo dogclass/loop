@@ -100,7 +100,7 @@
         const x = active = { rid: id(), inbox: [], batch };
         function check() {
           if (stopped) throw stopped;
-          if (batch.every(b => b.done)) throw timeout();
+          if (batch.every(b => b.done)) throw Object.assign(timeout(), { notRelayed: true });
         }
         function wait(ms) {
           return new Promise(resolve => {
@@ -119,14 +119,14 @@
           try {
             if (out) {
               end = Math.min(next + WINDOW, Math.ceil(out.length / PART));
-              await send('next', { rid: x.rid, sha256: outHash, next });
+              await send('next', { rid: x.rid, sha256: outHash, next }, check);
             } else {
               const data = base64(input.subarray(part * PART, (part + 1) * PART));
               if (writes.length) batch[0].sent = true;
-              await send('request', { rid: x.rid, part, data, size: input.length, sha256: hash });
+              await send('request', { rid: x.rid, part, data, size: input.length, sha256: hash }, check);
             }
           } catch (e) {
-            if (e.status === 429 || e.status && e.status < 500) waiting.pop();
+            if (e.status === 429 || e.status && e.status < 500 || e.notRelayed) waiting.pop();
             if (e.status === 401 || e.code === 'revoked') { stop(); onRevoke?.(); throw stopped; }
             if (e.code === 'offline' || e.status && e.status !== 429 && e.status < 500) throw e;
             // 发出后手机断网，电脑可能已经收到。先等现有回话，再用新随机数重传同一片。

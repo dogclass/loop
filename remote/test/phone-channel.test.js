@@ -9,6 +9,11 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const relay = require('../phone-relay.js');
 const hub = require('../../cloud/relay.js');
 const { PART, WINDOW } = require('../../local/phone-channel.js');
+const { PORT } = require('../../local/phone-direct.js');
+const http = require('node:http');
+const { once } = require('node:events');
+const { connect: connectHttp } = require('./fixtures/http-wire.js');
+const { deferred, fixture: windowFixture } = require('./helpers/loop-window.js');
 const digest = b => crypto.createHash('sha256').update(b).digest('hex');
 const rand = () => crypto.randomBytes(16).toString('hex');
 
@@ -536,6 +541,560 @@ test('吊销时中断正在做的操作，丢弃半截请求和已经排队的�
 
 const unpack = m => JSON.parse(Buffer.from(m.data, 'base64').toString('utf8'))[0];
 
+// 只替换网卡和建连。绝不在测试机的真实局域网开放端口，两端仍是 Node HTTP 解析器。
+async function directFixture(t, handle) {
+  const lan = '192.168.20.5', tail = '100.100.30.9', servers = new Map(), occupied = new Set();
+  const interfaces = {
+    wifi: [{ address: lan }, { address: lan }, { address: 'fd00::1' }, { address: '8.8.8.8' }],
+    other: [{ address: '0.0.0.0' }, { address: '127.0.0.1' }, { address: '10.0.0.6', internal: true }, { address: '100.72.3.1' }],
+    Tailscale: [{ address: tail }],
+  };
+  t.mock.method(os, 'networkInterfaces', () => interfaces);
+  const listen = t.mock.method(http.Server.prototype, 'listen', function (port, ip, cb) {
+    assert.equal(port, PORT);
+    assert.ok(!servers.has(ip), '同一地址只监听一次');
+    Object.defineProperty(this, 'listening', { get: () => servers.get(ip) === this });
+    this.close = () => { servers.delete(ip); this.emit('close'); };
+    if (occupied.has(ip)) {
+      process.nextTick(() => this.emit('error', Object.assign(Error('端口被占用'), { code: 'EADDRINUSE' })));
+      return this;
+    }
+    servers.set(ip, this);
+    this.once('listening', cb);
+    process.nextTick(() => this.emit('listening'));
+    return this;
+  });
+  const s = await setup(t, handle);
+  const toggle = on => s.desk.route('POST', null, () => ({ action: 'direct', on }));
+  async function post(data, { phone = s.phone, method = 'POST', path = '/phone/direct', host = lan, type = 'application/json' } = {}) {
+    const server = servers.get(host);
+    assert.ok(server, '只往正在监听的地址发');
+    const body = JSON.stringify({ phone, data });
+    const req = http.request({ createConnection() {
+      const client = connectHttp(server);
+      // 内存流没有 TCP 的对端关闭通知。关监听强断连接时，客户端也应立即收到 EOF。
+      client.peer.once('close', () => { if (!client.peer.writableFinished) client.push(null); });
+      return client;
+    }, method, path,
+      headers: { 'content-type': type, 'content-length': Buffer.byteLength(body), connection: 'close' } });
+    const response = once(req, 'response');
+    req.end(body);
+    const [res] = await response;
+    let text = '';
+    for await (const chunk of res) text += chunk;
+    assert.equal(res.headers['access-control-allow-origin'], undefined);
+    return [res.statusCode, text];
+  }
+  async function direct(m, options) {
+    const n = rand(), [code, text] = await post(s.seal({ ...m, n }), options);
+    assert.equal(code, 200);
+    assert.match(text, /^[\w-]+$/);
+    const answer = relay.unseal(s.key, s.phone, 'd2p', text);
+    assert.equal(answer.n, n);
+    return answer.items;
+  }
+  return { s, toggle, listen, servers, interfaces, occupied, lan, tail, post, direct };
+}
+
+test('家里直连只有回环窗口能开关，设置标出端口和防火墙提示，保存失败恢复原值', async t => {
+  const { dir } = await setup(t, () => [200, {}]);
+  const local = path.join(dir, 'local');
+  fs.mkdirSync(local);
+  t.mock.method(os, 'networkInterfaces', () => ({}));
+  const flow = require('../flow.js')({ HOME: dir, CONF_DIR: local, localControl: true, edition: 'loop',
+    features: require('../features.js').enabled('loop') }, { noTimers: true });
+  const post = (source, on) => flow.handle('/flow/relay', 'POST', new URLSearchParams(), () => ({ action: 'direct', on }), source);
+  for (const source of ['phone', 'relay', 'mcp', 'feishu', 'client']) assert.equal((await post(source, true))[0], 403);
+  const calls = [];
+  const h = windowFixture({ AI: {}, ACTS: {}, vps: async (url, opts) => {
+    calls.push([url, opts.method, { ...opts.body }]);
+    if (calls.length === 2) throw Error('没有存好');
+    return (await post('console', opts.body.on))[1];
+  } });
+  h.part('app.js', 'function renderUpdate(', '// ---------------------------------------------------------------- 连接状态');
+  const page = h.load('pages', 'P, relaySec, setPhoneDirect');
+  h.ctx.S.features.phoneRelay = true;
+  page.P.relay = (await flow.handle('/flow/relay', 'GET', new URLSearchParams(), null, 'console'))[1];
+  assert.equal(page.P.relay.directOn, false);
+  assert.match(page.relaySec(), /家里直连[\s\S]*局域网[\s\S]*43921[\s\S]*Windows[\s\S]*防火墙/);
+  const box = { checked: true };
+  await page.setPhoneDirect(box);
+  assert.deepEqual(calls, [['/flow/relay', 'POST', { action: 'direct', on: true }]]);
+  assert.match(page.relaySec(), /aria-label="家里直连" checked/);
+  assert.match(page.relaySec(), /暂时没有可用的直连地址/);
+  box.checked = false; await page.setPhoneDirect(box);
+  assert.equal(box.checked, true); assert.equal(box.disabled, false);
+  box.checked = false; await page.setPhoneDirect(box);
+  assert.equal(page.P.relay.directOn, false);
+  h.ctx.LoopPhone = { can: () => false };
+  assert.equal(page.relaySec(), '');
+  await page.setPhoneDirect(box); assert.equal(calls.length, 3);
+});
+
+test('家里直连默认不监听，开关持久保存，只在局域网和 Tailscale 网卡开专口，地址只在安卓加密握手中出现', async t => {
+  const { s, toggle, servers, listen, lan, tail, post, direct } = await directFixture(t, () => [200, {}]);
+  assert.equal(s.desk.status().directOn, false);
+  assert.equal((await toggle('true'))[0], 400);
+  assert.equal(listen.mock.callCount(), 0);
+  assert.equal((await toggle(true))[1].directReady, true);
+  assert.deepEqual([...servers.keys()], [lan, tail]);
+  const routes = [lan + ':' + PORT, tail + ':' + PORT];
+  const hello = fields => s.step({ op: 'hello', ui: 1, ref: rand(), ...fields });
+  assert.equal((await hello())[0].direct, undefined);
+  const [{ ref: session, direct: offer }] = await hello({ direct: 1 });
+  const key = crypto.createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(offer.key, 'hex').toString('base64url') } });
+  const check = (grant, serial) => {
+    assert.equal(grant.body, ['loop-direct:v1', s.phone, session, serial, routes.join(',')].join('|'));
+    assert.ok(crypto.verify(null, Buffer.from(grant.body), key, Buffer.from(grant.sig, 'hex')));
+    assert.ok(!crypto.verify(null, Buffer.from(grant.body.replace(lan, '10.0.0.1')), key, Buffer.from(grant.sig, 'hex')));
+  };
+  check(offer, 0);
+  const ref = rand();
+  const [update] = await s.step({ op: 'routes', ref, session, serial: 1 });
+  assert.equal(update.k, 'routes'); assert.equal(update.ref, ref);
+  check(update.direct, 1);
+  assert.ok(!s.history.join('').includes(lan) && !s.history.join('').includes(tail));
+  assert.deepEqual(await direct({ op: 'ping' }, { host: tail }), [{ k: 'pong' }]);
+  for (const opts of [{ method: 'GET' }, { method: 'OPTIONS' }, { path: '/' }, { path: '/flow/relay' },
+    { path: '/phone/direct?a=1' }, { path: '/api/vps/flow/action' }, { type: 'text/plain' }])
+    assert.deepEqual(await post(s.seal({ op: 'ping' }), opts), [404, '']);
+  assert.deepEqual(await post('a'.repeat(360001)), [404, '']);
+  s.restart();
+  await new Promise(setImmediate);
+  assert.equal(s.desk.status().directReady, true);
+  assert.equal((await toggle(false))[1].directOn, false);
+  assert.equal(servers.size, 0);
+  s.restart();
+  assert.equal(servers.size, 0);
+  const [off] = await hello({ direct: 1 });
+  assert.equal(off.direct.body, ['loop-direct:v1', s.phone, off.ref, 0, ''].join('|'));
+  assert.equal(off.direct.key, offer.key);
+});
+
+test('家里直连保存设置失败时不能擅自开启，关掉照样立即停监听并提示重试', async t => {
+  const { s, servers, toggle } = await directFixture(t, () => [200, {}]);
+  const platform = require('../platform/index.js');
+  let writable = false;
+  s.restart({ platform: { ...platform, privateWrite(file, value) {
+    if (!writable && path.basename(file) === 'phone-direct.json') throw Error('只读');
+    return platform.privateWrite(file, value);
+  } } });
+  assert.equal((await toggle(true))[0], 502);
+  assert.equal(servers.size, 0);
+  writable = true;
+  assert.equal((await toggle(true))[1].directReady, true);
+  writable = false;
+  const [status, body] = await toggle(false);
+  assert.equal(status, 502);
+  assert.match(body.error, /本次已停止.*重试/);
+  assert.equal(s.desk.status().directOn, false);
+  assert.equal(servers.size, 0);
+  writable = true;
+  assert.equal((await toggle(false))[0], 200);
+  s.restart();
+  assert.equal(servers.size, 0);
+});
+
+test('家里直连拒绝隧道、协议升级和预检正文，不能绕过受限入口或得到额外回话', async t => {
+  const { toggle, servers, lan } = await directFixture(t, () => assert.fail('不能分发'));
+  await toggle(true);
+  for (const head of [
+    'CONNECT example.invalid:80 HTTP/1.1',
+    'GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket',
+    'POST /other HTTP/1.1\r\nExpect: anything',
+    'POST /phone/direct HTTP/1.1\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: 30',
+  ]) {
+    const client = connectHttp(servers.get(lan));
+    client.peer.once('close', () => client.push(null));
+    client.write(head + '\r\nHost: ' + lan + '\r\n\r\n');
+    let response = '';
+    for await (const chunk of client) response += chunk;
+    assert.match(response, /^HTTP\/1\.1 404 [^\r]+\r\n/i, head);
+    assert.equal(response.split('\r\n\r\n')[1], '');
+  }
+});
+
+test('家里直连只下发已绑定的地址，端口占用时重试、换网时关闭旧地址并通过中继提醒安卓更新', async t => {
+  const { s, toggle, servers, interfaces, occupied, lan, tail } = await directFixture(t, () => [200, {}]);
+  let refresh;
+  const interval = global.setInterval;
+  t.mock.method(global, 'setInterval', (fn, ms, ...args) => {
+    if (ms === 15000) refresh = fn;
+    return interval(fn, ms, ...args);
+  });
+  occupied.add(lan);
+  await toggle(true);
+  assert.deepEqual([...servers.keys()], [tail]);
+  const session = rand();
+  const [first] = await s.step({ op: 'hello', ui: 1, ref: session, direct: 1 });
+  const targets = m => m.direct.body.split('|').at(-1).split(',').filter(Boolean).sort();
+  assert.deepEqual(targets(first), [tail + ':' + PORT]);
+  let serial = 0;
+  async function update(expected) {
+    await refresh();
+    await s.desk.flush();
+    assert.deepEqual(await s.poll(), [{ k: 'routesChanged' }]);
+    const [m] = await s.step({ op: 'routes', ref: rand(), session, serial: ++serial });
+    assert.deepEqual(targets(m), expected.map(ip => ip + ':' + PORT).sort());
+    assert.deepEqual([...servers.keys()].sort(), expected.sort());
+  }
+  occupied.clear();
+  await update([lan, tail]);
+  const next = '172.16.1.11';
+  interfaces.wifi = [{ address: next }];
+  delete interfaces.Tailscale;
+  await update([next]);
+  assert.ok(!s.history.join('').includes(next));
+  delete interfaces.wifi;
+  await update([]);
+  assert.equal(s.desk.status().directReady, false);
+  await toggle(false);
+  interfaces.wifi = [{ address: lan }];
+  await refresh();
+  assert.equal(servers.size, 0, '关闭后旧定时器也不能重开');
+});
+
+test('家里直连的清单没法签名时不下发裸地址，安卓仍然能用加密中继', async t => {
+  const { s, toggle, lan, tail } = await directFixture(t, () => [200, { ok: true }]);
+  await toggle(true);
+  t.mock.method(crypto, 'sign', () => { throw Error('签名不可用'); });
+  const ref = rand();
+  const [hello] = await s.step({ op: 'hello', ui: 1, direct: 1, ref });
+  assert.equal(hello.k, 'welcome');
+  assert.equal(hello.ref, ref);
+  assert.equal(hello.direct, undefined);
+  assert.ok(!JSON.stringify(hello).includes(lan) && !JSON.stringify(hello).includes(tail));
+  assert.equal((await s.connect().request('/flow/summary')).ok, true);
+});
+
+test('家里直连用现有配对密钥核对方向、手机编号、五分钟时间窗；两路共用十分钟随机数记录，重启仍有效', async t => {
+  let calls = 0;
+  const { s, toggle, post } = await directFixture(t, () => [200, { calls: ++calls }]);
+  await toggle(true);
+  const [request] = packet({ id: rand(), method: 'GET', path: '/flow/summary' });
+  const n = rand(), clear = { ...request, n, t: s.time };
+  const other = 'rp_123456789ABC';
+  for (const data of [relay.seal(crypto.randomBytes(32), s.phone, 'p2d', clear), relay.seal(s.key, other, 'p2d', clear),
+    s.seal(clear, 'd2p'), s.seal({ ...clear, t: s.time - 300001 }), s.seal({ ...clear, t: s.time + 300001 }),
+    s.seal({ ...clear, n: 'short' }), s.seal({ ...clear, op: 'approve' }), 'x'])
+    assert.deepEqual(await post(data), [404, '']);
+  assert.deepEqual(await post(s.seal(clear), { phone: other }), [404, '']);
+  assert.equal(calls, 0);
+  const data = s.seal({ ...clear, t: s.time + 300000 });
+  assert.equal((await post(data))[0], 200);
+  assert.deepEqual(await post(s.seal(clear)), [404, '']);
+  await s.raw(data);
+  assert.deepEqual(await s.poll(), []);
+  const second = rand();
+  assert.equal((await s.step({ ...packet({ id: rand(), method: 'GET', path: '/flow/summary' })[0], n: second }))[0].k, 'response');
+  s.restart();
+  await new Promise(setImmediate);
+  for (const nonce of [n, second]) assert.deepEqual(await post(s.seal({ ...request, n: nonce })), [404, '']);
+  assert.equal(calls, 2);
+  s.advance(600001);
+  assert.equal((await post(s.seal({ ...request, n, t: s.time - 300000 })))[0], 200);
+  assert.equal(calls, 3);
+});
+
+test('家里直连和中继之间重建传输号也按请求编号返回同一次读取，手机不能经直连改开关', async t => {
+  let reads = 0;
+  const { s, toggle, direct } = await directFixture(t, () => [200, { value: ++reads }]);
+  await toggle(true);
+  const id = rand(), read = { id, method: 'GET', path: '/flow/summary' };
+  const first = unpack((await s.step(packet(read)[0]))[0]);
+  const viaLan = async req => unpack((await direct(packet(req)[0]))[0]);
+  assert.deepEqual(await viaLan({ path: read.path, method: 'GET', id }), first);
+  assert.equal((await viaLan({ ...read, path: '/flow/job' })).body.code, 'id_conflict');
+  const other = { ...read, id: rand() };
+  const second = await viaLan(other);
+  assert.deepEqual(unpack((await s.step(packet(other)[0]))[0]), second);
+  const denied = await viaLan({ id: rand(), method: 'POST', path: '/flow/relay', body: { action: 'direct', on: false } });
+  assert.equal(denied.body.code, 'pc_only');
+  assert.equal(s.desk.status().directOn, true);
+  assert.equal(reads, 2);
+});
+
+test('换路重试中间即使夹着别的请求和握手，同一编号仍只执行一次，也不能把读改成批准', async t => {
+  let runs = 0;
+  const { s, toggle, direct } = await directFixture(t, () => [200, { value: ++runs }]);
+  await toggle(true);
+  const a = { id: rand(), method: 'GET', path: '/flow/summary' }, b = { ...a, id: rand() };
+  const first = unpack((await direct(packet(a)[0]))[0]);
+  const other = unpack((await s.step(packet(b)[0]))[0]);
+  await s.step({ op: 'hello', ui: 1, direct: 1, ref: rand() });
+  assert.deepEqual(unpack((await s.step(packet(a)[0]))[0]), first);
+  assert.deepEqual(unpack((await direct(packet(b)[0]))[0]), other);
+  const action = { id: a.id, method: 'POST', path: '/flow/action', body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } };
+  assert.equal(unpack((await s.step(packet(action)[0]))[0]).body.code, 'id_conflict');
+  assert.equal(runs, 2);
+});
+
+test('家里直连批准在执行中切回中继，同一片和更换传输编号都只执行一次，另一路先到也一样', async t => {
+  const start = deferred(), hold = deferred();
+  let runs = 0;
+  const { s, toggle, direct } = await directFixture(t, async (p, m, _q, body, source, _node, { phoneId }) => {
+    assert.equal(source, 'phone'); assert.equal(phoneId, s.phone);
+    assert.equal(p, '/flow/action'); assert.equal((await body()).action, 'approve');
+    runs++; start.resolve(); await hold.promise;
+    return [200, { run: runs }];
+  });
+  await toggle(true);
+  const req = { id: rand(), method: 'POST', path: '/flow/action', body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } };
+  const [msg] = packet(req);
+  const running = direct(msg);
+  await start.promise;
+  const fallback = s.step(msg);
+  await new Promise(setImmediate);
+  hold.resolve();
+  const first = unpack((await running)[0]);
+  assert.deepEqual(first.body, { run: 1 });
+  assert.deepEqual(unpack((await fallback)[0]), first);
+  s.restart();
+  await new Promise(setImmediate);
+  assert.deepEqual(unpack((await s.step(packet(req)[0]))[0]), first);
+  const other = { ...req, id: rand() };
+  assert.equal(unpack((await s.step(packet(other)[0]))[0]).body.run, 2);
+  assert.equal(unpack((await direct(packet(other)[0]))[0]).body.run, 2);
+  assert.equal(unpack((await direct(packet({ ...other, body: { ...other.body, id: 'j2' } })[0]))[0]).body.code, 'id_conflict');
+  assert.equal(runs, 2);
+});
+
+test('家里直连用安卓选路器接真实电脑和中继，丢掉首个批准回话或下载的第二个窗口，原样续传', async t => {
+  for (const drop of ['request', 'next']) await t.test(drop, async t => {
+    const approval = drop === 'request', id = rand(), value = approval ? '批准成功' : 'x'.repeat(PART * 4);
+    let runs = 0, lost, maxReply = 0;
+    const { s, toggle, post, lan, tail } = await directFixture(t, (p, m, q, read, source) => {
+      assert.equal(source, 'phone');
+      if (approval) assert.equal(read().action, 'approve');
+      return [200, { run: ++runs, value }];
+    });
+    await toggle(true);
+    const session = rand();
+    const [hello] = await s.step({ op: 'hello', ui: 1, direct: 1, ref: session });
+    // 原生边界只替换实际建连。电脑在断线前已处理完这一片，丢失的是整个加密回话。
+    async function invoke(cmd, args) {
+      if (cmd === 'phone_direct_clear') return;
+      if (cmd === 'phone_direct_routes') {
+        assert.equal(args.body, hello.direct.body);
+        return [0, 1];
+      }
+      if (lost) throw Error('已离开局域网');
+      const msg = relay.unseal(s.key, s.phone, 'p2d', args.data);
+      const [status, text] = await post(args.data, { host: [lan, tail][args.slot] });
+      assert.equal(status, 200);
+      maxReply = Math.max(maxReply, text.length);
+      if (msg.op === drop) { lost = msg; throw Error('回话途中断网'); }
+      return text;
+    }
+    const ctx = { setTimeout, clearTimeout, document: {}, __TAURI__: { core: { invoke } },
+      location: { hostname: 'tauri.localhost', protocol: 'http:', pathname: '/index.html' } };
+    ctx.window = ctx.top = ctx;
+    const js = fs.readFileSync(require.resolve('../../product/mobile/web/direct.js'), 'utf8');
+    vm.runInNewContext(js.replace('__LOOP_DIRECT_BOOT__', rand() + rand()), ctx);
+    const direct = ctx.LoopPhoneDirect({ phone: s.phone, session, rand, seal: s.seal, unseal: data => relay.unseal(s.key, s.phone, 'd2p', data) });
+    t.after(() => direct.stop());
+    await direct.start(hello.direct);
+    const phone = s.shell.channel({ tiers: hello.tiers, async send(op, fields) {
+      const items = await direct.send(op, fields) || await s.step({ op, ...fields });
+      for (const item of items) phone.take(item);
+    } });
+    t.after(() => phone.stop());
+    const reply = approval ? await phone.request('/flow/action', { requestId: id, method: 'POST',
+      body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } }) : await phone.request('/flow/summary', { requestId: id });
+    assert.equal(reply.value, value);
+    assert.equal(reply.run, 1); assert.equal(runs, 1);
+    const retry = s.sent.filter(m => ['request', 'next'].includes(m.op));
+    assert.equal(retry.length, 1); assert.equal(retry[0].op, drop);
+    assert.equal(retry[0].rid, lost.rid);
+    assert.equal(retry[0].sha256, lost.sha256);
+    if (approval) {
+      assert.equal(unpack(lost).id, id);
+      assert.equal(lost.data, retry[0].data);
+    } else {
+      assert.equal(retry[0].next, WINDOW);
+      assert.ok(maxReply > 360000 && maxReply <= 1 << 20, '三个分片经一次加密后仍在原生回话上限内');
+    }
+  });
+});
+
+test('家里直连每次核对当前配对，长时间离线、列表不全、过期、吊销或密钥删除时都拒绝', async t => {
+  for (const why of ['断网', '缺到期时间', '到期', '本机吊销', '云端吊销', '密钥已删', '身份失效', '重复记录', '列表损坏']) await t.test(why, async t => {
+    let runs = 0;
+    const { s, toggle, post } = await directFixture(t, () => [200, { run: ++runs }]);
+    await toggle(true);
+    const request = () => post(s.seal(packet({ id: rand(), path: '/flow/jobs', method: 'POST' })[0]));
+    assert.equal((await request())[0], 200);
+    if (why === '本机吊销') await s.desk.revoke(s.phone);
+    if (why === '云端吊销') s.cloud.revoke(s.device, s.phone); // 还没等到下一轮 pull
+    if (why === '密钥已删') fs.unlinkSync(path.join(s.dir, 'relay-keys.json'));
+    if (why === '身份失效') s.intercept(() => new Response('{}', { status: 401 }));
+    if (why === '断网') { s.advance(180000); s.intercept(() => new Response('{}', { status: 503 })); }
+    if (why === '到期' || why === '缺到期时间')
+      s.intercept(() => Response.json({ list: [{ id: s.phone, exp: why === '到期' ? s.time : undefined }] }));
+    if (why === '重复记录') s.intercept(() => Response.json({ list: Array(2).fill({ id: s.phone, exp: s.time + 60000 }) }));
+    if (why === '列表损坏') s.intercept(() => Response.json({ list: [{ id: [s.phone] }, { id: s.phone, exp: s.time + 60000 }] }));
+    assert.deepEqual(await request(), [404, ''], why);
+    assert.equal(runs, 1, why);
+  });
+});
+
+test('家里直连等配对名单时关开关、切账号、吊销、删密钥或超时，迟到的有效名单也不能触发批准', async t => {
+  for (const why of ['关开关', '切账号', '吊销', '删密钥', '超时']) await t.test(why, async t => {
+    let runs = 0;
+    const { s, toggle, post, servers } = await directFixture(t, () => [200, { run: ++runs }]);
+    await toggle(true);
+    const checking = deferred(), release = deferred();
+    s.intercept((url, opts) => {
+      if (url.pathname !== '/v1/relay/phones') return;
+      checking.resolve(opts);
+      return release.promise;
+    });
+    const [msg] = packet({ id: rand(), method: 'POST', path: '/flow/action', body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } });
+    const pending = post(s.seal(msg));
+    const check = await checking.promise;
+    assert.equal(check.method, 'GET'); assert.equal(check.body, undefined);
+    const list = s.cloud.phones(s.device);
+    if (why === '关开关') {
+      const closed = assert.rejects(pending, { code: 'ECONNRESET' });
+      await toggle(false); assert.equal(servers.size, 0);
+      await closed;
+    }
+    if (why === '切账号') s.desk.accountChanged();
+    if (why === '吊销') await s.desk.revoke(s.phone);
+    if (why === '删密钥') fs.unlinkSync(path.join(s.dir, 'relay-keys.json'));
+    if (why === '超时') s.advance(2001);
+    release.resolve(Response.json({ list }));
+    if (why !== '关开关') assert.deepEqual(await pending, [404, '']);
+    else await new Promise(setImmediate);
+    assert.equal(runs, 0);
+  });
+});
+
+test('本机吊销立即中断已分发的直连操作，迟到的回话不能发回手机或重建记录', async t => {
+  const entered = deferred(), finish = deferred();
+  const { s, toggle, post } = await directFixture(t, async (_p, _m, _q, _b, _source, _, { signal }) => {
+    entered.resolve(signal);
+    await finish.promise;
+    return [200, { result: '不再可读' }];
+  });
+  await toggle(true);
+  const [msg] = packet({ id: rand(), path: '/flow/jobs', method: 'POST' });
+  const pending = post(s.seal(msg));
+  const signal = await entered.promise;
+  await s.desk.revoke(s.phone);
+  assert.equal(signal.aborted, true);
+  finish.resolve();
+  assert.deepEqual(await pending, [404, '']);
+  assert.deepEqual(await post(s.seal(msg)), [404, '']);
+  assert.ok(!fs.readdirSync(s.dir).some(file => file.startsWith('relay-' + s.phone + '-')));
+});
+
+test('家里直连不能趁凭据到期前把多项操作排进同一个包，到期后的批准不得分发', async t => {
+  const paths = [];
+  const { s, toggle, post } = await directFixture(t, async p => {
+    paths.push(p);
+    s.advance(2000);
+    return [200, {}];
+  });
+  await toggle(true);
+  s.intercept(() => Response.json({ list: [{ id: s.phone, exp: s.time + 1000 }] }));
+  const input = Buffer.from(JSON.stringify([{ id: rand(), method: 'GET', path: '/flow/summary' },
+    { id: rand(), method: 'POST', path: '/flow/action', body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } }]));
+  assert.deepEqual(await post(s.seal({ op: 'request', rid: rand(), part: 0, size: input.length,
+    sha256: digest(input), data: input.toString('base64') })), [404, '']);
+  assert.deepEqual(paths, ['/flow/summary']);
+});
+
+test('家里直连同一批的前一项还在等待时，云端已吊销或无法复核，下一项不能沿用旧名单批准', async t => {
+  for (const reason of ['云端吊销', '云端不可达']) await t.test(reason, async t => {
+    const paths = [], ready = deferred(), release = deferred();
+    const { s, toggle, post } = await directFixture(t, async p => {
+      paths.push(p);
+      ready.resolve();
+      await release.promise;
+      return [200, {}];
+    });
+    await toggle(true);
+    const input = Buffer.from(JSON.stringify([{ id: rand(), method: 'GET', path: '/flow/summary' },
+      { id: rand(), method: 'POST', path: '/flow/action', body: { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) } }]));
+    const result = post(s.seal({ op: 'request', rid: rand(), part: 0, size: input.length,
+      sha256: digest(input), data: input.toString('base64') }));
+    await ready.promise;
+    if (reason === '云端吊销') s.cloud.revoke(s.device, s.phone);
+    else s.intercept(() => new Response('{}', { status: 503 }));
+    release.resolve();
+    assert.deepEqual(await result, [404, '']);
+    assert.deepEqual(paths, ['/flow/summary']);
+  });
+});
+
+test('家里直连的本地密钥已删除，再给其他手机配对也不会把旧密钥写回去', async t => {
+  const { s, toggle, post } = await directFixture(t, () => [200, {}]);
+  await toggle(true);
+  const file = path.join(s.dir, 'relay-keys.json');
+  fs.unlinkSync(file);
+  const { pairId } = await s.desk.pair();
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(saved.pending[pairId]);
+  assert.equal(saved.phones[s.phone], undefined);
+  assert.equal(s.desk.isPaired(s.phone), false);
+  assert.deepEqual(await post(s.seal({ op: 'ping' })), [404, '']);
+});
+
+test('家里直连失败到回落中继之间删掉本机密钥，重传不能凭内存里的旧配对继续批准', async t => {
+  let runs = 0;
+  const { s, toggle, post } = await directFixture(t, () => [200, { run: ++runs }]);
+  await toggle(true);
+  await s.step({ op: 'hello', ui: 1, direct: 1, ref: rand() });
+  const [msg] = packet({ id: rand(), method: 'POST', path: '/flow/action', body: { action: 'approve', id: 'j1', sha256: 'b'.repeat(64) } });
+  s.intercept(url => url.pathname === '/v1/relay/phones' ? new Response('{}', { status: 503 }) : null);
+  assert.deepEqual(await post(s.seal(msg)), [404, '']);
+  fs.unlinkSync(path.join(s.dir, 'relay-keys.json'));
+  assert.deepEqual(await s.step(msg), []);
+  assert.equal(s.desk.isPaired(s.phone), false);
+  assert.equal(runs, 0);
+});
+
+test('家里直连按手机隔离密钥、随机数和回执，吊销其中一部不会影响另一部', async t => {
+  const owners = [];
+  const { s, toggle, post } = await directFixture(t, (_p, _m, _q, _read, _source, _node, { phoneId }) => {
+    owners.push(phoneId);
+    return [200, { phoneId }];
+  });
+  const other = await anotherPhone(s);
+  await toggle(true);
+  const [msg] = packet({ id: rand(), method: 'POST', path: '/flow/jobs', body: { title: '同一编号' } });
+  const clear = { ...msg, t: s.time, n: rand() };
+  const send = (phone, key, body) => post(relay.seal(key, phone, 'p2d', body), { phone });
+  assert.deepEqual(await send(other.id, s.key, clear), [404, '']);
+  for (const [phone, key] of [[s.phone, s.key], [other.id, other.key]]) {
+    const [status, reply] = await send(phone, key, clear);
+    assert.equal(status, 200);
+    assert.equal(unpack(relay.unseal(key, phone, 'd2p', reply).items[0]).body.phoneId, phone);
+  }
+  await s.desk.revoke(s.phone);
+  const again = { ...clear, n: rand() };
+  assert.deepEqual(await send(s.phone, s.key, again), [404, '']);
+  assert.equal((await send(other.id, other.key, again))[0], 200);
+  assert.deepEqual(owners, [s.phone, other.id]);
+});
+
+test('家里直连不能向本机已删除密钥的手机下发地址，配对文件损坏时重启也拒绝直连', async t => {
+  const { s, toggle, post } = await directFixture(t, () => [200, {}]);
+  await toggle(true);
+  const file = path.join(s.dir, 'relay-keys.json');
+  const session = rand();
+  const [hello] = await s.step({ op: 'hello', ui: 1, direct: 1, ref: session });
+  assert.ok(hello.direct);
+  fs.writeFileSync(file, '{"phones":{}}');
+  assert.deepEqual(await s.step({ op: 'routes', session, ref: rand(), serial: 1 }), []);
+  assert.equal(s.desk.isPaired(s.phone), false);
+  fs.writeFileSync(file, '{"phones":null}');
+  s.restart();
+  await new Promise(setImmediate);
+  assert.deepEqual(await post(s.seal({ op: 'ping' })), [404, '']);
+});
+
 test('重启只截掉残缺尾行，完整的随机数、回执和未完成的占号仍有效', async t => {
   let runs = 0;
   const s = await setup(t, () => [201, { runs: ++runs }]);
@@ -592,7 +1151,7 @@ async function anotherPhone(s) {
   send({ op: 'hello', ui: 1, ref: rand() });
   await s.desk.pullOnce('0');
   assert.equal((await feed())[0].k, 'welcome');
-  return { id, send, feed };
+  return { id, key, send, feed };
 }
 
 test('同一批里一部手机记录损坏、占用或追加失败，只回它重新配对，另一部照常收发', async t => {

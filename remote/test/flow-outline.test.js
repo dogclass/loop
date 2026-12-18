@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const perfLimit = require('../../tools/test/perf-limit.js'); // 墙钟性能上限只在 VPS 全量里卡
 const { outline, createReadHistory, MAX_READ_BYTES, HISTORY_TTL_TURNS, HISTORY_TTL_MS, HEAD_BYTES } = require('../flow-outline.js');
 
 function check(file, code, expected) {
@@ -280,7 +281,7 @@ test('病态长行不拖慢大纲：标题后跟十几万个空白、井号、�
   for (const text of cases) {
     const started = Date.now();
     outline('x.md', text + '\n\n## 尾\n');
-    assert.ok(Date.now() - started < 1000, text.slice(0, 6) + ' 用了 ' + (Date.now() - started) + ' 毫秒');
+    perfLimit.below(Date.now() - started, 1000, text.slice(0, 6) + ' 用了 ' + (Date.now() - started) + ' 毫秒');
   }
   const out = outline('x.md', '# 标题 ##\n\n## 带#号 #\n\n### C#\n\n#### 尾 #   \n');
   assert.match(out, /1-7 # 标题\n/);

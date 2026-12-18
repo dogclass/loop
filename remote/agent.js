@@ -495,7 +495,7 @@ if (codeSession) {
   process.once?.('disconnect', closeCode);
 }
 feishu = require('./feishu-app.js')({ CONF_DIR, flow, board: flow, chat: flowChat, events: notify.events });
-if (!localControl) feishu.start();
+if (!localControl || loop) feishu.start(); // 只在控制面收信。未配置或已关闭时不拨号。
 const shadow = !localControl && require('./shadow.js')({ listSlotNames, slotPaths }); // 自动存档（影子仓库）：/shadow/*
 const syncSt = !localControl && require('./sync.js'); // 文件同步（Syncthing）：/sync/info、/sync/client、/sync/api/rest/*
 const ai = (!localControl || loop) && (features.accounts || features.usageLocal || features.quotaProbe) && require('./ai.js')({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, loop, features, busyChat: (slot) => flowChat?.accountInUse?.(slot) || codeSession?.accountInUse?.(slot) || '',

@@ -66,7 +66,7 @@ function fixture(t) {
     event: { sender: { sender_type: 'user', sender_id: { open_id: who } },
       message: { chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }), ...fields } } });
   f.click = async (value, who = owner) => (await f.app.receive({ header: { event_type: 'card.action.trigger', event_id: 'c' + ++seq },
-    event: { operator: { open_id: who }, action: { value } } })).toast.content;
+    event: { operator: { open_id: who }, action: { value } } }))?.toast.content;
   f.last = () => messages.at(-1);
   f.body = () => f.last().content.elements?.[0].text.content ?? f.last().content.text;
   f.buttons = () => Object.fromEntries(f.last().content.elements.flatMap(e => (e.actions || []).map(b => [b.text.content, b.value])));
@@ -172,7 +172,7 @@ test('按钮按标签通过率取前三位，验签、一次性、熔断和节�
   await f.msg(ticket.id);
   const buttons = f.buttons();
   assert.deepEqual(Object.keys(buttons), ['收下', '指派给 乙', '指派给 甲', '指派给 丙', '我来']);
-  assert.equal(await f.click(buttons['收下'], 'else'), '未绑定');
+  assert.equal(await f.click(buttons['收下'], 'else'), undefined);
   assert.equal(await f.click({ ...buttons['收下'], ifVersion: 8 }), '卡片已失效');
   assert.equal(await f.click({ ...buttons['我来'], extra: { kind: 'master' } }), '卡片已失效');
   assert.equal(await f.click(buttons['收下']), '已处理');

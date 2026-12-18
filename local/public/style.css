@@ -255,6 +255,28 @@ table.files { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* 设置 */
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); margin: 12px 0; }
 .field input { color: var(--text); }
+#fs-panel { border: 0; min-width: 0; padding: 0; margin: 0; }
+#fs-panel > .row:first-child { margin-top: 0; }
+#fs-panel .chk { padding: 0; white-space: normal; }
+#fs-panel > .chk { margin-top: 10px; }
+#fs-panel p { margin: 8px 0; }
+#fs-panel :is(p, #fs-code):empty { display: none; }
+#fs-guide { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); }
+#fs-guide summary { cursor: pointer; font-weight: 600; }
+#fs-guide a { color: var(--link); }
+#fs-steps { margin: 8px 0 0; padding-left: 1.5em; }
+#fs-steps li + li { margin-top: 12px; }
+#fs-steps li::marker { color: var(--muted); font-weight: 600; }
+.fs-copy { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.fs-copy span { color: var(--muted); font-size: 12px; }
+.fs-copy code { overflow-wrap: anywhere; min-width: 0; user-select: all; }
+.fs-copy .btn { flex: none; margin-left: auto; min-height: 26px; padding: 2px 8px; }
+.fs-keys { display: flex; flex-wrap: wrap; column-gap: 20px; }
+.fs-pair { border-top: 1px solid var(--line); padding-top: 12px; }
+#fs-result.ok, #fs-code code { color: var(--ok-text); }
+#fs-result.bad { color: var(--bad-text); }
+#fs-code { margin-top: 8px; }
+#fs-code code { font-size: 16px; font-weight: 600; }
 .cmp { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 12px; }
 .cmp th, .cmp td { border-bottom: 1px solid var(--line); padding: 8px 8px; text-align: right; font-variant-numeric: tabular-nums; }
 .cmp th:first-child, .cmp td:first-child { text-align: left; }

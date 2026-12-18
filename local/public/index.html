@@ -674,12 +674,33 @@
       </div>
       <div class="card">
         <h3>飞书应用</h3>
-        <label class="field">App ID<input id="fs-app-id" placeholder="cli_…"></label>
-        <label class="field">App Secret<input id="fs-app-secret" type="password" autocomplete="new-password"></label>
-        <div class="row wrap"><button class="btn primary" data-act="fs-save">保存应用</button><button class="btn" data-act="fs-bind">绑定手机</button><button class="btn" data-act="fs-unbind">解绑</button><button class="btn" data-act="fs-status">刷新状态</button></div>
-        <label class="chk"><input type="checkbox" id="fs-board-cards" disabled> 看板卡片</label>
-        <label class="chk"><input type="checkbox" id="fs-agy-fallback" disabled> Claude 额度紧时把飞书派的活交给反重力</label>
-        <p class="small" id="fs-status" role="status"></p><p class="small" id="fs-code" role="status"></p>
+        <fieldset id="fs-panel" aria-label="飞书应用">
+          <div class="row wrap">
+            <label class="chk"><input type="checkbox" id="fs-enabled" disabled> 开启飞书私聊</label>
+            <span id="fs-status" class="small grow" role="status">正在读取…</span>
+            <button class="btn sm" data-act="fs-status">刷新状态</button>
+          </div>
+          <p class="small">只接受一个飞书账号的私聊，忽略群聊。关闭后停止收发，保留应用和绑定。</p>
+          <details id="fs-guide">
+            <summary>建应用向导</summary>
+            <ol id="fs-steps"><li>正在读取应用配置要求…</li></ol>
+          </details>
+          <label class="field">App ID<input id="fs-app-id" placeholder="cli_…" autocomplete="off" spellcheck="false"></label>
+          <label class="field">App Secret<input id="fs-app-secret" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <div class="row wrap">
+            <button class="btn sm" data-act="fs-test">测试连接</button>
+            <button class="btn sm primary" data-act="fs-save">保存应用</button>
+          </div>
+          <p class="small" id="fs-result" role="status"></p>
+          <div class="row wrap fs-pair">
+            <button class="btn sm" data-act="fs-bind" disabled>获取绑定码</button>
+            <button class="btn sm danger" data-act="fs-unbind" hidden>解绑</button>
+            <span class="small" id="fs-pair-hint"></span>
+          </div>
+          <div class="small" id="fs-code" role="status"></div>
+          <label class="chk"><input type="checkbox" id="fs-board-cards" disabled> 看板卡片</label>
+          <label class="chk"><input type="checkbox" id="fs-agy-fallback" disabled> Claude 额度紧时把飞书派的活交给反重力</label>
+        </fieldset>
       </div>
       <div class="card">
         <h3>AI 工作流</h3>

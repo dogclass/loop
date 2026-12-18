@@ -8,26 +8,12 @@ const os = require('os');
 const path = require('path');
 const { readResponseJson } = require('./jsonfile.js');
 
-// 默认云端：官方地址。自建云端（开源 Fork）设环境变量 VPSC_CLOUD_BASE 换掉默认值；格式不对（不是 https，也不是本机 127.0.0.1）就照旧用官方地址。
-// 用户在设置页另填的地址（cloud.json 的 base）仍然优先。
-const OFFICIAL_BASE = 'https://loop.dogclass.cn';
-function defaultBase(env = process.env) {
-  const raw = String(env.VPSC_CLOUD_BASE || '').trim();
-  if (!raw) return OFFICIAL_BASE;
-  try { return checkBase(raw); } catch { return OFFICIAL_BASE; }
-}
+// 和 VPS 版共用默认云端；回环设置页另填的地址（cloud.json 的 base）优先。
+const { OFFICIAL_BASE, defaultCloudBase: defaultBase, checkCloudBase: checkBase } = require('./features.js');
 const DEFAULT_BASE = defaultBase();
 const ID = /^[\w-]{1,40}$/;
 
 function readVersion() { try { return fs.readFileSync(path.join(__dirname, '..', 'VERSION'), 'utf8').trim(); } catch { return ''; } }
-
-// 只认 https，或本机 http://127.0.0.1（测试、自己在本机起云端）；只留源站，不要路径和账号密码
-function checkBase(raw) {
-  let u;
-  try { u = new URL(String(raw || '').trim()); } catch { throw Error('云端地址格式不对'); }
-  if (u.username || u.password || !(u.protocol === 'https:' || u.protocol === 'http:' && u.hostname === '127.0.0.1')) throw Error('云端地址要用 https://（本机测试可以用 http://127.0.0.1）');
-  return u.origin;
-}
 
 function quotaText(q) {
   if (!q) return '';

@@ -11,19 +11,37 @@ const { ymd } = require('./time.js');
 const BOARD_LIMIT = '今天的看板卡片已到上限，其余请到电脑看';
 const BOARD_STATUS = { triage: '待分拣', todo: '待办', doing: '进行中', review: '待审', blocked: '卡住', done: '完成', cancelled: '已取消' };
 const DAY = 86400e3, DESKTOP = '请到电脑控制台操作';
+// 权限和订阅在飞书开放平台设置。两版窗口从这里取向导内容，收信也按这里的名称分发。
+const SETUP = {
+  permissions: ['im:message', 'im:message:send_as_bot', 'im:message.p2p_msg:readonly'],
+  event: 'im.message.receive_v1', callback: 'card.action.trigger',
+};
+const validCredentials = (appId, secret) => typeof appId === 'string' && /^cli_[a-zA-Z0-9]{1,64}$/.test(appId) &&
+  typeof secret === 'string' && secret.length <= 512 && secret.trim().length > 0;
 // 手机派的对话没地方选模型：没选过就用 Opus（账号默认可能是要额外付费的模型，11-28 默认 Fable 5.2 报 usage credits）
 const PHONE_MODEL = 'claude-opus-5-5';
 const plain = content => ({ tag: 'plain_text', content: String(content) });
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+const chatHash = id => typeof id === 'string' && id ? digest(id) : undefined;
+const unbound = () => ({ owner: '', binding: '', p2pHash: undefined, chatId: '', replies: [], board: undefined, challenge: null });
 const toast = content => ({ toast: { type: 'info', content } });
 
 module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch = globalThis.fetch, connect = wsConnect,
   now = Date.now, random = Math.random, later = setTimeout }) {
   const file = path.join(CONF_DIR, 'feishu-app.json');
   const beats = require('./flow-beat.js')({ CONF_DIR });
-  let cfg = readJson(file, {}), enabled = false, online = false, generation = 0, socket, retry, ping, poll;
+  let cfg = readJson(file, {}) || {}, started = false, online = false, generation = 0, socket, retry, ping, poll;
   let credentials = 0, attempt = 0, settings = {}, cached, loading, polling = false, chatQueue = Promise.resolve();
-  const status = () => ({ appId: cfg.appId || '', configured: Boolean(cfg.secret), bound: Boolean(cfg.owner), connected: online, agyFallback: cfg.agyFallback?.enabled !== false, boardCards: cfg.boardCards !== false });
+  const configured = () => validCredentials(cfg.appId, cfg.secret);
+  const enabled = () => configured() && cfg.enabled !== false; // 兼容已在收信的 VPS 旧配置
+  // 关闭再开启时仍绑定同一个人，但旧的异步操作不能接着派单或记投递进度。
+  // 持久化的卡片签名、重试 UUID 只用原绑定 ID，不受开关和重连影响。
+  const currentBinding = () => ({ id: cfg.binding, version: credentials });
+  const active = binding => binding.version === credentials && binding.id === cfg.binding && enabled();
+  const pending = () => enabled() && !cfg.owner && cfg.challenge?.until > now() && cfg.challenge.tries > 0;
+  const status = () => ({ appId: cfg.appId || '', configured: configured(), enabled: enabled(), bound: Boolean(cfg.owner),
+    pending: pending(), connected: online, needsPrivateChat: Boolean(cfg.owner && !cfg.p2pHash),
+    agyFallback: cfg.agyFallback?.enabled !== false, boardCards: cfg.boardCards !== false, setup: SETUP });
   function redact(text) {
     let safe = String(text);
     for (const value of [cfg.secret, cached?.token]) if (value) safe = safe.split(value).join('***');
@@ -34,25 +52,35 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (!writeJson(file, next)) throw Error('飞书状态保存失败');
     cfg = next;
   }
+  // 旧版已绑定的账号没有会话摘要，只从本人私聊或发给本人的回执补齐。
+  function rememberPrivateChat(id) {
+    if (!cfg.p2pHash && id) save({ p2pHash: chatHash(id) });
+  }
   function configure(b) {
-    if (b.id === 'save') {
-      if (typeof b.appId !== 'string' || !/^cli_[a-zA-Z0-9]{1,64}$/.test(b.appId) ||
-          typeof b.secret !== 'string' || !b.secret.trim() || b.secret.length > 512) throw Error('请输入有效的 App ID 和 Secret');
-      const changed = b.appId !== cfg.appId;
-      if (changed && cfg.owner) throw Error('请先解绑手机，再更换飞书应用');
-      save({ appId: b.appId, secret: b.secret, ...(changed ? { owner: '', binding: '', chatId: '', replies: [], board: undefined, challenge: null, seen: {} } : {}) });
-      disconnect(); credentials++; cached = loading = null; settings = {}; attempt = 0;
-      if (enabled) startConnection();
+    if (b.id === 'save' || b.id === 'test') {
+      const appId = b.appId, changed = appId !== cfg.appId;
+      const secret = b.id === 'test' && !changed && !b.secret ? cfg.secret : b.secret;
+      if (!validCredentials(appId, secret)) throw Error('请输入有效的 App ID 和 App Secret');
+      if (b.id === 'test') return testConnection(appId, secret);
+      if (changed && cfg.owner) throw Error('请先解绑飞书账号，再更换飞书应用');
+      save({ appId, secret, ...(changed ? { ...unbound(), seen: {} } : {}) });
+      resetConnection();
     } else if (['board-on', 'board-off'].includes(b.id)) {
       save({ boardCards: b.id === 'board-on' });
     } else if (['fallback-on', 'fallback-off'].includes(b.id)) {
       save({ agyFallback: { ...cfg.agyFallback, enabled: b.id === 'fallback-on' } });
-    } else if (!cfg.secret) throw Error('请先设置飞书应用');
-    else if (b.id === 'bind' && !cfg.owner) {
+    } else if (!configured()) throw Error('请先设置飞书应用');
+    else if (b.id === 'on' || b.id === 'off') {
+      if (enabled() === (b.id === 'on')) return status();
+      save({ enabled: b.id === 'on', ...(b.id === 'off' && { challenge: null }) });
+      resetConnection();
+      if (!enabled()) beats.beat('feishu-ws', true, '已在窗口关闭飞书私聊');
+    } else if (b.id === 'bind' && !cfg.owner) {
+      if (!enabled()) throw Error('请先开启飞书私聊');
       const code = String(crypto.randomInt(1000000)).padStart(6, '0');
       save({ challenge: { hash: digest(code), until: now() + 600e3, tries: 10 } });
       return { ...status(), code };
-    } else if (b.id === 'unbind') save({ owner: '', binding: '', chatId: '', replies: [], board: undefined, challenge: null });
+    } else if (b.id === 'unbind') save(unbound());
     else throw Error('请先解绑或重新选择操作');
     return status();
   }
@@ -67,8 +95,27 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
       return j;
     } catch { throw Error('飞书请求失败' + (code ? '（错误码 ' + code + '）' : '')); }
   }
-  async function send(to, content, kind = 'text', binding = cfg.binding, uuid) {
-    if (!to) return;
+  async function endpoint(appId, secret) {
+    const { data } = await post('/callback/ws/endpoint', { AppID: appId, AppSecret: secret });
+    if (typeof data?.URL !== 'string' || !data.URL.startsWith('wss://')) throw Error('飞书没有返回长连接地址');
+    return data;
+  }
+  async function testConnection(appId, secret) {
+    const data = await endpoint(appId, secret);
+    // 同一应用已经在线时复用现有连接，避免两个连接抢收事件。试连只握手，不改配置、不处理消息、不重连。
+    if (!online || appId !== cfg.appId || secret !== cfg.secret) {
+      let probe;
+      try {
+        await new Promise((resolve, reject) => {
+          probe = connect(data.URL, { open: resolve, close: reject, message() {} });
+        });
+      } catch { throw Error('飞书长连接失败，请检查网络和应用配置'); }
+      finally { probe?.close(); }
+    }
+    return { ok: true };
+  }
+  async function send(to, content, kind = 'text', binding = currentBinding(), uuid) {
+    if (!active(binding) || !to || to !== cfg.owner) return;
     const version = credentials;
     if (!cached || cached.until <= now()) {
       if (!loading) loading = post('/open-apis/auth/v3/tenant_access_token/internal', { app_id: cfg.appId, app_secret: cfg.secret })
@@ -78,9 +125,10 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
         }).finally(() => { if (version === credentials) loading = null; });
       await loading;
     }
-    if (version !== credentials || binding !== cfg.binding) return;
+    if (!active(binding)) return;
     const safe = JSON.stringify(kind === 'text' ? { text: content } : content, (_, value) => typeof value === 'string' ? redact(value) : value);
     const res = await post('/open-apis/im/v1/messages?receive_id_type=open_id', { receive_id: to, msg_type: kind, content: safe, uuid }, cached.token);
+    if (active(binding)) rememberPrivateChat(res.data?.chat_id);
     return res.data?.message_id;
   }
   function claim(...keys) {
@@ -171,7 +219,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   async function limitNotice(binding, day) {
     if (cfg.board.noticeDay !== day) {
       await send(cfg.owner, BOARD_LIMIT, 'text', binding, boardUuid('cap', day));
-      if (binding === cfg.binding) saveBoard({ noticeDay: day });
+      if (active(binding)) saveBoard({ noticeDay: day });
     }
     return BOARD_LIMIT;
   }
@@ -184,7 +232,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   }
   async function sendBoard(row, binding, { ticket, refresh, request }) {
     const automatic = !refresh && !request;
-    if (binding !== cfg.binding || automatic && cfg.boardCards === false || refresh && !cfg.board?.refresh?.[refresh]) return;
+    if (!active(binding) || automatic && cfg.boardCards === false || refresh && !cfg.board?.refresh?.[refresh]) return;
     const day = ymd(now()), count = todayCount(day);
     if (!request && count >= 40) return limitNotice(binding, day);
     if (!row) return;
@@ -204,7 +252,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (automatic && previous && (previous.key === key || held(previous))) return;
     if (isTicket) {
       ticket ??= await boardCall('ticket', { id });
-      if (!ticket || binding !== cfg.binding || automatic && (cfg.boardCards === false || ticket.needsPerson === false)) return;
+      if (!ticket || !active(binding) || automatic && (cfg.boardCards === false || ticket.needsPerson === false)) return;
       why = ticket.why || why;
       key = needKey(ticket.status, why);
       if (automatic && previous?.key === key) return;
@@ -219,7 +267,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   async function postBoard({ id, index, key, status, uuid, content }, binding, request, refresh) {
     const day = ymd(now()), count = todayCount(day);
     const mid = await send(cfg.owner, content, 'interactive', binding, uuid);
-    if (binding !== cfg.binding) return;
+    if (!active(binding)) return;
     if (!mid) throw Error('飞书未返回看板卡片消息 ID');
     const pending = { ...cfg.board?.refresh };
     if (refresh) delete pending[refresh];
@@ -231,7 +279,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   }
   async function refreshBoard(id, token, binding) {
     const result = await deliverBoard({ kind: 'board', id }, binding, { refresh: token });
-    if (binding === cfg.binding && cfg.board?.refresh?.[token]) {
+    if (active(binding) && cfg.board?.refresh?.[token]) {
       const refresh = { ...cfg.board.refresh };
       delete refresh[token];
       saveBoard({ refresh });
@@ -244,10 +292,10 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (Object.values(cfg.board?.messages || {}).some(m => now() - m.at >= 7 * DAY)) saveBoard({ messages: keptMessages() });
     if (cfg.boardCards === false) return;
     for (const [token, { id }] of Object.entries(cfg.board?.refresh || {})) {
-      if (binding !== cfg.binding || cfg.boardCards === false) return;
+      if (!active(binding) || cfg.boardCards === false) return;
       await refreshBoard(id, token, binding);
     }
-    if (binding !== cfg.binding || cfg.boardCards === false) return;
+    if (!active(binding) || cfg.boardCards === false) return;
     const { needs } = await boardNeeds();
     // 第四十张成功、提示失败时，即使待处理列表已清空，也要重试当天的提示。
     if (todayCount(ymd(now())) >= 40) {
@@ -258,10 +306,10 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (retry) {
       const row = needs.find(n => (n.kind === 'board' ? n.id : n.kind + ':' + n.id) === retry.index);
       if (row && now() - retry.at < DAY) await deliverBoard(row, binding);
-      else if (binding === cfg.binding) saveBoard({ retry: undefined });
+      else if (active(binding)) saveBoard({ retry: undefined });
     }
     for (const row of needs) {
-      if (binding !== cfg.binding || cfg.boardCards === false) return;
+      if (!active(binding) || cfg.boardCards === false) return;
       await deliverBoard(row, binding);
       if (todayCount(ymd(now())) >= 40) break;
     }
@@ -279,7 +327,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
       }
       return '已处理';
     } catch (e) {
-      if (e.status !== 409 || binding !== cfg.binding) throw e;
+      if (e.status !== 409 || !active(binding)) throw e;
       saveBoard({ refresh: { ...cfg.board?.refresh, [v.token]: { id: v.id } } });
       return refreshBoard(v.id, v.token, binding);
     }
@@ -287,7 +335,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   async function boardReply(id, text, binding) {
     if ([cfg.secret, cached?.token].some(v => v && text.includes(v))) return '消息里像有凭据，没记录';
     if (Array.from(text).length > 2000) return '评论最多 2000 字';
-    if (binding !== cfg.binding) return;
+    if (!active(binding)) return;
     try {
       await boardCall('ticket', { action: 'comment', id, text }, 'POST');
       return '已记到 ' + id;
@@ -298,29 +346,29 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
   }
   async function chatAction(data, binding) {
     const task = chatQueue.then(async () => {
-      if (binding !== cfg.binding || (data.id && data.id !== cfg.chatId)) return '卡片已失效';
+      if (!active(binding) || (data.id && data.id !== cfg.chatId)) return '卡片已失效';
       let picked = '';
       if (cfg.chatId && !data.id) {
         const [code, previous] = await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id: cfg.chatId }));
-        if (binding !== cfg.binding) return '绑定已变更';
+        if (!active(binding)) return '绑定已变更';
         if (code === 400 && previous.error === '没有这个对话') save({ chatId: '' });
         else picked = previous?.pick || '';
       }
       if (data.action === 'send' && !data.id && data.model === undefined && !picked) data = { ...data, model: cfg.model || PHONE_MODEL };
       if (data.action === 'send' && !cfg.chatId && cfg.feishuCwd) data = { ...data, cwd: cfg.feishuCwd };
       const c = await call(chat, 'chat', { ...data, id: cfg.chatId });
-      if (binding === cfg.binding) save({ chatId: c.id });
+      if (active(binding)) save({ chatId: c.id });
       return '已交给主控';
     });
     chatQueue = task.catch(() => {});
     return task;
   }
   async function jobCwd(home) {
-    const binding = cfg.binding;
-    if (!cfg.owner) return '';
+    const binding = currentBinding();
+    if (!enabled() || !cfg.owner) return '';
     if (cfg.chatId) {
       const [code, c] = await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id: cfg.chatId }));
-      if (binding !== cfg.binding) return '';
+      if (!active(binding)) return '';
       if (code === 200 && c.cwd && c.cwd !== home) return c.cwd;
     }
     return cfg.feishuCwd || '';
@@ -365,7 +413,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     }
     try { return await chatAction({ ...data, messageKey: digest(id) }, binding); }
     catch (e) {
-      if (binding !== cfg.binding || cfg.agyFallback?.enabled === false || !(e.message === 'Claude 本轮额度不足' || CHAT_QUOTA_RE.test(e.message))) throw e;
+      if (!active(binding) || cfg.agyFallback?.enabled === false || !(e.message === 'Claude 本轮额度不足' || CHAT_QUOTA_RE.test(e.message))) throw e;
       return { receipt: quotaState().empty ? 'Claude 本轮额度不足，反重力也没额度' : await agyJob(text, 'Claude 额度紧（本轮额度报错）') };
     }
   }
@@ -373,41 +421,49 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (!v || !['approve', 'reject', 'continue', 'handoff', 'resume', 'board-move', 'board-assign', 'board-approve', 'board-reject'].includes(v.action)) return DESKTOP;
     if (!Number.isSafeInteger(v.at) || now() - v.at >= DAY || v.at > now() || v.mac !== mac(v)) return '卡片已失效';
     if (!claim('button:' + v.token, 'callback:' + (eventId || v.token))) return '已处理过这个按钮';
-    if (v.action.startsWith('board-')) return boardClick(v, cfg.binding);
-    if (v.action === 'handoff') return chatAction({ action: 'handoff', id: v.id, slot: v.extra }, cfg.binding);
-    if (v.action === 'resume') return chatAction({ action: 'send', id: v.id, text: '接着做' }, cfg.binding);
+    if (v.action.startsWith('board-')) return boardClick(v, currentBinding());
+    if (v.action === 'handoff') return chatAction({ action: 'handoff', id: v.id, slot: v.extra }, currentBinding());
+    if (v.action === 'resume') return chatAction({ action: 'send', id: v.id, text: '接着做' }, currentBinding());
     const result = await call(flow, v.action === 'continue' ? 'runs' : 'action', { action: v.action, id: v.id, ...(v.action === 'continue' ? { waitAt: v.extra } : { sha256: v.extra }), via: '飞书' });
+    if (v.action === 'approve' && result.status === 'applying') return '已批准，等待节点合入';
     return v.action === 'approve' && result.status !== 'applied' ? '合并未完成，请到控制台查看' : '已处理';
   }
   async function receive({ header, event }) {
-    if (!cfg.secret || !event || (header?.app_id && header.app_id !== cfg.appId)) return;
-    if (header?.event_type === 'card.action.trigger') {
-      if (!cfg.owner || event.operator?.open_id !== cfg.owner) return toast('未绑定');
+    if (!enabled() || !event || (header?.app_id && header.app_id !== cfg.appId)) return;
+    if (header?.event_type === SETUP.callback) {
+      if (!cfg.owner || event.operator?.open_id !== cfg.owner) return;
+      if ([event.context?.chat_type, event.message?.chat_type, event.chat_type].some(type => type && type !== 'p2p')) return;
+      // 卡片回调的 context 可以只有 open_chat_id，没有 chat_type。绑定人转到群里点也不处理。
+      // 旧版绑定没记私聊会话：只提示绑定人本人先私聊发一句，补上会话信息，不执行。
+      if (!cfg.p2pHash && event.context?.open_chat_id) return toast('请先在私聊里给机器人发一句「进展」，再点卡片');
+      if (chatHash(event.context?.open_chat_id) !== cfg.p2pHash) return;
       try { return toast(await click(event.action?.value, header.event_id)); } catch (e) { return toast(redact(e.message)); }
     }
     const m = event.message, who = event.sender?.sender_id?.open_id;
     // 派单信任已绑定本人的私聊纯文字；将来接群聊或转发时须作为外部来源。
-    if (header?.event_type !== 'im.message.receive_v1' || !who || event.sender.sender_type !== 'user' || m?.chat_type !== 'p2p' || m.message_type !== 'text') return;
+    if (header?.event_type !== SETUP.event || typeof who !== 'string' || !who || event.sender.sender_type !== 'user' || m?.chat_type !== 'p2p' || m.message_type !== 'text') return;
     const id = m.message_id || header.event_id;
-    if (!id) return;
-    beats.beat('feishu-msg', true, '收到私聊消息');
-    let text = String(JSON.parse(m.content).text || '').trim();
-    // 有没用掉的绑定码时，只发 6 位数字也算绑定（11-28 用户只发了数字，没带「绑定」）
-    if (/^[0-9]{6}$/.test(text) && !cfg.owner && cfg.challenge?.until > now()) text = '绑定 ' + text;
-    if (/^绑定\s+[0-9]{6}$/.test(text) && !cfg.owner) {
-      const c = cfg.challenge;
-      if (c && c.until > now() && c.tries > 0) {
-        if (!claim('message:' + id)) return;
-        if (digest(text.slice(-6)) === c.hash) {
-          save({ owner: who, binding: crypto.randomUUID(), challenge: null, cursor: now() });
-          return send(who, '绑定成功');
-        }
-        save({ challenge: { ...c, tries: c.tries - 1 } });
+    if (!id || (cfg.owner && who !== cfg.owner)) return;
+    if (!cfg.owner && !pending()) return;
+    let text;
+    try { text = JSON.parse(m.content)?.text; } catch { return; }
+    if (typeof text !== 'string' || !text.trim()) return;
+    text = text.trim();
+    if (!cfg.owner) {
+      // 仅在窗口发码后接受「绑定 123456」或纯数字。重投不重复扣次数，猜错也不回信。
+      const c = cfg.challenge, match = /^(?:绑定\s+)?([0-9]{6})$/.exec(text);
+      if (!match || !claim('message:' + id)) return;
+      if (digest(match[1]) !== c.hash) {
+        save({ challenge: c.tries > 1 ? { ...c, tries: c.tries - 1 } : null });
+        return;
       }
+      save({ owner: who, binding: crypto.randomUUID(), p2pHash: chatHash(m.chat_id), challenge: null, cursor: now() });
+      return send(who, '绑定成功');
     }
-    if (who !== cfg.owner) return send(who, '未绑定');
     if (!claim('message:' + id)) return;
-    const binding = cfg.binding;
+    rememberPrivateChat(m.chat_id);
+    beats.beat('feishu-msg', true, '收到私聊消息');
+    const binding = currentBinding();
     let reply;
     try {
       const ticket = [m.parent_id, m.root_id].map(mid => cfg.board?.messages?.[mid])
@@ -433,10 +489,10 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
       } else reply = await routeText(text, id, binding);
     } catch (e) { reply = e.message; }
     if (reply?.receipt) {
-      const uuid = digest([binding, id, 'receipt'].join(':')).slice(0, 48);
+      const uuid = digest([binding.id, id, 'receipt'].join(':')).slice(0, 48);
       try { await send(who, reply.receipt, 'text', binding, uuid); }
       catch (e) {
-        if (binding === cfg.binding) save({ replies: [...(cfg.replies || []), { receipt: reply.receipt, uuid }] });
+        if (active(binding)) save({ replies: [...(cfg.replies || []), { receipt: reply.receipt, uuid }] });
         throw e;
       }
       return;
@@ -455,13 +511,13 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     return card(title, [text], buttons);
   }
   function replyReady(c, m) {
-    if (!cfg.owner || !cfg.chatId || (c.id !== cfg.chatId && c.from !== cfg.chatId)) return;
+    if (!enabled() || !cfg.owner || !cfg.chatId || (c.id !== cfg.chatId && c.from !== cfg.chatId)) return;
     const fallback = m.fallback && cfg.agyFallback?.enabled !== false ? m.fallback : null;
     save({ chatId: c.id, replies: [...(cfg.replies || []), { id: c.id, n: m.n, slot: c.slot, ...(fallback && { fallback }) }].slice(-100) });
   }
   async function notification(e) {
-    if (!cfg.owner) return;
-    const { owner, binding } = cfg;
+    if (!enabled() || !cfg.owner) return;
+    const { owner } = cfg, binding = currentBinding();
     let result;
     if (e.ev === 'Notify' && e.title === 'VPS 晨报') {
       const snap = quota(), lines = [e.msg];
@@ -505,60 +561,60 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
         result = code === 200 ? chatCard(e.title, e.msg, c.id, c.slot) : card(e.title, [e.msg]);
       } else result = card(e.title || 'Claude 等确认', [e.msg, e.sess]);
     }
-    if (result && binding === cfg.binding) {
-      const uuid = digest(JSON.stringify([binding, e.t, e.ev, e.sid, e.sess, e.cwd, e.slot, e.title, e.msg])).slice(0, 48);
+    if (result && active(binding)) {
+      const uuid = digest(JSON.stringify([binding.id, e.t, e.ev, e.sid, e.sess, e.cwd, e.slot, e.title, e.msg])).slice(0, 48);
       await send(owner, result, 'interactive', binding, uuid);
     }
   }
   let boardPolling;
   async function tick() {
-    if (!cfg.owner) return;
+    if (!enabled() || !cfg.owner) return;
     // 流程事件积压时仍按时读看板；两边各自保留进度，失败各自重试。
-    boardPolling ??= boardTick(cfg.binding).finally(() => { boardPolling = null; });
+    boardPolling ??= boardTick(currentBinding()).finally(() => { boardPolling = null; });
     const results = await Promise.allSettled([boardPolling, tickEvents()]);
     const failed = results.find(r => r.status === 'rejected');
     if (failed) throw failed.reason;
   }
   async function tickEvents() {
     if (polling || !cfg.owner) return;
-    const { binding, owner } = cfg;
+    const { owner } = cfg, binding = currentBinding();
     polling = true;
     try {
       // 普通回复按位置读取；回退后的回执单独保存，发送失败只重试回执。
       for (const r of cfg.replies || []) {
-        if (binding !== cfg.binding) return;
+        if (!active(binding)) return;
         if (r.receipt || (r.fallback && cfg.agyFallback?.enabled !== false)) {
           if (!r.receipt) {
             if (!claim('fallback:' + r.fallback.key)) r.receipt = '这条消息的回退已处理，请在控制台核对单号';
             else if (quotaState().empty) r.receipt = 'Claude 本轮额度不足，反重力也没额度';
             else r.receipt = await agyJob(r.fallback.text, 'Claude 额度紧（' + r.slot + ' 本轮额度报错）');
-            if (binding !== cfg.binding) return;
+            if (!active(binding)) return;
             save({ replies: cfg.replies });
           }
-          await send(owner, r.receipt, 'text', binding, r.uuid || digest([binding, r.id, r.n, 'fallback'].join(':')).slice(0, 48));
-          if (binding === cfg.binding) save({ replies: cfg.replies.filter(item => item !== r) });
+          await send(owner, r.receipt, 'text', binding, r.uuid || digest([binding.id, r.id, r.n, 'fallback'].join(':')).slice(0, 48));
+          if (active(binding)) save({ replies: cfg.replies.filter(item => item !== r) });
           continue;
         }
         const [code, c] = await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id: r.id, after: r.n - 1 }));
-        if (cfg.binding !== binding) return;
+        if (!active(binding)) return;
         const m = code === 200 && c.msgs.find(m => m.n === r.n);
         const parts = Array.from(m?.text || '回复记录已过期，请在控制台查看');
         for (let offset = 0; offset < parts.length; offset += 3500) {
           const text = parts.slice(offset, offset + 3500).join('');
           const msg = offset + 3500 < parts.length ? card('主控 Claude 回复', [text]) : chatCard('主控 Claude 回复', text, r.id, r.slot);
-          await send(owner, msg, 'interactive', binding, digest([binding, r.id, r.n, offset].join(':')).slice(0, 48));
+          await send(owner, msg, 'interactive', binding, digest([binding.id, r.id, r.n, offset].join(':')).slice(0, 48));
         }
-        if (cfg.binding !== binding) return;
+        if (!active(binding)) return;
         save({ replies: cfg.replies.filter(item => item !== r) });
       }
       if (!events) return;
       const { list } = await events(cfg.cursor, true);
       list.sort((a, b) => a.t - b.t);
       for (const [i, e] of list.entries()) {
-        if (binding !== cfg.binding) return;
+        if (!active(binding)) return;
         await notification(e);
         // 同毫秒的事件全部送达再前移，失败时用相同 uuid 重试。
-        if (binding === cfg.binding && e.t !== list[i + 1]?.t) save({ cursor: e.t });
+        if (active(binding) && e.t !== list[i + 1]?.t) save({ cursor: e.t });
       }
     } finally { polling = false; }
   }
@@ -571,7 +627,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     if (beats.state()['feishu-ws']?.ok !== false) beats.beat('feishu-ws', false, '长连接已断开');
   }
   async function startConnection() {
-    if (!enabled || !cfg.secret) return;
+    if (!started || !enabled()) return;
     const gen = generation, join = assemble();
     function lost() {
       if (gen !== generation) return;
@@ -583,7 +639,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
     }
     down();
     try {
-      const { data } = await post('/callback/ws/endpoint', { AppID: cfg.appId, AppSecret: cfg.secret });
+      const data = await endpoint(cfg.appId, cfg.secret);
       if (gen !== generation) return;
       settings = data.ClientConfig || {};
       const service = Number(new URL(data.URL).searchParams.get('service_id'));
@@ -613,7 +669,7 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
         let event;
         // 坏包只回 500，不能抛到外层把长连接断掉重连
         try { event = JSON.parse(payload); } catch { socket.send(encode({ ...f, payload: Buffer.from('{"code":500}') })); return; }
-        const binding = cfg.binding;
+        const binding = currentBinding();
         let acknowledged = false;
         const ack = (code, result) => {
           if (gen !== generation || acknowledged) return;
@@ -623,13 +679,13 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
           socket.send(encode({ ...f, payload: Buffer.from(JSON.stringify(response)) }));
         };
         // 飞书限时等回执。慢合并先确认收件，实际结果再单独回给点击者。
-        const isCard = event.header?.event_type === 'card.action.trigger';
+        const isCard = event.header?.event_type === SETUP.callback;
         const deadline = setTimeout(() => {
           try { ack(200, isCard ? toast('正在处理，结果稍后私聊') : undefined); } catch { lost(); }
         }, 2000);
         try {
           const result = await receive(event);
-          if (isCard && acknowledged && result && cfg.binding === binding) await send(event.event.operator.open_id, result.toast.content, 'text', binding);
+          if (isCard && acknowledged && result && active(binding)) await send(event.event.operator.open_id, result.toast.content, 'text', binding);
           else ack(200, isCard ? result : undefined);
         } catch (e) { beats.beat('feishu-msg', false, redact(String(e?.message || '处理失败')).slice(0, 120)); ack(500); } finally { clearTimeout(deadline); }
       }
@@ -639,11 +695,14 @@ module.exports = function feishuApp({ CONF_DIR, flow, board, chat, events, fetch
       });
     } catch { lost(); }
   }
-  function start() {
-    if (enabled) return;
-    enabled = true; startConnection();
+  function resetConnection() {
+    disconnect(); clearInterval(poll);
+    credentials++; cached = loading = null; settings = {}; attempt = 0;
+    if (!started || !enabled()) return;
+    startConnection();
     poll = setInterval(() => tick().catch(() => { /* 保留游标，下轮重试 */ }), 5000); poll.unref();
   }
-  function stop() { enabled = false; disconnect(); clearInterval(poll); }
+  function start() { if (!started) { started = true; resetConnection(); } }
+  function stop() { started = false; resetConnection(); }
   return { status, configure, jobCwd, receive, notification, replyReady, redact, tick, start, stop };
 };

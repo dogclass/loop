@@ -358,20 +358,23 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       + '## 之前对话的最后几轮（节选）\n' + (tail.join('\n\n') || '（没有内容）');
   }
   function claudeOptions(c) {
-    const env = require('./executor-caps.js').dropClaudeSession({ ...process.env, NO_COLOR: '1', VPSC_FLOW_VIA: '工作流页对话', VPSC_FLOW_CHAT: c.id });
+    const env = require('./executor-caps.js').dropClaudeSession({ ...process.env, NO_COLOR: '1', VPSC_FLOW_VIA: c.phone ? '飞书对话' : '工作流页对话', VPSC_FLOW_CHAT: c.id });
     delete env.CLAUDE_CONFIG_DIR;
     if (c.slot !== 'default') env.CLAUDE_CONFIG_DIR = path.join(HOME, '.claude-' + c.slot);
     require('./executor-caps.js').dropGatewayEnv(env, c.slot !== 'default'); // 订阅号不吃全局 key / 中转地址
     const args = [];
+    const bridge = { command: process.execPath, args: [path.join(__dirname, 'flow-mcp.js')] };
+    if (local) {
+      // 飞书也要连回这一份本机控制面，不能依赖 MCP 默认继承进程环境。
+      const vars = { ...local.env, VPSC_FLOW_VIA: env.VPSC_FLOW_VIA, VPSC_FLOW_CHAT: c.id };
+      bridge.env = Object.fromEntries(Object.keys(vars).sort().map(k => [k, vars[k]]));
+    }
     if (c.phone) {
-      const bridge = { command: process.execPath, args: [path.join(__dirname, 'flow-mcp.js'), '--feishu'] };
+      bridge.args.push('--feishu');
       args.push('--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: { flow: bridge } }),
         '--allowedTools', 'mcp__flow', '--append-system-prompt', '你是飞书私聊里的工作流主控。用 flow 派单、查进展，按用户原话做。批准请用户点卡片，风险操作请到电脑控制台操作。');
-      env.VPSC_FLOW_VIA = '飞书对话';
     } else if (local) {
       // 本机：只带这一个 flow 工具（不读用户别的 MCP），控制台数据目录整个不许读
-      const vars = { ...local.env, VPSC_FLOW_VIA: env.VPSC_FLOW_VIA, VPSC_FLOW_CHAT: c.id };
-      const bridge = { command: process.execPath, args: [path.join(__dirname, 'flow-mcp.js')], env: Object.fromEntries(Object.keys(vars).sort().map(k => [k, vars[k]])) };
       // 权限规则里的绝对路径写 //…；Windows 路径先换成 /c/Users/… 再匹配（Claude Code 文档 permissions 页）
       const posix = (d) => d.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, x) => '/' + x.toLowerCase()).replace(/^\/+/, '');
       const deny = [CONF_DIR, local.env?.VPSC_CONF_DIR].filter(Boolean).map((d) => 'Read(//' + posix(d) + '/**)');

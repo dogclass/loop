@@ -29,7 +29,7 @@ const SSH_BIN = (() => {
 })();
 
 const ED = require('./edition.js');
-const { enabled, routeFeature, excluded, loopBrand } = require('../remote/features.js');
+const { enabled, routeFeature, excluded, loopBrand, defaultCloudBase } = require('../remote/features.js');
 const { loopIndex } = require('./loop-html.js');
 const features = enabled(ED.EDITION);
 const omitted = new Set(excluded(features));
@@ -848,6 +848,7 @@ async function handle(req, res, u, uploadTimer) {
     }
     if (p === '/api/connection' && req.method === 'GET') return json(res, 200, {
       host: cfg.host, user: cfg.user, port: cfg.port, sshConfig: hostKeys?.config, tunnelError: tun.err,
+      cloudBase: defaultCloudBase(),
       sshIdentity: hostKeys ? expandHome(cfg.identityFile) : undefined,
       serverLabel: ED.product ? (cfg.profiles || []).find((x) => x.id === cfg.current)?.label : undefined,
     });
