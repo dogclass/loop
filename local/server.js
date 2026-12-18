@@ -629,7 +629,7 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
   const route = sub.split('?')[0];
   if (route === '/flow/runs' && !['GET', 'POST'].includes(req.method)) return json(res, 405, { error: '流程操作需要 POST' });
   let data, signed = false, nodeWeight = false;
-  if (req.method === 'POST' && (route === '/flow/nodes' || route === '/board/ticket' || route === '/board/github' || route === '/board/signals' || route === '/flow/action' || route === '/flow/runs' || route === '/flow/allow' || route === '/flow/feishu-app' || route === '/flow/backup-key' || route === '/flow/chat-auto-switch' || route === '/flow/auto-opt' || route === '/flow/loopdata' || route === '/flow/exam' || route === '/flow/gateway' || route === '/flow/idle-sources' || route === '/flow/learn' || route === '/flow/tools' || route === '/ai/account-remove' || route === '/flow/plugins')) {
+  if (req.method === 'POST' && (route === '/flow/nodes' || route === '/board/ticket' || route === '/board/github' || route === '/board/signals' || route === '/flow/action' || route === '/flow/runs' || route === '/flow/allow' || route === '/flow/feishu-app' || route === '/flow/backup-key' || route === '/flow/chat-auto-switch' || route === '/flow/auto-opt' || route === '/flow/products' || route === '/flow/memory' || route === '/flow/rules' || route === '/flow/lessons' || route === '/flow/loopdata' || route === '/flow/exam' || route === '/flow/gateway' || route === '/flow/idle-sources' || route === '/flow/learn' || route === '/flow/tools' || route === '/ai/account-remove' || route === '/flow/plugins')) {
     let b;
     try { b = localBody || await readBody(req, 1 << 20); }
     catch (e) {

@@ -94,6 +94,31 @@ function jvTraceHtml(d, esc) {
     </tbody></table></div>${t.more ? `<p class="small muted">${esc(t.more)}</p>` : ''}</details>`;
 }
 
+// 单子、信号卡片、根因库查询共用。原文可能来自外部信号，只当纯文本展示。
+const jvCauseNames = { env: '环境', logic: '逻辑', spec: '需求', test: '测试', dep: '依赖', config: '配置',
+  perf: '性能', security: '安全', ui: '界面', other: '其他', unknown: '未分类' };
+function jvRootCauses(rows, esc, similar = true) {
+  if (!rows?.length) return '';
+  const short = s => {
+    const text = Array.from(s.replace(/\s+/g, ' ').trim());
+    return esc(text.length > 60 ? text.slice(0, 59).join('') + '…' : text.join(''));
+  };
+  const date = t => new Date(t + 8 * 3600e3).toISOString().slice(0, 10);
+  const items = (similar ? rows.slice(0, 3) : rows).map(r => {
+    const source = r.source === 'lesson' ? '归档教训' : r.source === 'signal' ? '信号' : r.source === 'review' ? '审查' : '验收';
+    const meta = [date(r.t), source, jvCauseNames[r.category], r.repo, r.job, r.root && r.root !== r.job && '链首 ' + r.root].filter(Boolean);
+    const fix = r.fix && r.fix !== r.symptom ? r.fix : '';
+    const signal = [r.signalKind, r.firstAt && '首次 ' + date(r.firstAt), r.fixAt && '修好 ' + date(r.fixAt), r.goneAt && '确认消失 ' + date(r.goneAt)].filter(Boolean);
+    return `<details class="jv-more" data-k="cause-${esc(r.id)}">
+      <summary>${r.source === 'lesson' ? '归档教训 · ' : ''}${short(r.symptom.replace(/^验收「[^」]*」曾挂在：/, ''))}${fix ? ' → ' + short(fix) : ''}${r.commit ? ' <code>' + esc(r.commit.slice(0, 8)) + '</code>' : ''}</summary>
+      <p class="small muted">${esc(meta.join(' · '))}${signal.length ? '<br>' + esc(signal.join(' · ')) : ''}</p>
+      <pre class="fl-pre">${esc(r.symptom)}</pre>${fix ? '<p class="rl-text">' + esc(fix) + '</p>' : ''}
+      ${r.commit ? '<p class="small">提交 <code>' + esc(r.commit) + '</code></p>' : ''}
+      ${r.files?.length ? '<pre class="fl-pre">' + esc(r.files.join('\n')) + '</pre>' : ''}</details>`;
+  });
+  return `<section class="jv-causes">${similar ? '<b>以前类似的问题</b>' : ''}${items.join('')}</section>`;
+}
+
 // 改动合计
 function jvChange(files) {
   const L = files || [];
@@ -417,4 +442,4 @@ function jvMarkdown(src, depth = 0) {
   return out.join('\n');
 }
 
-if (typeof module === 'object' && module.exports) module.exports = { jvFirstPara, jvSteps, jvProcess, jvTrace, jvTraceHtml, jvChange, jvVerdict, jvBoardSummary, jvMoney, jvMoneyPair, jvCrew, jvDeps, jvPickLine, jvHash, jvDiffRows, jvSplit, jvRange, jvLang, jvHl, jvToolSum, jvMarkdown };
+if (typeof module === 'object' && module.exports) module.exports = { jvFirstPara, jvSteps, jvProcess, jvTrace, jvTraceHtml, jvRootCauses, jvChange, jvVerdict, jvBoardSummary, jvMoney, jvMoneyPair, jvCrew, jvDeps, jvPickLine, jvHash, jvDiffRows, jvSplit, jvRange, jvLang, jvHl, jvToolSum, jvMarkdown };

@@ -1662,6 +1662,7 @@ function modelExamSettings(panel) {
   const control = s => panel.querySelector(s);
   const on = control('#exam-on'), day = control('#exam-day'), time = control('#exam-time');
   const status = control('#exam-status'), save = control('[data-exam="save"]'), run = control('[data-exam="run"]');
+  const smoke = control('[data-exam="smoke"]');
   let state, pending = false, seq = 0, timer, dirty = false;
   const grade = { light: '轻档', mid: '中档', heavy: '重档' };
   const tier = a => a.slot === 'top' ? '重档和审查固定模型' : grade[a.level];
@@ -1673,7 +1674,7 @@ function modelExamSettings(panel) {
     if (!dirty) { on.checked = s.on; day.value = String(s.weekday); time.value = s.time; }
     on.disabled = day.disabled = time.disabled = false;
     save.disabled = !dirty;
-    run.disabled = dirty || !s.on || Boolean(s.running);
+    run.disabled = smoke.disabled = dirty || !s.on || Boolean(s.running);
     const last = s.last, skipped = Object.entries(last?.skipped || {});
     status.textContent = note || (dirty ? '设置未保存' : s.running ? '正在重考' : s.on ? '已开启' : '已关闭');
     status.className = 'small';
@@ -1684,6 +1685,7 @@ function modelExamSettings(panel) {
       (last.reason || last.progress ? '<p>' + esc(last.reason || last.progress) + '</p>' : '') +
       (!skipped.length ? '' : '<details><summary>跳过 ' + skipped.length + ' 项</summary>' +
         skipped.map(([name, why]) => '<p>' + esc(name) + ' · ' + esc(why) + '</p>').join('') + '</details>') : esc(s.unavailable);
+    control('#exam-alerts').innerHTML = (s.alerts || []).map(msg => '<p class="notice warn">' + esc(msg) + '</p>').join('');
     const a = s.advice, b = s.rollback;
     control('#exam-advice').innerHTML = a ?
       '<b>' + esc(a.executor) + ' · ' + esc(tier(a)) + '</b><p>建议从 ' + esc(a.from) + ' 换为 ' + esc(a.to) +
@@ -1710,9 +1712,9 @@ function modelExamSettings(panel) {
     let opts;
     if (id) {
       const values = id === 'save' ? { on: on.checked, weekday: Number(day.value), time: time.value } :
-        id === 'run' ? {} : { id: (id === 'undo' ? state.rollback : state.advice)?.id };
+        id === 'smoke' ? { mode: 'smoke' } : id === 'run' ? {} : { id: (id === 'undo' ? state.rollback : state.advice)?.id };
       if (id === 'save' && !values.time) { time.reportValidity(); return; }
-      opts = { method: 'POST', body: { action: 'exam', id, values } };
+      opts = { method: 'POST', body: { action: 'exam', id: id === 'smoke' ? 'run' : id, values } };
       pending = panel.disabled = true;
     }
     try {
@@ -1728,7 +1730,7 @@ function modelExamSettings(panel) {
     }
   }
   panel.addEventListener('input', () => {
-    dirty = true; save.disabled = false; run.disabled = true;
+    dirty = true; save.disabled = false; run.disabled = smoke.disabled = true;
     status.textContent = '设置未保存';
   });
   panel.addEventListener('click', e => {
@@ -1839,6 +1841,7 @@ function showIdleSources(s) {
   $('[data-act="idle-save"]').disabled = false;
 }
 function renderSettings() {
+  window.flowProducts?.settings();
   window.loopDataSettings?.();
   window.examSettings?.();
   if (S.features?.plugins) window.pluginSettings?.load();

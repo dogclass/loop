@@ -344,7 +344,7 @@
           <button data-agv="board"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zm2 2v12h3V6zm5 0v12h4V6zm6 0v12h3V6z"/></svg>看板</button>
           <button data-agv="team" title="队伍：主控和各执行者在忙什么、单子的上下游、谁给谁发了消息；能回放"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm-7 1a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm14 0a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm-7 1c-2.7 0-6 1.3-6 3v2h12v-2c0-1.7-3.3-3-6-3zm-7 1c-.6 0-3 .4-3 1.8V19h3v-2c0-.7.2-1.4.6-2zm14 0c.4.6.6 1.3.6 2v2h3v-2.2c0-1.4-2.4-1.8-3-1.8z"/></svg>队伍</button>
           <button data-agv="auto" title="流程（派单 → 换人审查 → 你确认 → 提交）和定时任务"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm1 3v4.6l3.7 2.2-1 1.7-4.7-2.8V7z"/></svg>自动化</button>
-          <button data-agv="rules" title="打回规则：同一个仓库反复被打回，主控归纳成规矩，你逐条点同意才生效；生效后看还犯不犯"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5zm2 2v14h10V7h-2V5zm2 5h6v2H9zm0 4h6v2H9z"/></svg>打回规则<span class="count" id="ag-rules-n" hidden></span></button>
+          <button data-agv="rules" title="按仓库查看规矩、教训、验收命令、测试锁、红线和根因"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5zm2 2v14h10V7h-2V5zm2 5h6v2H9zm0 4h6v2H9z"/></svg>工程记忆<span class="count" id="ag-rules-n" hidden></span></button>
         </nav>
         <div class="ag-sec">项目</div>
         <div class="ag-list" id="ag-proj"></div>
@@ -417,6 +417,7 @@
               <label class="w">目录<input id="fl-cwd" placeholder="~/项目目录（可改文件要求是 git 仓库）" spellcheck="false"></label>
               <label class="w">验收命令<input id="fl-verify" placeholder="例如 npm test（留空要人工批准；按目录记住）" spellcheck="false"></label>
               <div id="fl-vsug" class="fl-vsug small" hidden></div>
+              <div id="fl-locks" class="w mem-locks small" hidden></div>
               <label title="验收命令没通过时，把报错发回给执行者让它再修，最多几轮；还不行再交给你">没过自动打回<select id="fl-retries"><option value="0">不打回</option><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option></select></label>
               <label class="w">等这些单做完（可选）<input id="fl-wait-for" placeholder="派单 id，用逗号或空格分隔"></label>
               <label class="w">任务说明<textarea id="fl-prompt" rows="6" placeholder="写清背景、相关文件、要做什么、怎么算做完"></textarea></label>
@@ -443,16 +444,66 @@
           <div class="card"><h3>定时任务 <span class="small muted">北京时间；连续失败 3 次自动停用</span></h3><div id="fl-sch"><p class="muted">等待连接…</p></div></div>
         </div></div>
 
-        <!-- 打回规则（rules.js） -->
-        <div class="ag-view" data-v="rules"><div class="ag-pad">
-          <p class="small muted">同一个仓库里反复被打回的问题，主控归纳成一条规矩：提醒执行者、写进仓库红线、或补一个测试。你点「同意」才生效；生效后同样的错又出现会记一次「又犯」。</p>
-          <div id="rl-body"><p class="muted">等待连接…</p></div>
+        <!-- 工程记忆。沿用打回规则的视图名，旧入口和待过目提醒也能直接打开。 -->
+        <div class="ag-view" data-v="rules"><div class="ag-pad" id="mem-page">
+          <div class="card mem-bar">
+            <h3>工程记忆</h3>
+            <div class="row wrap">
+              <label class="mem-select">仓库<select id="mem-repo" disabled></select></label>
+              <button class="btn sm" data-act="mem-refresh">刷新</button>
+              <button class="btn sm" data-act="mem-export" id="mem-export" disabled>导出 JSON</button>
+              <button class="btn sm primary" data-act="mem-choose" id="mem-choose" disabled>导入…</button>
+              <input type="file" accept=".json,application/json" id="mem-file" hidden>
+            </div>
+            <p class="muted small" role="status" id="mem-status">等待连接…</p>
+          </div>
+          <section class="card" id="mem-import" hidden>
+            <h3>导入工程记忆 <button class="link" data-act="mem-close">取消</button></h3>
+            <p class="small" id="mem-name"></p>
+            <div class="row wrap">
+              <label class="mem-select">目标仓库<select id="mem-target"></select></label>
+              <button class="btn sm" data-act="mem-preview" id="mem-preview" disabled>预览</button>
+            </div>
+            <p class="small" role="status" id="mem-info"></p>
+            <div id="mem-plan" hidden>
+              <p class="small muted">勾选要带过去的内容。规矩只进草稿，教训和测试锁会追加。勾选冲突的验收命令会替换原命令。</p>
+              <div class="mem-columns" id="mem-rows"></div>
+              <div class="row wrap mem-submit">
+                <button class="btn primary" data-act="mem-apply" id="mem-apply" disabled>确认写入</button>
+                <span class="small muted" id="mem-count" aria-live="polite"></span>
+              </div>
+            </div>
+          </section>
+          <div id="mem-content" hidden>
+          <h3>规矩 <span class="small muted">打回规则和好做法都要你点同意，红线和测试还要合入才生效。</span></h3>
+          <div id="rl-body"></div>
+          <div class="card"><h3>教训</h3><div id="mem-lessons"></div></div>
+          <div class="card"><h3>验收命令与测试锁</h3><div id="mem-verify"></div></div>
+          <div class="card"><h3>红线 <span class="small muted">.vpsc/redlines.json · 只读</span></h3><div id="mem-redlines"></div></div>
+          <form class="card" id="rl-causes" autocomplete="off" hidden>
+            <h3>根因库 <span class="small muted">原文只保留在派单机上，保存 12 个月</span></h3>
+            <div class="row wrap">
+              <input type="search" name="q" placeholder="搜症状、修法或文件名" aria-label="根因关键词">
+              <input type="hidden" name="repo"><input type="hidden" name="only" value="1">
+              <select name="category" aria-label="根因类别"><option value="">所有类别</option></select>
+              <button class="btn sm" type="submit">搜索</button>
+            </div>
+            <div id="rl-cause-results" aria-live="polite"></div>
+          </form>
+          </div>
         </div></div>
 
         <!-- 记录与用量 -->
         <div class="ag-view" data-v="log"><div class="ag-pad">
           <div class="card"><h3>操作记录 <span class="small muted">保留 180 天</span><select id="fl-aud-who" class="sm" aria-label="按执行者筛选操作记录" style="margin-left:auto"><option value="">全部</option><option value="you">你</option><option value="claude">Claude</option><option value="auto">自动合并</option><option value="schedule">定时</option><option value="pipe">流程</option></select><button class="link" data-act="fl-aud-more">多看点</button></h3><div id="fl-aud"><p class="muted">等待连接…</p></div></div>
-          <div class="card"><h3>省额度效果</h3><div id="fl-ledger"><p class="muted">等待连接…</p></div></div>
+          <div class="card" id="fl-ledger-card">
+            <h3>账本 <span class="seg" role="group" aria-label="账本视图" id="fl-ledger-tabs">
+              <button class="on" data-act="ledger-view" data-view="ledger" aria-pressed="true" aria-controls="fl-ledger">省额度效果</button>
+              <button data-act="ledger-view" data-view="products" aria-pressed="false" aria-controls="fl-products">产品</button>
+            </span></h3>
+            <div id="fl-ledger"><p class="muted">等待连接…</p></div>
+            <div id="fl-products" hidden></div>
+          </div>
           <div class="card"><h3>每周用量 <span class="small muted">北京时间周一到周日</span><select id="fl-use-w" class="sm" aria-label="看哪几周的用量" style="margin-left:auto"><option value="2">本周 + 上周</option><option value="4">最近 4 周</option><option value="8">最近 8 周</option></select></h3><div id="fl-use"><p class="muted">等待连接…</p></div></div>
         </div></div>
 
@@ -719,6 +770,10 @@
         </div>
       </div>
       <div class="card">
+        <h3>产品归组</h3>
+        <fieldset id="product-settings" aria-label="产品归组">正在读取…</fieldset>
+      </div>
+      <div class="card">
         <h3>闭环数据</h3>
         <fieldset id="loopdata-panel" aria-label="闭环数据" disabled>
           <label class="chk"><input id="loopdata-enabled" type="checkbox" aria-describedby="loopdata-fields loopdata-privacy"> 记录闭环数据（只存在本机，用来改进选模型）</label>
@@ -733,7 +788,7 @@
         <h3>选模型建议</h3>
         <fieldset id="exam-panel" aria-label="模型重考">
           <label class="chk"><input type="checkbox" id="exam-on" disabled> 开启模型重考</label>
-          <p class="small">每周重考一次，发现新模型或降价也会重考。按量整批上限 10 元，计入每月 300 元。订阅账号只用空闲额度，周剩余至少 40%。</p>
+          <p class="small">每周重考一次，发现新模型或降价也会重考。快筛给每个可用模型各出轻、中、重一题。按量整批上限 10 元，计入每月 300 元。订阅账号只用空闲额度，周剩余至少 40%。</p>
           <div class="row wrap">
             <label>北京时间 <select id="exam-day" aria-label="每周重考日" disabled>
               <option value="0">周日</option><option value="1">周一</option><option value="2">周二</option>
@@ -744,10 +799,12 @@
           </div>
           <div class="row wrap">
             <button type="button" class="btn sm" data-exam="run" disabled>现在重考</button>
+            <button type="button" class="btn sm" data-exam="smoke" disabled>快筛 3 题</button>
             <button type="button" class="btn sm ghost" data-exam="refresh">刷新</button>
             <span id="exam-status" class="small" role="status">正在读取…</span>
           </div>
           <div id="exam-last" class="small"></div>
+          <div id="exam-alerts" role="status"></div>
           <div id="exam-advice"></div>
           <div id="exam-undo"></div>
         </fieldset>
@@ -805,10 +862,11 @@
 <script src="skin.js"></script>
 <script src="plugins.js"></script>
 <script src="app.js"></script>
+<script src="products.js"></script>
 <script src="quit-note.js"></script>
 <script src="ops.js"></script>
 <script src="voice.js"></script>
-<script src="ai.js"></script><script src="jobview.js"></script><script src="flow.js"></script><script src="local-node.js"></script><script src="gateway.js"></script><script src="board.js"></script><script src="teamview.js"></script><script src="team.js"></script><script src="rules.js"></script><script src="route.js"></script><script src="sync.js"></script><script src="changes.js"></script><script src="palette.js"></script>
+<script src="ai.js"></script><script src="jobview.js"></script><script src="flow.js"></script><script src="local-node.js"></script><script src="gateway.js"></script><script src="board.js"></script><script src="teamview.js"></script><script src="team.js"></script><script src="rules.js"></script><script src="memory.js"></script><script src="route.js"></script><script src="sync.js"></script><script src="changes.js"></script><script src="palette.js"></script>
 <div id="fw" class="fw" hidden></div>
 </body>
 </html>

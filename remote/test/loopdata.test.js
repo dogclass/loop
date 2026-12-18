@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loopData = require('../loopdata.js');
+const { repoKey } = require('../flow-repo.js');
 const verify = require('../flow-verify.js');
 const platform = require('../platform/index.js');
 const { testWindow } = require('./fixtures/window.js');
@@ -339,7 +340,19 @@ for (const local of [false, true]) test((local ? '回环本机' : 'VPS') + '派�
   await c.ok('/flow/action', { action: 'reject', id: off.id });
   const old = fs.readFileSync(ledger, 'utf8');
   assert.match(old, /rejected/);
-  assert.doesNotMatch(old, /"repo"|"rootCause"|"signalKind"/);
+  // 账本只有 job 行新增了产品统计用的仓库键，仍不写闭环的根因和信号字段。
+  const repo = repoKey(await c.detail(off.id));
+  assert.equal(repo, repoKey({ node: local ? 'local-pc' : 'worker', project: 'demo' }));
+  for (const line of old.trim().split('\n')) {
+    const row = JSON.parse(line);
+    if (row.kind === 'job') assert.equal(row.repo, repo);
+    else assert.ok(!Object.hasOwn(row, 'repo'));
+  }
+  assert.doesNotMatch(old, /"rootCause"|"signalKind"/);
+  const usage = (await c.flow.usage.readAll()).filter(r => r.id === off.id && ['job', 'decide'].includes(r.kind));
+  assert.deepEqual(usage.map(r => [r.kind, r.repo]), [['job', repo], ['decide', repo]]);
+  const { current } = await c.ok('/flow/products');
+  assert.deepEqual(current.rows.map(r => [r.repos, r.merged]), [[[repo], 0]]);
   assert.equal(fs.existsSync(dir), false);
   c.flow.cfg().autoOpt = { ledger: false };
   await c.manage('on');

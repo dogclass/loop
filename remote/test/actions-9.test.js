@@ -61,10 +61,13 @@ function loadMcpHarness(onRequest) {
 }
 
 test('§1 一致性守卫：id/slash/aliases 不重复、pinned 1..6、非 ui/nav 有 run、MCP 与 vc help 全对齐', async t => {
-  // 控制面在节点共用的基础表尾部登记输出仓；两页工具要和真正用于 /flow/act 的完整表逐项对齐。
+  // 控制面在节点共用的基础表尾部登记本机查询；两页工具要和真正用于 /flow/act 的完整表逐项对齐。
   const { items: ACTIONS } = flowFactory.controlActions({}, temp(t));
-  assert.deepEqual(ACTIONS.map(a => a.id), [...actionsMod.ACTIONS.map(a => a.id), 'query-output', 'job-file']);
-  assert.deepEqual(ACTIONS.map(a => a.surfaces.mcp), [...actionsMod.ACTIONS.map(a => a.surfaces.mcp), 'query_output', 'job_file']);
+  assert.deepEqual(ACTIONS.map(a => a.id), [...actionsMod.ACTIONS.map(a => a.id), 'rootcause', 'query-output', 'job-file']);
+  assert.deepEqual(ACTIONS.map(a => a.surfaces.mcp), [...actionsMod.ACTIONS.map(a => a.surfaces.mcp), 'rootcause', 'query_output', 'job_file']);
+  const rootcause = ACTIONS.find(a => a.id === 'rootcause');
+  assert.equal(rootcause.readonly, true);
+  assert.equal(rootcause.auth, 'master');
   const ids = new Set();
   const slashes = new Set();
   const pinnedMap = new Map();
@@ -461,7 +464,8 @@ test('§9 三条代码路径：VPS 控制面目录、Linux 执行机节点（含
   // 新提交修改 src/beta.js，让它在 git log 最近修改里排在 alpha 前面；再加一个未跟踪文件和被忽略文件
   fs.writeFileSync(path.join(vpsRepo, 'src/beta.js'), '2-updated\n');
   const authorMail = 'dev' + '@' + 'example.invalid';
-  execFileSync('git', ['-c', 'user.name=dev', '-c', 'user.email=' + authorMail, 'commit', '-am', 'touch beta'], { cwd: vpsRepo });
+  execFileSync('git', ['-c', 'user.name=dev', '-c', 'user.email=' + authorMail, 'commit', '-am', 'touch beta'],
+    { cwd: vpsRepo, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   fs.writeFileSync(path.join(vpsRepo, 'src/untracked.js'), 'new\n');
   fs.writeFileSync(path.join(vpsRepo, 'ignored.log'), 'ignored\n');
 
@@ -612,7 +616,7 @@ test('§9 三条代码路径：VPS 控制面目录、Linux 执行机节点（含
   // 在临时 PATH 里放 git.exe 软链接指向真实 git，让 win32 分支的 gitBinary() 和 process.env 在 Linux 上完整跑通
   // 真在 Windows 上跑时 PATH 里本来就有 git.exe，不用做软链接
   if (process.platform !== 'win32') {
-    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
     fs.symlinkSync(realGit, path.join(fakeWinBin, 'git.exe'));
   }
 

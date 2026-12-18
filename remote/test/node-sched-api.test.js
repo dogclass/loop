@@ -116,7 +116,7 @@ test('常离线等待十分钟保持正常，24 小时告警；上下线写标�
 });
 
 for (const loop of [false, true]) test((loop ? '回环' : 'VPS') + '认可经任务接口、主控草稿和窗口批准，打回、草稿和交接各用自己的日期', async t => {
-  const { f, dir, call, hello, job, advance } = fixture(t, loop);
+  const { f, dir, call, sign, hello, job, advance } = fixture(t, loop);
   const repo = 'node:local-pc/demo';
   const j = { id: 'worked', cwd: repo, node: 'local-pc', project: 'demo', mode: 'read', title: '保留检查结果', executor: 'cursor', createdAt: Date.now(), log: '' };
   f._t.jobs().push(j);
@@ -149,7 +149,7 @@ for (const loop of [false, true]) test((loop ? '回环' : 'VPS') + '认可经任
   const [ok, d] = await draft('practice'); assert.equal(ok, 200, d.error);
   assert.deepEqual([db().drafts[0].title,d.text,d.why], ['今天（2026-12-08）确认','明天（2026-12-09）复用','昨天（2026-12-07）生效']);
   assert.equal((await call('/flow/rules', { action: 'approve', id: d.id }, 'mcp'))[0], 403);
-  assert.equal((await call('/flow/rules', { action: 'approve', id: d.id }))[0], 200);
+  assert.equal((await call('/flow/rules', sign({ action: 'rule-approve', id: d.id })))[0], 200);
   const practice = readJson(path.join(dir, 'lessons.json'))[repo][0];
   assert.equal(practice.kind, 'practice'); assert.equal(practice.pinned, true);
   if (!loop) {
@@ -187,8 +187,9 @@ test('历史踩坑与好做法独立取置顶项，五条 / 1500 字与三条 / 
 });
 
 test('主控和窗口能手记教训，其他来源不行；相似的并进旧条目', async t => {
-  const { call, dir } = fixture(t);
-  const add = (text, source) => call('/flow/lessons', { action: 'add', repo: '/proj', text }, source);
+  const { call, dir, sign } = fixture(t);
+  const add = (text, source) => call('/flow/lessons', source ? { action: 'add', repo: '/proj', text }
+    : sign({ action: 'lesson-add', id: '/proj', values: { text } }), source);
   const [c1, r1] = await add('改配置前先备份 config.json 文件', 'mcp'); assert.equal(c1, 200, r1.error); assert.equal(r1.merged, false);
   const [c2, r2] = await add('改配置前先备份 config.json'); assert.equal(c2, 200, r2.error);
   assert.deepEqual([r2.merged, r2.id, r2.n], [true, r1.id, 2]);

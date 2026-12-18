@@ -28,6 +28,7 @@ const edition = process.env.VPSC_EDITION || 'personal';
 const loop = edition === 'loop', { enabled, routeFeature } = require('./features.js');
 const features = enabled(edition);
 const { checkKeyWrite, checkFeishuFile } = require('./window-proof.js');
+const { checkRootCauseFile } = require('./flow-rootcause.js');
 if (localControl) platform.privateDir(CONF_DIR);
 else fs.mkdirSync(CONF_DIR, { recursive: true, mode: 0o700 });
 // 先发布完整文件；多个进程同时启动时只用第一个写入的值。
@@ -636,7 +637,11 @@ async function desktopFps(fps) {
 }
 
 // ---------------------------------------------------------------- 文件（限定在 $HOME 内）
-function inHome(p) { return workbench.realInside(HOME, p); }
+async function inHome(p, name = '') {
+  const real = await workbench.realInside(HOME, p);
+  checkRootCauseFile(CONF_DIR, path.join(real, name));
+  return real;
+}
 function validName(n) {
   return typeof n === 'string' && n.length > 0 && n.length <= 255 && n !== '.' && n !== '..' && !/[\/\0]/.test(n);
 }
@@ -660,7 +665,7 @@ async function saveUpload(req, dir, name, overwrite, idle) {
   const parent = await fsp.open(dir, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW);
   try {
     const base = '/proc/self/fd/' + parent.fd;
-    checkKeyWrite(await fsp.realpath(CONF_DIR), await inHome(base), name);
+    checkKeyWrite(await fsp.realpath(CONF_DIR), await inHome(base, name), name);
     await cleanOldUploads(base).catch(() => {}); // 没有列目录权限时，也应允许向可写目录上传。
     const target = path.join(base, name);
     const statTarget = () => fsp.lstat(target).catch((e) => { if (e.code !== 'ENOENT') throw e; });
@@ -688,7 +693,7 @@ async function saveUpload(req, dir, name, overwrite, idle) {
         await file.chmod(mode);
         await file.sync();
       } finally { await file.close(); }
-      checkKeyWrite(await fsp.realpath(CONF_DIR), await inHome(base), name);
+      checkKeyWrite(await fsp.realpath(CONF_DIR), await inHome(base, name), name);
       if (!req.complete || req.socket.destroyed) throw new Error('上传已中断');
       if (overwrite) {
         await fsp.rename(tmp, target);
@@ -906,7 +911,7 @@ async function handle(req, res, mcp, deadline, nodeName) {
   if (p === '/fs/mkdir' && M === 'POST') {
     const { dir, name } = await readBody(req);
     if (!validName(name)) return send(res, 400, { error: '目录名不合法' });
-    const parent = await inHome(dir);
+    const parent = await inHome(dir, name);
     checkKeyWrite(await fsp.realpath(CONF_DIR), parent, name);
     await fsp.mkdir(path.join(parent, name));
     return send(res, 200, { ok: true });

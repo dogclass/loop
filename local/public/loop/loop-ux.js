@@ -1086,6 +1086,7 @@ const LPUX = (() => {
     { id: 'permissions', title: '更改权限模式' }, { id: 'plan', title: '切到计划档：先只读、出计划', perm: 'plan' },
     { id: 'diff', title: '在侧面板看改动', need: 'sess' }, { id: 'files', title: '在侧面板看文件', need: 'sess' },
     { id: 'context', title: '看上下文用量（输入框右下角）', need: 'sess' },
+    { id: 'memory', title: '查看当前仓库的工程记忆' },
     { id: 'plugin', title: '插件：看这家装了哪些，去插件页管理' }, { id: 'skills', title: '这次会话加载的 Skills', need: 'sess' },
     { id: 'rename', title: '重命名这个会话', arg: '新名字', need: 'sess' },
     { id: 'terminal', title: '在终端接着聊', need: 'idle', term: true },
@@ -1094,7 +1095,7 @@ const LPUX = (() => {
   ];
   const CMD_SRC = { skill: 'Skill', plugin: '插件', mcp: 'MCP 提示词', file: '来自文件' };
   // list：GET /flow/code/commands 的回包（会话开始前也有）；会话里报过的 init.commands 优先，老会话退回 init.skills
-  function codeCmds(exec, caps, s, hasBug, list) {
+  function codeCmds(exec, caps, s, hasBug, list, withMemory = false) {
     const why = (a) => {
       if (a.need === 'sess' && !s) return '开始会话后才能用';
       if (a.need === 'idle' && (!s || s.running)) return !s ? '开始会话后才能用' : '它还在做，等这一轮结束';
@@ -1105,7 +1106,7 @@ const LPUX = (() => {
       if (a.perm) { const c = codePermCap(caps, exec, a.perm); if (!c.ok) return c.why; }
       return '';
     };
-    const acts = CODE_ACTS.map((a) => { const w = why(a); return { id: a.id, slash: a.id, title: a.title, argHint: a.arg || '', enabled: !w, why: w, group: 'loop', surfaces: { ui: true } }; });
+    const acts = CODE_ACTS.filter(a => a.id !== 'memory' || withMemory).map((a) => { const w = why(a); return { id: a.id, slash: a.id, title: a.title, argHint: a.arg || '', enabled: !w, why: w, group: 'loop', surfaces: { ui: true } }; });
     const taken = new Set(acts.map((a) => a.slash));
     const init = s && s.init;
     const fromInit = init && Array.isArray(init.commands) ? init.commands : null;
@@ -2621,7 +2622,44 @@ const LPUX = (() => {
     };
   }
 
-  return { trapTab, skel, codeFeedKeys, followScroll, patchKeyed, partsHtml, codeTurnFold, approvalRisk, jobRiskLevel, toolPlainDesc, jobSourceLabel, looksUnrelated, SIDE_KEY, SIDE_MAX, sideGet, sideSet, sideErrSteps, sideTail, sideSig, sideFirst, sideNext, sideParse, BUG_MODULES,bugRoute, bugModule, bugQuery, bugSize, byteText, awakeState, OB_KEY, OB_STEPS, obGet, obSet, obSteps, obFirstDone, obCode, findHits, findCount, findStep, railMarks, railCur, draftRows, draftMove, draftDrop, draftKeyMove, DRAFT_MODE, draftMode, draftResume, DRAFT_ASK_KEY, draftAskDue, draftAskOff,
+  // ---- 动效小工具（动效语言）：只动 transform / opacity；减少动态、测试用的假元素、没有 animate 的内核一律直接跳过 ----
+  const MO_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+  function moOk() {
+    try { return typeof window === 'object' && typeof document === 'object' && !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch { return false; }
+  }
+  // 要被整块换掉的元素（首屏标题）：现在量好位置、复制一个影子，返回 place()——换完内容后调用，影子贴回原位淡出上移再删掉
+  function moGhost(el, host, ms = 320) {
+    if (!moOk() || !el || !host || typeof el.getBoundingClientRect !== 'function' || typeof host.getBoundingClientRect !== 'function' || typeof el.cloneNode !== 'function') return null;
+    const r = el.getBoundingClientRect(), hr = host.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const g = el.cloneNode(true), cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    g.removeAttribute('id'); g.setAttribute('aria-hidden', 'true'); g.inert = true; g.classList.add('lp-ghost');
+    Object.assign(g.style, { position: 'absolute', zIndex: '2', left: r.left - hr.left + 'px', top: r.top - hr.top + 'px', width: r.width + 'px' },
+      cs ? { font: cs.font, color: cs.color, textAlign: cs.textAlign, letterSpacing: cs.letterSpacing } : {});
+    return () => {
+      if (typeof g.animate !== 'function') return;
+      host.append(g);
+      const a = g.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-6px)' }], { duration: ms, easing: MO_EASE, fill: 'forwards' });
+      const done = () => g.remove();
+      a.onfinish = done; a.oncancel = done; setTimeout(done, ms + 400); // 兜底：标签页在后台时动画可能不结束
+    };
+  }
+  // FLIP：元素已经在新位置，从旧位置 from（getBoundingClientRect 结果）柔滑过来
+  function moFlip(el, from, ms = 440) {
+    if (!moOk() || !from || !el || typeof el.getBoundingClientRect !== 'function' || typeof el.animate !== 'function') return;
+    const r = el.getBoundingClientRect(), dx = from.left - r.left, dy = from.top - r.top;
+    if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+    el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: ms, easing: MO_EASE });
+  }
+  // 轻浮上移淡入（首条回复）；skip 里的元素先把它自带的 CSS 入场动画跑完（不和这里的叠两遍）
+  function moRise(el, ms = 440, delay = 80, skip) {
+    if (!moOk()) return;
+    if (skip && typeof skip.getAnimations === 'function') for (const a of skip.getAnimations()) if (a.animationName === 'lp-rise-in') a.finish();
+    if (!el || typeof el.animate !== 'function') return;
+    el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: ms, delay, easing: MO_EASE, fill: 'backwards' });
+  }
+
+  return { moOk, moGhost, moFlip, moRise, trapTab, skel, codeFeedKeys, followScroll, patchKeyed, partsHtml, codeTurnFold, approvalRisk, jobRiskLevel, toolPlainDesc, jobSourceLabel, looksUnrelated, SIDE_KEY, SIDE_MAX, sideGet, sideSet, sideErrSteps, sideTail, sideSig, sideFirst, sideNext, sideParse, BUG_MODULES,bugRoute, bugModule, bugQuery, bugSize, byteText, awakeState, OB_KEY, OB_STEPS, obGet, obSet, obSteps, obFirstDone, obCode, findHits, findCount, findStep, railMarks, railCur, draftRows, draftMove, draftDrop, draftKeyMove, DRAFT_MODE, draftMode, draftResume, DRAFT_ASK_KEY, draftAskDue, draftAskOff,
     PV_VIEWPORTS, PV_RUN_CONFIRM_TEXT, PV_RUN_RELOAD_HINT, pvViewportLayout, pvCanRunScript, pvValidRunUrl, pvRunErrorText, createHtmlPreview,
     CAT_SORTS, CAT_KINDS, CAT_SIDES, CAT_PAGE, CAT_SCENES, sceneOf, catQuery, catCount, catBadges, changeText, policyGroups, advisoryText, delistText, probeText, refreshText, syncText, CAT_SCOPES, REPORT_KINDS, nomDone, nomPassed, nomOpenId, nomState, checkRows, checkSummary, nomCounts, rowCatState, iconOwner, monogram, iconInfo, iconKind, KIND_NAME,
     triggerAt, typedCmd, actionRank, HIST_KEY, HIST_MAX, looksSecret, histPush, histStep, histGet, histSave,

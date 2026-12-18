@@ -977,6 +977,8 @@
     const pad = $id('cm-pad'); if (!pad) return;
     feed.bind(pad, $id('cm-newpill'));
     const s = S0();
+    // 动效：从「今天处理什么？」首屏进会话（发出第一条 / 点开会话）——标题留影子淡出；对话流的上浮淡入在 loop.css（.cm-pad.has > #cm-stream）
+    if (CM.id && !pad.classList?.contains?.('has')) UX.moGhost?.(pad.querySelector?.('.cm-hello'), pad.closest?.('.cm'))?.();
     pad.classList.toggle('has', Boolean(CM.id));
     if (!CM.id) {
       feed.reset();
@@ -1020,6 +1022,10 @@
     // 按轮增量更新：没变的轮、没变的回复节点原样留着（选中的字、点开的折叠块、图片都在），通常只换最后一轮里变了的那几块
     const stream = $id('cm-stream');
     UX.patchKeyed(stream, streamParts(s), { norm: AGO_NORM });
+    // 动效：正在流式输出的那一轮挂 .lp-live（末尾柔和羽化，见 loop.css），这一轮结束就摘；只改类名，不进 patchKeyed 的比对
+    const lastT = (s.turns || [])[(s.turns || []).length - 1], liveN = s.running && lastT && !lastT.endedAt ? String(lastT.n) : '';
+    for (const el of Array.from(stream?.querySelectorAll?.('.cm-turn.lp-live') || [])) if (el.dataset?.turn !== liveN) el.classList.remove('lp-live');
+    if (liveN) stream?.querySelector?.(`.cm-turn[data-turn="${liveN}"]`)?.classList?.add('lp-live');
     agos(stream);
     setH($id('cm-request'), pendingHtml(s));
     const optSend = phoneSending.get('code:' + s.id);
@@ -4063,7 +4069,7 @@
     return had ? had.v : null; // 还在读：菜单先写「正在读…」，到了再重画
   }
   function cmds() {
-    const s = S0(), C = UX.codeCmds(CM.exec, CM.caps, s, Boolean(window.lpBug), cmdList());
+    const s = S0(), C = UX.codeCmds(CM.exec, CM.caps, s, Boolean(window.lpBug), cmdList(), Boolean(window.flowMemory) && !inPhone());
     const lastUser = () => [...((s && s.msgs) || [])].reverse().find((m) => m.role === 'user');
     const version = CM.version;
     const L = {

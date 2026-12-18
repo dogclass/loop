@@ -44,7 +44,7 @@
     A.pendingKey = key;
     A.pending = vps('/flow/actions' + (key ? '?' + key : ''), { timeout: 15000 }).then((r) => {
       if (!Array.isArray(r?.actions)) throw Error('没有收到完整的动作清单。');
-      const list = r.actions.filter((a) => a.slash && a.surfaces?.ui);
+      const list = r.actions.filter((a) => a.slash && a.surfaces?.ui && (a.id !== 'memory' || !window.LoopPhone));
       if (window.lpBug && !list.some((a) => a.slash === 'bug')) list.push(BUG_ACT);
       if (A.seq === seq) Object.assign(A, { key, at: Date.now(), list });
       return list;
@@ -218,6 +218,10 @@
     }
     if (a.id === 'btw' && !arg) return card(a, { err: '在 /btw 后面写上要问的问题' });
     const c = ctx();
+    if (a.id === 'memory') {
+      clear(); cardClose();
+      return window.flowMemory.open(c);
+    }
     if (a.id === 'compact') {
       const ok = await ask('压缩这段对话', { text: '把前面的对话压成一段摘要，之后接着聊；界面上的历史不删，压缩点会画一条分隔线。', ok: '压缩' });
       if (!ok || !src.same()) return;
@@ -272,9 +276,6 @@
       case 'help':
         return `<ul class="lp-cc-list">${(r.actions || []).filter((x) => x.slash && x.surfaces && x.surfaces.ui).map((x) => `<li class="${x.enabled ? '' : 'off'}"><b class="mono">/${esc(x.slash)}</b> ${esc(x.title || '')}${!x.enabled && x.why ? `<span>${esc(x.why)}</span>` : ''}</li>`).join('')}</ul>`
           + `<p class="muted">${(r.shortcuts || []).map((s) => `<kbd>${esc(s.key)}</kbd> ${esc(s.desc)}`).join(' · ')} · <kbd>↑</kbd> 空框里翻发过的话</p>`;
-      case 'memory':
-        return row('规则', `${r.rules} 条（生效 ${r.active}，试行 ${r.landing}，停用 ${r.retired}）`) + row('草稿', `${r.drafts} 条（待看 ${r.pendingDrafts}）`) + row('踩坑', r.lessons)
-          + '<div class="lp-cc-acts"><button type="button" class="btn sm" data-cc="nav" data-v="rules">打开打回规则</button></div>';
       case 'commit': case 'pr':
         return pre(r.draft) + (r.model ? `<p class="muted">起草：${esc(r.model)}</p>` : '');
       case 'init': {

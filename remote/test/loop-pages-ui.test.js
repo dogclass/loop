@@ -353,6 +353,54 @@ test('上限缺档时不能误清空，旧值为零可纠正，连点和不符�
   await assert.rejects(h.ctx.ACTS['gw-caps'](), /重新读取后核对/); assert.equal(posts, 2);
 });
 
+test('回环设置在记录与用量旁打开产品页，重绘时沿用同一份产品归组控件', async () => {
+  const h = page({ nodeApi: async () => local, api: async () => ({ version: '1' }),
+    vps: async route => route === '/flow/products?settings=1'
+      ? { repos: [{ repo: 'node:local-pc/api', name: 'api', product: '' }] } : {} });
+  h.ctx.S.page = 'settings';
+  const el = h.add('page-settings'), panel = h.add('product-settings'), mounted = [];
+  h.add('lps-products', { append: child => mounted.push(child) });
+  h.run(source('products.js'), 'products.js');
+  await h.settings();
+  assert.match(el.innerHTML, /data-lp-view="log">记录与用量<\/button>\s*<button [^>]*data-lp-view="log" data-lp-products="1">产品/);
+  assert.match(el.innerHTML, /<h2>产品归组<\/h2>/);
+  assert.match(panel.innerHTML, /node:local-pc\/api/);
+  el.dataset.lpHtml = '';
+  h.setPaint();
+  assert.ok(mounted.length >= 2 && mounted.every(child => child === panel));
+  assert.ok(!el.innerHTML.includes('node:local-pc/api'));
+});
+
+test('回环产品入口选中共用账本的产品页签，点记录与用量能切回原页签', async () => {
+  const html = source('index.html');
+  for (const page of [html, require('../../local/loop-html.js').loopIndex(html, { title: '回环' })]) {
+    assert.match(page, /src="app\.js"[\s\S]*src="products\.js"/);
+    for (const id of ['product-settings', 'fl-ledger-card', 'fl-ledger-tabs', 'fl-ledger', 'fl-products'])
+      assert.equal(page.split('id="' + id + '"').length, 2, id);
+  }
+  const calls = [];
+  const h = fixture({ ACTS: {}, loadLedger: () => calls.push('ledger'), agCounts() {}, agRenderChats() {}, AG_VIEWS: new Set(['log']),
+    vps: async route => { calls.push(route); return { current: { quarter: '2026-Q4', rows: [], at: Date.now() }, previousQuarter: '2026-Q3' }; },
+    go: page => { h.ctx.S.page = page; }, LPT: { leave() {} }, store: { get() {}, set() {} } });
+  const box = h.add('fl-products', { hidden: true }), ledger = h.add('fl-ledger'), doc = h.ctx.document;
+  h.add('product-settings');
+  h.add('fl-ledger-card', { scrollIntoView: () => calls.push('card') });
+  h.add('main', { before() {} });
+  const create = doc.createElement;
+  doc.createElement = tag => Object.assign(create(tag), { after() {}, querySelector: () => h.add(tag + '-button') });
+  h.ctx.S.page = 'settings';
+  h.run(source('products.js'), 'products.js');
+  h.part('flow.js', 'function agView(v)', "document.addEventListener('click'");
+  h.load('shell');
+  const click = h.events.click.find(fn => fn.toString().includes('dataset.lpView'));
+  click({ target: { closest: () => ({ dataset: { lpView: 'log', lpProducts: '1' } }) } });
+  await tick();
+  assert.deepEqual([h.ctx.S.page, box.hidden, ledger.hidden, ...calls], ['flow', false, true, '/flow/products', 'card']);
+  assert.match(box.innerHTML, /还没有产品/);
+  click({ target: { closest: () => ({ dataset: { lpView: 'log' } }) } });
+  assert.deepEqual([box.hidden, ledger.hidden, calls.at(-1)], [true, false, 'ledger']);
+});
+
 test('O4/U9 设置页分常用与高级，高级默认折叠并记住展开状态，折叠不改设置读写', async () => {
   const h = page({ nodeApi: async () => local, vps: async () => ({}), api: async () => ({ version: '1' }) });
   h.ctx.S.page = 'settings';

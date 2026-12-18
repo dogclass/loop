@@ -19,6 +19,10 @@ function actionPath(action) {
   if (action === 'continue') return '/flow/runs';
   if (action === 'idle-sources' || action === 'learn') return '/flow/' + action;
   if (action === 'auto-opt') return '/flow/auto-opt'; // id 同时绑定选项名和开关值
+  if (action === 'product-groups' || action === 'product-launch') return '/flow/products';
+  if (['memory-export', 'memory-preview', 'memory-import'].includes(action)) return '/flow/memory';
+  if (['rule-approve', 'rule-decline', 'rule-retire'].includes(action)) return '/flow/rules';
+  if (['lesson-forget', 'lesson-add'].includes(action)) return '/flow/lessons';
   if (action === 'loopdata') return '/flow/loopdata'; // id 绑定开关、导出或全部删除
   if (action === 'exam') return '/flow/exam';
   if (action === 'chat-auto-switch') return '/flow/chat-auto-switch'; // id 绑定 on/off
@@ -55,7 +59,8 @@ function signedBytes(b, { at, nonce, key }) {
   if (b.action === 'plugin-mail') fields.push(b.version, b.values);
   if (b.action === 'idle-sources') fields.push(b.repos ?? null, b.owner ?? null, b.token ?? null);
   if (b.action === 'account-remove') fields.push(b.duplicateOf ?? null);
-  if (b.action === 'gateway-calibrate' || b.action === 'gateway-caps' || b.action === 'exam') fields.push(b.values ?? null);
+  if (['gateway-calibrate', 'gateway-caps', 'exam', 'product-groups', 'product-launch', 'memory-export', 'memory-preview', 'memory-import', 'lesson-add'].includes(b.action)) fields.push(b.values ?? null);
+  if (['rule-approve', 'rule-decline', 'rule-retire', 'lesson-forget'].includes(b.action)) fields.push(b.executor ?? null, b.note ?? null, b.fp ?? null);
   if (['tools-install', 'tools-sync', 'tools-remove', 'tools-upgrade', 'tools-check', 'tools-restore', 'tools-enable', 'tools-disable'].includes(b.action)) {
     fields.push(
       b.node ?? null, b.to ?? null, b.tool ?? null, b.key ?? null, b.name ?? null,
@@ -112,9 +117,11 @@ function checkKeyWrite(confDir, parent, name) {
   if (path.dirname(dest) === path.join(confDir, 'flow') && /^tools-(?:catalog-(?:overrides|live|own)|nominations|reports|node-own)\.json(?:\.\d+\.\d+\.tmp)?$/.test(name)) {
     throw Object.assign(new Error('目录上下架请在窗口操作'), { status: 403 });
   }
-  if (path.dirname(dest) === path.join(confDir, 'flow') && /^(learn|config)\.json(?:\.\d+\.\d+\.tmp)?$/.test(name)) {
+  const relative = process.platform === 'win32' ? data.toLowerCase() : data;
+  if (/^flow\/(learn|config|products|locks|rules|lessons)\.json(?:\.\d+\.\d+\.tmp)?$/.test(relative)) {
     throw Object.assign(new Error('工作流设置和学习调整请在窗口修改'), { status: 403 });
   }
+  if (/^flow\/metrics(?:\/|$)/.test(relative)) throw Object.assign(Error('季度快照只由工作流写入'), { status: 403 });
   if (dest === path.join(confDir, 'backup.pub')) throw Object.assign(new Error('备份公钥需要窗口签名'), { status: 403 });
   const board = path.join(confDir, 'board');
   const exam = path.join(confDir, 'exam');

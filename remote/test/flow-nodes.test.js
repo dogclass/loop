@@ -621,7 +621,7 @@ for (const form of ['redline','test','lesson']) test('节点规则逐条同意�
   assert.match((await needs())[0].title, /1 条打回规则草稿/);
   for (const who of ['mcp','feishu','client']) for (const action of ['approve','decline','retire'])
     assert.equal((await a.call('/flow/rules', { action, id: d.id, by: 'you' }, who))[0], 403);
-  const approve = () => a.call('/flow/rules', { action: 'approve', id: d.id });
+  const approve = () => a.call('/flow/rules', a.sign({ action: 'rule-approve', id: d.id }));
   const approved = await Promise.all([approve(), approve()]);
   assert.equal(approved.filter(r => r[0] === 200).length, 1, JSON.stringify(approved));
   assert.equal((await needs()).length, 0);
@@ -631,7 +631,7 @@ for (const form of ['redline','test','lesson']) test('节点规则逐条同意�
     const j = await a.create({ needs_approval: true });
     const spec = (await a.post('poll', poll)).jobs[0]; assert.equal(spec.id, j.id); assert.match(spec.prompt, /检查空值再保存/);
     const pin = (await ok(a.call('/flow/lessons'))).list.find(x => x.pinned);
-    await ok(a.call('/flow/lessons', { action: 'forget', id: pin.id }));
+    await ok(a.call('/flow/lessons', a.sign({ action: 'lesson-forget', id: pin.id, fp: pin.fp })));
     assert.equal((await rule()).status, 'retired'); return;
   }
   let landing = await rule(); assert.equal(landing.status, 'landing'); assert.ok(!landing.effectiveAt);

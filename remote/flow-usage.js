@@ -190,7 +190,7 @@ function soloText(s) {
   return lines.join('\n');
 }
 
-module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gatewayDir, examIds = () => [] }) {
+module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gatewayDir, examIds = () => [], weeklyChanges = () => '' }) {
   const DIR = path.join(CONF_DIR, 'flow');
   const FILE = path.join(DIR, 'usage.jsonl');
   const STATE = path.join(DIR, 'usage-state.json');
@@ -280,10 +280,10 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
   });
 
   // weeks 周：[{ from, to, label, rows: [{ executor, name, n, ok, failed, other, secs, tok, cost, accounts }], total }]
-  async function summary(weeks = 4) {
+  async function summary(weeks = 4, records, at = Date.now()) {
     weeks = Math.max(1, Math.min(16, Number(weeks) || 4));
     // 重考照常计入成本月账，周报、改派统计和自动选模型只看日常任务。
-    const records = await readAll();
+    records ??= await readAll();
     const all = records.filter(r => !r.exam);
     const exams = new Set(examIds());
     for (const r of records) if (r.exam) exams.add(r.id);
@@ -307,7 +307,7 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
       if (typeof row.amount === 'number' && Number.isFinite(row.amount) && row.amount >= 0) { gm.amount += row.amount; gm.priced++; } else gm.unknown++;
       gatewayMonths.set(mk, gm);
     }
-    const cur = weekStart(Date.now());
+    const cur = weekStart(at);
     const subs = readSubs();
     const free = freeProviders();
     const out = [];
@@ -479,11 +479,11 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
     return false;
   }
   // 手机提醒最多 500 字。前面的执行者和任务标题很长时，给完整的对照数字留出位置。
-  function weeklyMessage(w) {
-    const full = '每周用量 · ' + w.text;
-    if (full.length <= 500) return full;
+  function weeklyMessage(w, changes) {
+    const full = '每周用量 · ' + w.text, last = changes ? '\n' + changes : '';
+    if (full.length + last.length <= 500) return full + last;
     const comparison = mechText(w.ex.mech, w.ex.mechByLevel);
-    const tail = comparison && full.indexOf(comparison) + comparison.length > 499 ? '\n' + comparison : '';
+    const tail = (comparison && full.indexOf(comparison) + comparison.length > 499 - last.length ? '\n' + comparison : '') + last;
     return full.slice(0, 499 - tail.length).replace(/[\uD800-\uDBFF]$/, '') + '…' + tail;
   }
   async function weekly(now = Date.now()) {
@@ -494,10 +494,11 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
       let state = {};
       try { state = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       if (state.sent === cur) return;
-      const w = (await summary(2)).weeks[1];
-      const hasData = Boolean(w.rows.length || w.gateway || w.ex?.solo);
+      const records = await readAll(), w = (await summary(2, records, now)).weeks[1];
+      const changes = await weeklyChanges(records, w.from, w.to);
+      const hasData = Boolean(w.rows.length || w.gateway || w.ex?.solo || changes);
       if (hasData) {
-        const rec = { t: now, ev: 'Flow', sess: '', cwd: '', msg: weeklyMessage(w), slot: '', sid: 'usage-' + cur };
+        const rec = { t: now, ev: 'Flow', sess: '', cwd: '', msg: weeklyMessage(w, changes), slot: '', sid: 'usage-' + cur };
         if (!await alreadySent(rec.sid)) await fsp.appendFile(path.join(CONF_DIR, 'events.jsonl'), JSON.stringify(rec) + '\n');
       }
       // 发出去了才记「本周发过」，失败的 10 分钟后再试

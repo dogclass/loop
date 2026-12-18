@@ -182,6 +182,17 @@
   // ---- 骨架：换模式时搭一次，之后只换里面的内容（输入框里写了一半的字不丢） ----
   function build() {
     T.html = {};
+    // 动效：从新任务首屏发出后进单子 / 对话——标题留影子淡出、输入框从中间滑到底部落位、首条回复轻浮上移（只动 transform / opacity）
+    const fromNew = (T.mode === 'task' || T.mode === 'chat') && sec.querySelector?.('.lp-newpad') ? sec : null;
+    const ghost = fromNew && UX.moGhost?.(sec.querySelector('.lp-hello'), sec), box0 = fromNew?.querySelector('.lp-composer .lp-box')?.getBoundingClientRect?.();
+    buildHtml();
+    if (!fromNew) return;
+    ghost?.();
+    const comp = sec.querySelector('.lp-composer'), box1 = comp?.querySelector?.('.lp-box')?.getBoundingClientRect?.();
+    if (box0 && box1) UX.moFlip?.(comp, { left: comp.getBoundingClientRect().left + box0.left - box1.left, top: comp.getBoundingClientRect().top + box0.top - box1.top });
+    UX.moRise?.(sec.querySelector('.lp-pad'), 440, 80, sec.querySelector('.lp-conv'));
+  }
+  function buildHtml() {
     if (T.mode === 'chat') {
       // 右侧概况面板（UX-C ④）：开合记在 lp.chatInfo
       sec.innerHTML = `<div class="lp-wf${chatInfoOn() ? '' : ' closed'}" id="lp-wf"><div class="lp-conv"><div class="lp-pad" id="lp-pad"><div class="lp-col" id="lp-col"></div></div>${composer('chat')}</div><aside class="lp-ws" id="lp-ws" aria-label="概况"></aside></div>`;
@@ -228,7 +239,7 @@
         <button type="button" class="lp-pick lp-perm" data-lpt="pk" data-v="perm" id="lp-pk-perm" aria-haspopup="menu" aria-expanded="false" title="这一单能不能改文件">${I.lock}<span class="lp-pk-t">可改文件</span>${I.chev}</button>
         <button type="button" class="lp-pick" data-lpt="pk" data-v="model" id="lp-pk-model" aria-haspopup="menu" aria-expanded="false" title="交给哪家、用哪个模型、思考强度多高">${I.spark}<span class="lp-pk-t">模型</span>${I.chev}</button>
         <button type="button" class="lp-ring" data-lpt="pk" data-v="quota" id="lp-pk-quota" aria-haspopup="menu" aria-expanded="false" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><circle class="bg" cx="10" cy="10" r="7"/><circle class="fg" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray="0 100"/></svg></button>
-      </div>` : ''}<div class="lp-pkm" id="lp-pkm" role="menu" hidden></div><div class="lp-pkm lp-pkm2" id="lp-pkm2" role="menu" aria-label="思考强度" hidden></div><p class="lp-fine" id="lp-fine">${kind === 'task' ? '改动先放在单独的副本里，批准后才合进项目目录' : kind === 'chat' ? '主控用你本机登录的账号；它派出的单会出现在对话里和左栏' : '先核对文件夹和权限，再发送。'}</p></div>`;
+      </div><div id="lp-locks" class="mem-locks small" hidden></div>` : ''}<div class="lp-pkm" id="lp-pkm" role="menu" hidden></div><div class="lp-pkm lp-pkm2" id="lp-pkm2" role="menu" aria-label="思考强度" hidden></div><p class="lp-fine" id="lp-fine">${kind === 'task' ? '改动先放在单独的副本里，批准后才合进项目目录' : kind === 'chat' ? '主控用你本机登录的账号；它派出的单会出现在对话里和左栏' : '先核对文件夹和权限，再发送。'}</p></div>`;
   }
   // 草稿（#1）：新任务 / 每一单 / 每个主控对话各一份；输入时存，换了对象就换成那一份
   function syncDraft(input) {
@@ -544,7 +555,8 @@
         pCan('POST', '/flow/action', 'retry') ? `<button class="btn sm" data-act="fl-retry" data-id="${esc(id)}">重做</button>` : '',
         handoff,
         pCan('POST', '/flow/jobs') ? '<button class="btn sm" data-lpt="again">改了再派</button>' : '',
-        pCan('POST', '/flow/action', 'delete') ? `<button class="btn sm jv-quiet" data-act="fl-do" data-a="delete" data-id="${esc(id)}">删除记录</button>` : '',
+        // 低频操作收进「更多」（去盒化批）：按钮本身、data-* 和确认流程不变；标题栏 ⋯ 菜单的「删除记录」照样能找到它来点
+        pCan('POST', '/flow/action', 'delete') ? `<details class="lp-more2-x" data-k="more2"><summary class="btn sm" title="更多操作">更多</summary><button class="btn sm jv-quiet" data-act="fl-do" data-a="delete" data-id="${esc(id)}">删除记录</button></details>` : '',
       ].filter(Boolean);
       if (m2.length) c += `<div class="row lp-more2">${m2.join('')}</div>`;
     }
@@ -593,6 +605,7 @@
       body = bgHtml(id);
     } else if (T.tab === 'verify') {
       body = `<div class="lp-wsbody">${d.verify ? `<p><code>${esc(d.verify)}</code> · ${!vr ? '还没跑' : vr.code === 0 ? '通过' : '没过，退出码 ' + esc(vr.code)}</p>${vr ? `<pre class="fl-pre">${esc(vr.out || '')}</pre>` : ''}` : '<p class="muted">这一单没有自动检查：项目里没找到常见的测试入口（npm test、pytest 这类），只查了改动里有没有留下冲突标记。想加的话在「设置 → 这台电脑」里给这个文件夹填一条检查命令。</p>'}
+        ${vr?.code && d.similar?.length ? jvRootCauses(d.similar, esc) : ''}
         ${d.sha256 ? `<p class="small muted">完整改动的指纹（SHA-256）<br><code>${esc(d.sha256)}</code></p>` : ''}</div>`;
     } else {
       const steps = jvSteps(d.log);
@@ -1234,6 +1247,10 @@
     const box = {}; // 不管怎么结束（报错、取消、选择变了），都收起「正在派单…」
     try { return await dispatchNew(box); } finally { pendEnd(box.pend); }
   }
+  function projectTarget(v) {
+    if (v?.startsWith('d:')) return { cwd: v.slice(2) };
+    if (v?.startsWith('t:')) { const [node, project] = v.slice(2).split('/'); return { node, project }; }
+  }
   async function dispatchNew(box) {
     const src = draftNow(), { text } = src, chat = who() === 'chat';
     if (!text) { toast('先写要做什么', 'err'); src.input.focus(); return; }
@@ -1243,7 +1260,9 @@
     if (!sameProject(v) || !projectOK(v) || !hasOption($id('lp-c-proj'), v)) return toast('请先选择可用的文件夹。原来的路径变了或找不到时，请重新选择或添加。', 'err');
     if (chat && !chatCwd(v)) return toast('主控只能看这台电脑上的文件夹。要用另一台电脑，请在模型菜单里选一家 AI 直接派单。', 'err');
     const pick = curPick(), mode = $id('lp-c-mode').value, account = accountPick(), path = projectOf(v)?.path;
+    const locks = !chat && mode === 'write' && globalThis.flowMemory?.pickLocks($id('lp-locks'), projectTarget(v));
     const same = () => {
+      if (locks && !locks.same()) return false;
       if (!src.same() || chat !== (who() === 'chat') || $id('lp-c-proj').value !== v || $id('lp-c-mode').value !== mode || accountPick() !== account) return false;
       const current = curPick();
       return current.v === pick.v && current.model === pick.model && current.effort === pick.effort && path === projectOf(v)?.path;
@@ -1260,8 +1279,7 @@
     if (chat) return chatStart(src, v, same);
     // 新手页不读取高级表单里的标签、子目录、验收命令、免批准或排期，保留来源标记。
     const body = { executor: flExecOf(pick.v), prompt: text, mode, model: pick.model, effort: pick.effort };
-    if (v.startsWith('t:')) [body.node, body.project] = v.slice(2).split('/');
-    else body.cwd = v.slice(2);
+    Object.assign(body, projectTarget(v), locks && locks.fields);
     if (mode === 'write') { body.needs_approval = true; body.retries = FL.st.retries ?? 1; }
     if (account && !$id('fl-acc-l').hidden) body.account = account;
     if (T.fill?.id) body.resendOf = T.fill.id;
@@ -1276,6 +1294,7 @@
     const j = await flDispatch(body, guard);
     if (!j) return;
     const follow = same();
+    if (locks) locks.sent();
     pendEnd(pend, follow); // 先解锁输入框再清草稿；要跳到这一单就不重画新任务页
     src.finish();
     if (follow) {
@@ -1890,6 +1909,7 @@
     bm.querySelector('.lp-pk-t').textContent = !p.v || p.missing ? (T.form.exec ? '请重选模型' : '选择 AI') : isChat(p.v) ? famName(p.v) + (p.model ? ' · ' + ((p.list.find((x) => x.id === p.model) || {}).name || UX.modelName(p.model)) : '') + (p.effort ? ' · ' + UX.effName(p.effort) : '') : UX.pickLabel(famName(p.v), p.model, p.effort);
     bm.classList.toggle('need', !p.v || Boolean(p.missing));
     const mode = $id('lp-c-mode'), bperm = $id('lp-pk-perm');
+    globalThis.flowMemory?.showLocks($id('lp-locks'), !none && !isChat(p.v) && mode?.value === 'write' && projectTarget(pj.value));
     if (mode && bperm) {
       bperm.hidden = mode.hidden;
       const fine = $id('lp-fine');
@@ -3066,11 +3086,7 @@
         for (const n of FL.nodes || []) if (n.name === 'local-pc') for (const p of n.projects || []) if (C.cwd && p.path && norm(p.path) === norm(C.cwd)) return { chat: C.id, node: n.name, project: p.id };
         return { chat: C.id, cwd: C.cwd || '' };
       }
-      if (T.mode === 'new') {
-        const v = ($id('lp-c-proj') || {}).value || '';
-        if (v.startsWith('t:')) { const [node, project] = v.slice(2).split('/'); return { node, project }; }
-        return v.startsWith('d:') ? { cwd: v.slice(2) } : {};
-      }
+      if (T.mode === 'new') return projectTarget($id('lp-c-proj')?.value) || {};
       return {};
     },
     chatReload: () => { if (T.mode === 'chat') return chatLoad(); },

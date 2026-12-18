@@ -5,11 +5,29 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { run, failures, softFiles, concurrencyArgs, summary, orderBySlowest, mergeTimes, testEnv } = require('./run-files.js');
+const { npmTestArgs } = require('../run-tests.js');
 
 const cwd = 'C:\\repo';
 const loc = (f, l) => `  location: '${path.win32.join(cwd, f).replace(/\\/g, '\\\\')}:${l}:1'`;
 const block = (n, name, f, type, ind = '') => [`${ind}not ok ${n} - ${name}`, `${ind}  ---`, ind + loc(f, 3).trimStart().replace(/^/, '  '), `${ind}  failureType: '${type}'`, `${ind}  ...`].join('\n');
 const tap = (...parts) => parts.join('\n') + '\n# pass 5\n# fail 0\n# cancelled 2\n';
+
+test('npm test 在两核 Linux 上并行跑两个文件，保留用户参数和不支持并发参数的旧版 Node 行为', () => {
+  const args = ['--test-name-pattern=真实场景'];
+  for (const version of ['18.19.0', '20.10.0', '21.0.0', '22.23.5']) {
+    assert.deepEqual(npmTestArgs(args, 'linux', 2, version), ['--test-concurrency=2', ...args], version);
+  }
+  for (const version of ['18.18.2', '19.9.0', '20.9.0']) {
+    assert.deepEqual(npmTestArgs(args, 'linux', 2, version), args, version);
+  }
+  for (const explicit of [['--test-concurrency=1'], ['--test-concurrency', '3']]) {
+    const custom = [...args, ...explicit];
+    assert.deepEqual(npmTestArgs(custom, 'linux', 2, '22.0.0'), custom);
+  }
+  for (const [platform, cores] of [['linux', 1], ['linux', 3], ['linux', 8], ['darwin', 2], ['win32', 2]]) {
+    assert.deepEqual(npmTestArgs(args, platform, cores, '22.0.0'), args);
+  }
+});
 
 test('Windows 限并发：一半逻辑核、至少 2；Linux 和老 Node 不加参数', () => {
   assert.deepEqual(concurrencyArgs('win32', 8, 22, {}), ['--test-concurrency=4']);

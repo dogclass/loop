@@ -643,7 +643,9 @@
           <section class="lps-sec"><div class="lps-l"><h2>挑号</h2><p>同一家有好几个号时，派单怎么挑。</p></div>${pick}</section>
           ${typeof gwLoopPanel === 'function' ? `<section class="lps-sec"><div class="lps-l"><h2>按量 API</h2><p>用自己的按量账号，请先去「AI 账号」登录。这里管理另外配置的套餐和每单上限。</p></div>${gwLoopPanel()}</section>` : ''}
           <section class="lps-sec"><div class="lps-l"><h2>工作流</h2><p>自动选模型、接入 Claude / 反重力、派单记录和用量。</p></div>
-            <div class="lps-panel">${textRow()}<div class="lps-field lps-row"><button class="btn sm" data-lp-view="set">工作流设置</button><button class="btn sm" data-lp-view="log">记录与用量</button><button class="btn sm" data-lp-view="jobs">全部派单记录</button></div></div></section>
+            <div class="lps-panel">${textRow()}<div class="lps-field lps-row"><button class="btn sm" data-lp-view="set">工作流设置</button><button class="btn sm" data-lp-view="log">记录与用量</button>${window.LoopPhone ? '' : '<button class="btn sm" data-lp-view="log" data-lp-products="1">产品</button>'}<button class="btn sm" data-lp-view="jobs">全部派单记录</button></div></div></section>
+          ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>产品归组</h2><p>选择账本里一起统计的仓库。</p></div>
+            <div class="lps-panel" id="lps-products"></div></section>`}
           ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>闭环数据</h2><p>默认关闭，随时可以导出或清除记录。</p></div>
             <div class="lps-panel" id="lps-loopdata"></div></section>`}
           ${S.features?.plugins ? `<section class="lps-sec"><div class="lps-l"><h2>插件</h2><p>只加载发行方签名并通过完整性检查的插件。${window.LoopPhone ? '请在电脑上更改开关。' : ''}</p></div>
@@ -668,6 +670,7 @@
     // 移回同一份控件，保留输入、向导开合和监听器。密钥、绑定码都不进 lpHtml。
     document.getElementById('lps-feishu')?.append(feishuPanel);
     document.getElementById('lps-loopdata')?.append(loopDataPanel);
+    if (window.flowProducts) document.getElementById('lps-products')?.append(window.flowProducts.panel);
     if (window.examPanel) document.getElementById('lps-exam')?.append(window.examPanel);
     if (window.pluginSettings) document.getElementById('lps-plugins')?.append(window.pluginSettings.panel);
     if (hadSkel) page.querySelectorAll('.lp-skel-g').forEach(x => x.classList.add('now'));
@@ -941,6 +944,7 @@
     P.composing = false; setPaint();
     if (!window.LoopPhone) window.feishuSettings?.();
     if (!window.LoopPhone) window.loopDataSettings?.();
+    if (!window.LoopPhone) window.flowProducts?.settings();
     if (!window.LoopPhone) window.examSettings?.();
     if (S.features?.plugins) window.pluginSettings?.load();
     if (typeof GW === 'object') GW.paint = setPaint;

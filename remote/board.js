@@ -6,6 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { ymd } = require('./time.js');
 const { passed, lockPaths } = require('./flow-verify.js');
+const { repoKey } = require('./flow-repo.js');
 const { github, reduceQueue, githubPrefix } = require('./board-github.js');
 const store = require('./board-store.js');
 const { readResponseJson } = require('./jsonfile.js');
@@ -241,7 +242,7 @@ function runChecks(j) {
 const reasons = { config: '模型配置不可用', infra: '网络、超时或服务暂不可用', env: '验收环境或配置错误', auth: '鉴权失败',
   pay: '余额或额度不足', free_limit: '免费额度不足', codex_quota: '账号额度不足', agy_quota: '账号额度不足', budget: '超出运行预算' };
 
-module.exports = function board({ dir, create, checkQueued = () => {}, destination = fields => fields, projectDir, executors, jobs, members = async () => [], routesFor = () => null, nodeTarget, notify = () => {}, verifyWindow,
+module.exports = function board({ dir, create, checkQueued = () => {}, destination = fields => fields, projectDir, executors, jobs, members = async () => [], routesFor = () => null, nodeTarget, notify = () => {}, verifyWindow, rootCause,
   dependencyBeat = () => {}, continueRun = () => false, cancelRun, defaultPerson = () => '我',
   request, githubApiBase, githubBeat, signalFeed = () => '', signalToken = () => '', signalFetch, onQuota = () => {}, onSignalFixed = () => false, onSignalLive = async () => { throw Error('没登录回环云端'); }, signalTimeout = 15000, signalBeat = () => {},
   containsSecret = () => false, saveJobs = () => {}, risk = j => j.risk || [], phoneBlock = j => risk(j), isFree = () => false, now = Date.now, beat = () => {} }) {
@@ -439,6 +440,18 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     const t = get(id), run = currentRun(t), job = run && jobs().find(j => j.id === run.id);
     const syncing = gh.syncing(), githubRepo = gh.match(t.cwd, syncing);
     return { wakes: [], verify: '', lock: [], ...t, ...dependencyView(t), doneChecks: doneList(t), ...(githubRepo && { githubRepo }), ...(syncing.length && { ciRepos: syncing.map(r => r.repo) }), liveRun: run && !terminal.has(job?.status) ? run.id : null, children: children(id) };
+  }
+  // 只装饰窗口的详情副本。新信号还没选项目时按摘要跨仓库查，选好后使用派单时的目的地。
+  function withSimilar(t, source) {
+    if (!rootCause || source !== 'console' || !t?.signal) return t;
+    const prev = t.runs.findLast(r => r.mention == null);
+    let repo = '';
+    if (t.cwd || t.assignee?.member) {
+      try { repo = repoKey(jobFields(t)); } catch { /* 节点已移除时仍能查看上次运行 */ }
+    }
+    if (!repo) repo = repoKey(prev) || repoKey(t);
+    const own = new Set(t.runs.map(r => r.id));
+    return { ...t, similar: rootCause.similar({ repo, q: t.signal.summary, include: r => !own.has(r.job) }) };
   }
   function rollup(append, id, kids) {
     if (!id) return;
@@ -848,12 +861,17 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     // 信号成的单修好合进了代码：修复验证（第 4b 批）从这里起步，先记 fixed，事务外异步报给回环云端；
     // 报不上的留着 fixed，下次拉清单成功后重报（reportFixed）。顺带领「第一次闭环」奖励（云端判）
     if (j.status === 'applied' && old?.status !== 'applied' && t.signal?.feed && t.signal.ids?.length) {
-      changes.signal = { ...t.signal, watch: { state: 'fixed', round: (t.signal.watch?.round || 0) + 1, fixAt: now() } };
+      // 看板补写和云端重报都可能晚于合入。记下这一轮对应的合入单，不能按派单顺序猜。
+      changes.lastMergeRun = j.id;
+      const fixAt = Number.isSafeInteger(j.appliedAt) && j.appliedAt >= 0 ? j.appliedAt : now();
+      changes.signal = { ...t.signal, watch: { state: 'fixed', round: (t.signal.watch?.round || 0) + 1, fixAt } };
       const id = t.id;
       setImmediate(() => { reportFixed(id).catch(() => {}); });
     }
     if (j.status === 'failed' && (t.issue || t.githubOpening)) githubResult.githubReason = safeReason(reason || j.error);
     await change(append, t.id, 'system', changes, { ...githubResult, run, receipts, comment: comment('progress', text) });
+    if (j.status === 'applied' && old?.status !== 'applied' && t.signal)
+      rootCause?.signal(j, t.signal, changes.signal?.watch?.fixAt ?? j.appliedAt ?? now());
     const updated = get(t.id);
     if (checkFuse(append, updated)) return;
     if (updated.pending) await dispatch(append, updated);
@@ -998,15 +1016,22 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   // 云端说了算：本机只记云端回的状态；verify 项（清单 v=2）按来源 + 指纹找单，轮次旧的、状态没往前走的丢掉
   const watchStates = ['fixed', 'waiting', 'watching', 'gone', 'still'];
   const watchRank = s => (s === 'gone' || s === 'still' ? 3 : watchStates.indexOf(s));
-  function cleanWatch(w, fallbackFixAt) {
+  function cleanWatch(w, mergedAt) {
     const time = v => Number.isSafeInteger(v) && v >= 0;
     if (!record(w) || !['waiting', 'watching', 'gone', 'still'].includes(w.state) || !Number.isSafeInteger(w.round) || w.round < 1) return null;
     if (w.version != null && !(typeof w.version === 'string' && w.version.length <= 64 && publicSignalText(w.version))) return null;
     return { state: w.state, round: w.round, ...(['release', 'merge', 'manual'].includes(w.mode) ? { mode: w.mode } : {}),
-      fixAt: time(w.fixAt) ? w.fixAt : fallbackFixAt, ...(time(w.liveAt) ? { liveAt: w.liveAt } : {}), ...(time(w.until) ? { until: w.until } : {}),
+      fixAt: time(mergedAt) ? mergedAt : time(w.fixAt) ? w.fixAt : undefined, ...(time(w.liveAt) ? { liveAt: w.liveAt } : {}), ...(time(w.until) ? { until: w.until } : {}),
+      ...(time(w.endAt) ? { endAt: w.endAt } : {}),
       ...(w.version ? { version: w.version } : {}), old: Number.isSafeInteger(w.old) && w.old >= 0 ? w.old : 0 };
   }
   const reporting = new Set();
+  // 运行摘要随看板保留，即使 jobs.json 已淘汰了这一单也能找到上次合入。只处理已接受的云端回执。
+  function markGone(t, watch, at) {
+    if (!rootCause || watch?.state !== 'gone') return;
+    const run = t.runs.findLast(r => r.mention == null && r.status === 'applied');
+    if (run) rootCause.gone(run.id, Number.isSafeInteger(at) && at >= 0 ? at : now());
+  }
   // onSignalFixed 回：对象 = 云端的盯守状态；false = 不走修复验证（没登录云端、手配了清单、不是云端来的信号）；null / 抛错 = 下次再报
   async function reportFixed(id) {
     const t = tickets()[id];
@@ -1023,6 +1048,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       const { watch: was, ...rest } = cur.signal;
       const watch = w && cleanWatch(w, was.fixAt);
       change(append, id, 'system', { signal: watch ? { ...rest, watch } : rest }, watch ? { comment: comment('system', watchText(watch)) } : {});
+      markGone(cur, watch, w.endAt);
     });
   }
   function retryFixed() {
@@ -1043,6 +1069,8 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       typeof x.fingerprint === 'string' && x.fingerprint.length <= 128 && time(x.at) && ['watching', 'still', 'gone'].includes(v.result));
     const w = cleanWatch({ ...v, state: v.result });
     required(w && time(w.liveAt) && time(w.until));
+    // 云端 v2 清单把判定时刻放在事件 at。不能用本机拉取时间或计划盯守截止时间代替。
+    if (v.endAt == null && (w.state === 'gone' || w.state === 'still')) w.endAt = x.at;
     return w;
   }
   function acceptVerdict(append, x, token, batch) {
@@ -1070,6 +1098,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     const extra = { comment: comment('system', text), received: { feed, source: x.source, key, day: ymd(now()), outcome: 'verify' } };
     if (closed(changes.status)) extra.receipts = t.comments.flatMap((c, index) => c.queued || c.asks?.length ? [{ index, queued: false, asks: [] }] : []);
     change(append, t.id, 'system', changes, extra);
+    markGone(t, watch, x.verify.endAt ?? x.at);
     if ('status' in changes) rollup(append, t.parent);
     return 'verify';
   }
@@ -1080,16 +1109,18 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     if (t.signal?.watch?.state !== 'waiting') fail('这张单现在不在等发版');
     if (!t.signal.feed || t.signal.feed !== currentFeed()) fail('这张单的原信号清单与当前清单不符，请切回原空间核对', 409);
     const token = configuredToken();
-    let w;
-    try { w = cleanWatch(await onSignalLive([...t.signal.ids], t.id), t.signal.watch.fixAt); } catch (e) { fail(e.message || '连不上回环云端'); }
+    let reply;
+    try { reply = await onSignalLive([...t.signal.ids], t.id); } catch (e) { fail(e.message || '连不上回环云端'); }
+    const w = cleanWatch(reply, t.signal.watch.fixAt);
     if (!w) fail('回环云端返回的状态不对');
     await transaction(append => {
       const cur = get(t.id);
       if (cur.signal?.feed !== currentFeed() || token !== configuredToken()) fail('信号清单已切换，请重新核对', 409);
       if (watchRank(cur.signal?.watch?.state) > watchRank(w.state)) return;
       change(append, t.id, 'person', { signal: { ...cur.signal, watch: w } }, { comment: comment('system', watchText(w)) });
+      markGone(cur, w, reply.endAt);
     });
-    return get(t.id).id;
+    return withSimilar(detail(t.id), source);
   }
 
   // 云端清单带的本月额度（第 4a 批 ③）：只留认得的数字，别的丢掉
@@ -1298,7 +1329,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
         if (p === '/board/github') return [200, gh.report()];
         if (p === '/board/signals') return [200, signalReport()];
         if (p === '/board/members') return [200, await teamReport()];
-        if (p === '/board/ticket') return [200, phone ? await phoneTicket(q.get('id')) : detail(q.get('id'))];
+        if (p === '/board/ticket') return [200, phone ? await phoneTicket(q.get('id')) : withSimilar(detail(q.get('id')), source)];
         if (p === '/board/tickets') {
           const query = (q.get('q') || '').toLowerCase();
           const all = Object.values(tickets()).filter(t => (!q.get('status') || t.status === q.get('status')) &&
@@ -1322,9 +1353,9 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
         if (phone && (!['comment', 'move', 'assign'].includes(b?.action) || b.action === 'move' && b.status !== 'todo')) desktop();
         if (secretIn(JSON.stringify(b) || '', configuredToken())) fail('请移除请求中的凭据');
         if (p === '/board/github') return [200, gh.configure(b)];
-        if (p === '/board/ticket' && b?.action === 'link') return [200, await gh.link(b, source)];
+        if (p === '/board/ticket' && b?.action === 'link') return [200, withSimilar(await gh.link(b, source), source)];
         if (p === '/board/ticket' && b?.action === 'signal-live') return [200, await signalLive(b, source)];
-        return [200, await transaction(append => write(append, p, b, source))];
+        return [200, withSimilar(await transaction(append => write(append, p, b, source)), source)];
       }
       return [source === 'mcp' ? 403 : 404, { error: '未知看板接口' }];
     } catch (e) { return [e.status || (e.code ? 500 : 400), { error: e.code ? '看板读写失败' : e.message }]; }

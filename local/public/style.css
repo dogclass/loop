@@ -1034,6 +1034,25 @@ html.tb-max .tb-edges { display: none; }
 .ag-view[data-v="chat"].on { display: flex; flex-direction: column; overflow: hidden; }
 .ag-pad { max-width: 1000px; margin: 0 auto; padding: 20px 28px 40px; display: flex; flex-direction: column; gap: 16px; }
 .ag-pad .fl-needs, .ag-pad .fl-map { margin: 0; }
+[data-phone="1"] #fl-ledger-tabs { display: none; }
+#product-settings { margin: 0; padding: 0; border: 0; min-width: 0; }
+.product-field { display: grid; grid-template-columns: 1fr minmax(120px, 36%) auto; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.product-field label { overflow-wrap: anywhere; font-size: 13px; }
+.product-field select { min-width: 0; width: 100%; }
+#fl-ledger-card { min-width: 0; }
+.product-scroll { overflow-x: auto; }
+.product-table { table-layout: fixed; min-width: 780px; font-variant-numeric: tabular-nums; }
+.files.product-table th, .files.product-table td { white-space: normal; vertical-align: top; padding: 12px 8px; line-height: 1.65; border-bottom: 1px solid var(--line); }
+.product-table th:first-child { width: 19%; }
+.product-table th:nth-child(2) { width: 31%; }
+.product-table summary { cursor: pointer; color: var(--muted); }
+.product-table button { margin-top: 10px; }
+.product-metric .small { display: block; }
+.product-metric:not(:first-child) { margin-top: 6px; }
+@media (max-width: 760px) {
+  .product-field { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+  .product-field label { grid-column: 1 / -1; }
+}
 .ag-top { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px var(--ag-gut); flex: none; }
 .ag-top b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
 .ag-composer { flex: none; padding: 4px var(--ag-gut) 16px; }
@@ -1253,6 +1272,9 @@ nav.bd-bar .btn[aria-pressed="true"] { background: var(--accent-soft); color: va
 .jv-add { color: var(--ok-text); } .jv-del { color: var(--bad-text); }
 .jv-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
 .jv-proc, .jv-more { margin: 4px 0; }
+.jv-causes { margin: 12px 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.jv-causes details { padding: 4px 0; border-bottom: 1px solid var(--line); }
+#rl-causes input { flex: 1 1 220px; min-width: 0; }
 .jv-proc > summary, .jv-more > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 3px 0; }
 .jv-proc > summary { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .jv-proc > summary:hover, .jv-more > summary:hover { color: var(--text); }
@@ -1452,6 +1474,33 @@ html[data-theme="dark"] { --id-0: #d99b7e; --id-1: #a3bf8c; --id-2: #93b4cf; --i
 .rl-good { color: var(--ok); } .rl-warn { color: var(--warn); } .rl-bad { color: var(--bad); }
 .rl-old > summary { cursor: pointer; }
 .rl-oldi { padding: 6px 0; border-top: 1px solid var(--line); }
+/* 两个窗口共用的工程记忆页 */
+html[data-phone="1"] [data-agv="rules"] { display: none; }
+#mem-page { overflow-wrap: anywhere; }
+#mem-content, #mem-page #rl-body { display: flex; flex-direction: column; gap: 16px; }
+#mem-page h4 { font-size: 13px; margin: 14px 0 6px; }
+#mem-page .rl-h .link { margin-left: auto; }
+#mem-page .mem-select { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; }
+#mem-page select { max-width: 100%; min-width: 0; }
+#mem-page .mem-select select { flex: 1; }
+#mem-status { margin: 8px 0 0; }
+#mem-import { border-color: var(--accent); }
+#mem-import h3 button { margin-left: auto; }
+.mem-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 12px; }
+.mem-columns section { min-width: 0; max-height: 55vh; overflow: auto; padding: 0 8px; background: var(--bg); border-radius: 8px; }
+.mem-columns h4 { position: sticky; top: 0; background: var(--bg); padding: 6px; }
+.mem-columns section:last-child h4 { color: var(--warn); }
+.mem-choice { margin-bottom: 8px; background: var(--panel); padding: 10px; border-radius: 6px; border: 1px solid var(--line); }
+.mem-choice label, .mem-locks label.chk { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.mem-choice label { margin-bottom: 6px; color: var(--muted); }
+.mem-choice h5 { margin: 10px 0 4px; color: var(--warn); }
+.mem-choice code { white-space: pre-wrap; }
+.mem-submit { margin-top: 12px; }
+.mem-locks { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.mem-locks details { flex: 1; min-width: 130px; }
+.mem-locks summary { cursor: pointer; color: var(--muted); }
+.mem-locks .fl-pre { margin-top: 4px; }
+#lp-locks { margin: 4px 12px; }
 
 /* ---------------------------------------------------------------- 本机语音（voice.js）：听写按钮组、选项菜单、语音条、设置 */
 .lpv-slot { display: inline-flex; align-items: center; gap: 2px; }

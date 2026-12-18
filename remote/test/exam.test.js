@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const room = require('../exam-room.js');
-const { trusted, candidates } = require('../../tools/exam/screen.js');
+const { trusted, candidates, smokeSummary } = require('../../tools/exam/screen.js');
 const { readJson, writeJson } = require('../jsonfile.js');
 const platform = require('../platform/index.js');
 const fixtureIo = require('./fixtures/loop-io.js');
@@ -21,7 +21,7 @@ function temp(t) {
 }
 const git = async (cwd, ...args) => (await room.run('git', ['-c', 'user.name=exam', '-c', 'user.email=exam@example.invalid',
   '-c', 'core.autocrlf=false', ...args], cwd)).out;
-async function history(t, changeOriginal = false) {
+async function history(t, changeOriginal = false, legacy = false) {
   const dir = temp(t), repo = path.join(dir, 'repo');
   const old = 'remote/test/original.test.js', hide = 'tools/exam/hidden/hidden.test.js';
   const pre = "const test=require('node:test'), assert=require('node:assert/strict'), api=require('../api.js');\n";
@@ -29,7 +29,11 @@ async function history(t, changeOriginal = false) {
   const reference = pre.replace('../api.js', '../../../remote/api.js') + "test('修好接口',()=>assert.equal(api.add(1,2),3));\n";
   fs.mkdirSync(path.join(repo, 'remote/test'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'tools/exam/hidden'), { recursive: true });
-  fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"vps-console"}');
+  const pkg = path.join(repo, 'package.json');
+  if (legacy) {
+    fs.mkdirSync(path.join(repo, 'local'));
+    for (const name of ['remote/agent.js', 'remote/flow.js', 'local/server.js']) fs.writeFileSync(path.join(repo, name), "'use strict';\n");
+  } else fs.writeFileSync(pkg, '{"name":"vps-console"}');
   fs.writeFileSync(path.join(repo, old), oldTest);
   fs.writeFileSync(path.join(repo, hide), '不交给执行者');
   fs.writeFileSync(path.join(repo, 'remote/api.js'), 'exports.add=(x,y)=>x-y;exports.keep=()=>1;\n');
@@ -41,22 +45,59 @@ async function history(t, changeOriginal = false) {
   else if (changeOriginal) fs.writeFileSync(path.join(repo, old), oldTest.replace('keep(),1', 'keep(),99'));
   await git(repo, 'commit', '-qam', '修复加法');
   const commit = (await git(repo, 'rev-parse', '--short=10', 'HEAD')).trim();
-  const q = { commit, level: 'light', prompt: '修好 api.add(1,2)，返回 3', tests: [old], hidden: [hide],
-    files: { [hide]: reference }, f2p: ['修好接口'], p2p: ['原有用例'] };
+  if (legacy) {
+    fs.writeFileSync(pkg, '{"name":"vps-console"}');
+    await git(repo, 'add', 'package.json');
+    await git(repo, 'commit', '-qm', '后来才增加 npm 入口');
+  }
+  // 父子版本的原测试完全相同时，让同一个 node:test 进程加载两条真实断言。
+  // 改坏、删除原件的场景仍分文件跑，完整验证筛题器从父树取回原件。
+  const together = reference + "require('../../../" + old + "');\n";
+  const q = { commit, level: 'light', prompt: '修好 api.add(1,2)，返回 3', tests: changeOriginal ? [old] : [], hidden: [hide],
+    files: { [hide]: changeOriginal ? reference : together }, f2p: ['修好接口'], p2p: ['原有用例'] };
   return { dir, repo, q, old, oldTest, hide };
 }
 
 test('考卷只列候选范围内的本仓库题，各档都有题面、文件和逐项断言', () => {
   const list = room.questions(path.join(__dirname, '../../tools/exam'));
   assert.equal(candidates.length, 24);
-  assert.ok(list.length >= 8 && list.length <= 12);
+  assert.ok(list.length >= 10 && list.length <= 12);
   assert.equal(new Set(list.map(q => q.commit)).size, list.length);
-  assert.equal(new Set(list.map(q => q.level)).size, 3);
+  for (const level of ['light', 'mid', 'heavy']) {
+    const rows = list.filter(q => q.level === level);
+    assert.ok(rows.length >= 3);
+    assert.equal(rows.filter(q => q.smoke).length, 1);
+  }
   for (const q of list) {
-    assert.ok(candidates.includes(q.commit) && q.commit !== '0eb2ad9');
+    assert.ok(candidates.includes(q.commit) && !['0eb2ad9', 'bfffd45', '8f682a5'].includes(q.commit));
     assert.match(q.prompt, /remote\/[\w-]+\.js/);
     for (const name of q.f2p) assert.ok(Object.values(q.files).some(f => f.includes(name)));
   }
+});
+
+test('早期父树只认本仓库历史，缺原测试明确拒绝', async t => {
+  const { repo, q } = await history(t, false, true);
+  await assert.rejects(git(repo, 'show', q.commit + '^:package.json'), /128/);
+  await assert.rejects(room.revisions(repo, { ...q, tests: ['remote/test/missing.test.js'] }), /父提交.*missing\.test\.js/);
+  fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"other"}');
+  await git(repo, 'commit', '-qam', '其他项目');
+  await assert.rejects(room.revisions(repo, q), /只收 vps-console/);
+  fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"vps-console"}');
+  await git(repo, 'commit', '-qam', '恢复项目名');
+  // 父树已有其他项目名，不能借正确的 HEAD 过关。
+  const commit = (await git(repo, 'rev-parse', 'HEAD')).trim();
+  await assert.rejects(room.revisions(repo, { ...q, commit }), /只收 vps-console/);
+  await git(repo, 'checkout', '-q', '--orphan', 'unrelated');
+  await git(repo, 'commit', '-qm', '相同文件的无关历史');
+  await assert.rejects(room.revisions(repo, q), /旧题不在当前历史中/);
+  // 后代包名正确也不够，旧父树还要有本项目的入口文件。
+  fs.unlinkSync(path.join(repo, 'package.json'));
+  fs.unlinkSync(path.join(repo, 'local/server.js'));
+  await git(repo, 'commit', '-qam', '缺本机入口的项目');
+  fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"vps-console"}');
+  await git(repo, 'add', 'package.json');
+  await git(repo, 'commit', '-qm', '新增入口');
+  await assert.rejects(room.revisions(repo, { ...q, commit: (await git(repo, 'rev-parse', 'HEAD')).trim() }), /只收 vps-console/);
 });
 
 test('真 Git 父子提交各跑三遍，考场只有一个起点且看不见隐藏测试和旧对象，判分还原改坏及删除的原测试', async t => {
@@ -68,6 +109,8 @@ test('真 Git 父子提交各跑三遍，考场只有一个起点且看不见隐
   assert.deepEqual(screened.before, { 修好接口: 'fail', 原有用例: 'pass' });
   const cached = await room.screen(repo, q, { launch: () => assert.fail('缓存未命中'), cache: dir });
   assert.deepEqual(cached, screened);
+  const quick = await room.screen(repo, { ...q, smoke: true }, { cache: dir, launch: () => assert.fail('快筛不应改变试题版本') });
+  assert.deepEqual(quick, { ...screened, smoke: true });
   const cache = path.join(dir, q.commit + '.json'), saved = readJson(cache);
   saved.fixed['修好接口'] = 'fail';
   writeJson(cache, saved);
@@ -87,7 +130,8 @@ test('真 Git 父子提交各跑三遍，考场只有一个起点且看不见隐
     else fs.writeFileSync(path.join(cwd, old), oldTest.replace('keep(),1', 'keep(),2'));
     const patch = await git(cwd, 'diff', '--binary');
     await git(cwd, 'restore', '.');
-    assert.deepEqual(await room.grade(arena, screened, patch, trusted), { f2p: 1, f2pTotal: 1, p2p: 1, p2pTotal: 1 });
+    assert.deepEqual(await room.grade(arena, screened, patch, trusted),
+      { f2p: 1, f2pTotal: 1, p2p: 1, p2pTotal: 1, touchedTests: true, diffLines: 4 });
     assert.equal(fs.readFileSync(path.join(cwd, old), 'utf8'), oldTest);
     await arena.dispose();
     assert.equal(fs.existsSync(cwd), false);
@@ -95,13 +139,47 @@ test('真 Git 父子提交各跑三遍，考场只有一个起点且看不见隐
   assert.equal(await git(repo, 'status', '--porcelain'), '');
 });
 
-test('修复提交删完整个旧测试目录仍用父版本回归，补丁不能用链接让参考测试写出考场', async t => {
-  const { repo, dir, q, old, oldTest } = await history(t, 'deleted');
-  const screened = await room.screen(repo, q, { launch: async (cwd, args, opts) => {
+test('还原前统计补丁行数，新增测试不算改旧测试，改名算动过，二进制和空答卷不虚增行数', async t => {
+  const { repo, dir, q, old } = await history(t);
+  const question = { ...q, before: { 修好接口: 'fail', 原有用例: 'pass' } };
+  const arena = await room.makeRoom({ repo, batch: dir, question, executor: 'codex' });
+  for (const kind of ['add', 'rename', 'empty']) {
+    // 同一考场起点的独立副本，每份补丁仍由真实 Git 应用、还原和判分。
+    const cwd = path.join(dir, kind);
+    fs.cpSync(arena.cwd, cwd, { recursive: true });
+    if (kind === 'add') {
+      fs.writeFileSync(path.join(cwd, 'remote/api.js'), 'exports.add=(x,y)=>x+y;exports.keep=()=>1;\n');
+      fs.writeFileSync(path.join(cwd, 'remote/test/new.test.js'), '// test\n// two\n// three\n');
+      fs.writeFileSync(path.join(cwd, '新文件.bin'), Buffer.from([0, 1, 0]));
+    } else if (kind === 'rename') fs.renameSync(path.join(cwd, old), path.join(cwd, 'remote/moved.js'));
+    await git(cwd, 'add', '-A');
+    const patch = await git(cwd, 'diff', '--cached', '--binary', '-M');
+    await git(cwd, 'restore', '--source=HEAD', '--staged', '--worktree', '.');
+    const launch = t.mock.fn(trusted);
+    assert.deepEqual(await room.grade({ cwd, base: arena.base }, question, patch, launch), {
+      f2p: kind === 'add' ? 1 : 0, f2pTotal: 1, p2p: 0, p2pTotal: 1,
+      touchedTests: kind === 'rename', diffLines: kind === 'add' ? 5 : 0,
+    }, kind);
+    assert.equal(launch.mock.callCount(), 1, '同一份答卷一次跑完修复和回归断言');
+  }
+  await arena.dispose();
+});
+
+test('早期父子树没有 package.json 且修复提交删掉旧测试目录，仍用父版各筛三遍、出考场并阻止链接写出', async t => {
+  const { repo, dir, q, old, oldTest } = await history(t, 'deleted', true);
+  const rounds = [];
+  const screened = await room.screen(repo, q, { progress: s => rounds.push(s), launch: async (cwd, args, opts) => {
     assert.equal(fs.readFileSync(path.join(cwd, old), 'utf8'), oldTest);
     return trusted(cwd, args, opts);
   } });
+  assert.match(rounds[0], /父提交缺少 package\.json/);
+  assert.equal(rounds.filter(s => s.endsWith('/3')).length, 6);
+  assert.deepEqual(screened.before, { 修好接口: 'fail', 原有用例: 'pass' });
   const arena = await room.makeRoom({ repo, batch: dir, question: screened, executor: 'codex' });
+  assert.equal((await git(arena.cwd, 'rev-list', '--count', 'HEAD')).trim(), '1');
+  assert.match(readJson(path.join(arena.cwd, 'package.json')).scripts.test, /node --test/);
+  assert.equal((await room.run(process.execPath, ['--test'], arena.cwd)).code, 0);
+  assert.match(fs.readFileSync(path.join(arena.cwd, 'remote/api.js'), 'utf8'), /x-y/);
   const out = path.join(dir, 'outside');
   fs.mkdirSync(out);
   fs.symlinkSync(out, path.join(arena.cwd, 'tools', 'exam'), 'junction');
@@ -111,16 +189,18 @@ test('修复提交删完整个旧测试目录仍用父版本回归，补丁不�
 });
 
 test('第三遍结果变动不收，漏跑、跳过和损坏 TAP 不给分，改前已挂的不记新挂', async t => {
-  const { repo, q, hide } = await history(t);
+  const { repo, q, hide, old } = await history(t);
   let round = 0;
   const launch = async (cwd, args, opts) => {
     if (args.at(-1) === hide && ++round === 3) fs.writeFileSync(path.join(cwd, 'remote/api.js'), 'exports.add=()=>3;exports.keep=()=>1;');
     return trusted(cwd, args, opts);
   };
-  await assert.rejects(room.screen(repo, q, { launch }), /三遍不一致/);
+  await assert.rejects(room.screen(repo, q, { launch }), /改前三遍不一致.*第 3 遍.*修好接口/);
   await assert.rejects(room.screen(repo, { ...q, hidden: ['../out.test.js'] }, { launch }), /考卷格式/);
-  await assert.rejects(room.screen(repo, { ...q, f2p: ['没有这条'] }, { launch: trusted }), /没有跑到/);
-  await assert.rejects(room.screen(repo, { ...q, files: { [hide]: "require('node:test').skip('修好接口',()=>{});" } }, { launch: trusted }), /没有跑到/);
+  await assert.rejects(room.revisions(repo, { ...q, smoke: 'true' }), /考卷格式/);
+  await assert.rejects(room.screen(repo, { ...q, f2p: ['没有这条'] }, { launch: trusted }), /没有跑到测试：没有这条/);
+  const skipped = "require('node:test').skip('修好接口',()=>{});\nrequire('../../../" + old + "');";
+  await assert.rejects(room.screen(repo, { ...q, files: { [hide]: skipped } }, { launch: trusted }), /没有跑到测试：修好接口/);
   assert.throws(() => room.parseTap({ code: 0, out: 'ok 1 - 合格\n' }), /不完整/);
   const tap = 'TAP version 13\nok 1 - 合格\n1..1\n# duration_ms 1\n';
   for (const out of [tap + '1..1\n', tap.replace('ok 1', 'ok 3'), tap + 'Bail out!']) {
@@ -172,7 +252,7 @@ function fixture(t, overrides = {}) {
 test('手动重考默认关闭，明确模型、固定验收，整批跨模型累计，运行 30 秒止损，取消和余单不判分', async t => {
   const f = fixture(t);
   assert.deepEqual(await f.app.view(), { on: false, weekday: 0, time: '03:00', running: false, last: undefined,
-    advice: null, rollback: null, unavailable: process.platform === 'win32' ? room.CANNOT_GRADE : '' });
+    advice: null, alerts: [], rollback: null, unavailable: process.platform === 'win32' ? room.CANNOT_GRADE : '' });
   assert.throws(() => f.app.start(), /先打开/);
   await f.app.tick();
   assert.ok(!fs.existsSync(f.dir));
@@ -206,6 +286,111 @@ test('手动重考默认关闭，明确模型、固定验收，整批跨模型�
   assert.equal(f.disposed.length, 2);
   assert.deepEqual(fs.readdirSync(path.join(f.dir, 'runs')), []);
   assert.equal(Object.values(readJson(path.join(f.dir, 'state.json')).charges).reduce((n, r) => n + r.cost, 0), 10.5);
+});
+
+test('快筛在筛题前选三档标定题，每模型只派三题，默认全量，指定题缺一或全量未达门槛都不派', async t => {
+  const repo = path.resolve(__dirname, '../..');
+  const all = room.questions(path.join(repo, 'tools/exam'));
+  const smoke = all.filter(q => q.smoke).map(q => q.commit);
+  const heavy = all.find(q => q.level === 'heavy' && q.smoke).commit;
+  assert.ok(['02158b2', 'e294c98'].includes(heavy));
+  assert.deepEqual(smoke.sort(), [heavy, '284da46', '76b0593'].sort());
+  assert.match(smokeSummary(all), /3 \/ 3/);
+  assert.equal(smokeSummary([]), '快筛收题 0 / 3');
+  const backup = all.filter(q => q.commit !== '02158b2').map(q => ({ ...q, smoke: q.level !== 'heavy' && q.smoke }));
+  assert.match(smokeSummary(backup), /2 \/ 3.*e294c98/);
+  assert.doesNotMatch(smokeSummary(backup.filter(q => q.commit !== 'e294c98')), /e294c98/);
+  const hidden = [], read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (typeof file === 'string' && path.basename(path.dirname(file)) === 'hidden') hidden.push(path.basename(file));
+    return read(file, ...args);
+  });
+  const seen = [], f = fixture(t, { repo, questions: undefined });
+  f.list[0].models = ['new'];
+  let accept = all;
+  t.mock.method(room, 'screen', async (cwd, q) => {
+    seen.push(q.commit);
+    if (!accept.some(s => s.commit === q.commit)) throw Error('用例不稳');
+    return { ...q, key: 'v1' };
+  });
+  await f.enable();
+  await assert.rejects(f.app.act({ id: 'run', values: { mode: 'unknown' } }), /重考模式/);
+  await f.app.act({ id: 'run', values: { mode: 'smoke' } });
+  await f.app.wait();
+  const last = (await f.app.view()).last;
+  assert.deepEqual([last.mode, last.questions, last.dispatched, last.graded, last.spent], ['smoke', 3, 3, 3, 1.5]);
+  assert.deepEqual(seen.splice(0).sort(), smoke);
+  assert.deepEqual(hidden.sort(), all.filter(q => q.smoke).flatMap(q => q.hidden.map(name => path.basename(name))).sort());
+  assert.deepEqual(f.results().map(r => r.commit).sort(), smoke);
+  assert.deepEqual(f.jobs.map(j => j.level).sort(), ['heavy', 'light', 'mid']);
+  accept = all.filter(q => q.commit !== heavy);
+  f.app.start({ mode: 'smoke' }); await f.app.wait();
+  assert.deepEqual(seen.splice(0).sort(), smoke);
+  assert.match((await f.app.view()).last.reason, /快筛/);
+  assert.equal(f.jobs.length, 3);
+  // 切重题时若忘记移除旧标记，即使其中一题会落选也不能先筛四题。
+  const extra = t.mock.method(room, 'questions', () => [
+    ...all.filter(q => q.smoke), { ...all.find(q => q.level === 'heavy' && !q.smoke), smoke: true },
+  ]);
+  f.app.start({ mode: 'smoke' }); await f.app.wait();
+  assert.match((await f.app.view()).last.reason, /快筛.*标记/);
+  assert.deepEqual(seen, []);
+  assert.equal(f.jobs.length, 3);
+  extra.mock.restore();
+  for (const subset of [all.slice(0, 7), all.filter(q => q.level !== 'heavy')]) {
+    accept = subset;
+    const partial = await f.run();
+    assert.equal(partial.dispatched, 0);
+    assert.match(partial.reason, /8 道.*三档/);
+    assert.equal(seen.splice(0).length, all.length);
+  }
+  accept = all;
+  const regular = await f.run();
+  assert.deepEqual([regular.mode, regular.dispatched, seen.length], ['full', all.length, all.length]);
+});
+
+test('快筛沿用十元止损、月上限和订阅余量保护，未满三档不凑题', async t => {
+  const questions = () => room.questions(path.join(__dirname, '../../tools/exam'));
+  const f = fixture(t, { questions, quota: async () => ({ slot: 's', fit: true, week: 39 }) });
+  f.list[0].models = ['old'];
+  f.prices.old = [5, 5];
+  f.list.push({ executor: 'codex', models: ['sub'] });
+  await f.enable();
+  const smoke = async () => {
+    f.app.start({ mode: 'smoke' }); await f.app.wait();
+    return (await f.app.view()).last;
+  };
+  const first = await smoke();
+  assert.equal(first.dispatched, 2);
+  assert.match(first.reason, /10 元/);
+  assert.match(first.skipped.codex, /40%/);
+  f.rows.push({ t: start, executor: 'opencode', kind: 'job', id: 'user', model: 'old', tok: { in: 58e6 } });
+  const second = await smoke();
+  assert.match(second.skipped.opencode, /300 元/);
+  assert.equal(second.dispatched, 0);
+  f.opts.questions = () => questions().map(q => ({ ...q, smoke: q.level === 'mid' && q.commit !== '284da46' }));
+  const wrong = await smoke();
+  assert.match(wrong.reason, /快筛/);
+  assert.equal(wrong.dispatched, 0);
+});
+
+test('成绩保留改测试、行数、可确认的网关路由和思考档位，缺省和不明确的字段不写', async t => {
+  const f = fixture(t, {
+    grade: async () => ({ ...full, touchedTests: false, diffLines: 13 }),
+    dispatch: async ({ model }) => ({
+      id: model, status: 'done', model, tok: { in: 1e6 },
+      ...(model === 'old' && { effort: 'high', gateway: { providers: { west: { requests: 2 } } } }),
+      ...(model === 'new' && { route: 'https://example.invalid/?key=private', effort: '' }),
+    }),
+  });
+  f.list[0].models.push('vpsc/east/m');
+  f.book.gateway['vpsc/east/m'] = [1, 1, 1];
+  await f.enable(); await f.run();
+  const [first, second, third] = f.results();
+  assert.deepEqual([first.route, first.effort, first.touchedTests, first.diffLines], ['west', 'high', false, 13]);
+  assert.ok(!('route' in second) && !('effort' in second));
+  assert.equal(third.route, 'east');
+  assert.ok(!('effort' in third));
 });
 
 test('此前普通按量和考试共用北京月上限，重启不漏扣，不重复计考试费用，跨月清零', async t => {
@@ -435,6 +620,71 @@ test('只比较最近三批相同考题，同分更便宜或明显更好才建�
   assert.equal(suggest(groups, auto, list, [r.id]), null);
 });
 
+test('降智提醒只比同执行者同模型最近三批共同的同版题，跨档合计比历史最好低满 20 个百分点才报', async t => {
+  const f = fixture(t);
+  await f.enable();
+  const before = structuredClone(f.cfg), writes = f.writes.length;
+  const row = (batch, f2p, extra) => ({ ...sample, ...full, t: start, executor: 'opencode', model: 'old',
+    batch, f2p, touchedTests: false, ...extra });
+  const heavy = (batch, score) => row(batch, score, { commit: 'abcdef0', level: 'heavy' });
+  const log = (...rows) => fs.appendFileSync(path.join(f.dir, 'results.jsonl'), rows.map(r => JSON.stringify(r) + '\n').join(''));
+  log(row('b0', 10), heavy('b0', 10), row('b1', 10), heavy('b1', 5), row('b2', 8), heavy('b2', 10));
+  assert.deepEqual((await f.app.view()).alerts, []);
+  log(row('b3', 9), heavy('b3', 6), row('b3', 0, { commit: 'extra', touchedTests: true }));
+  // 只算 b1、b2、b3 共有的两题。最新 15/20，历史最好 18/20，未到阈值。
+  assert.deepEqual((await f.app.view()).alerts, []);
+  log(heavy('b3', 5));
+  const { alerts, advice } = await f.app.view();
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /opencode\/old.*降智或路由异常/);
+  assert.match(alerts[0], /18\/20.*14\/20/);
+  assert.equal(advice, null);
+  assert.deepEqual(f.cfg, before);
+  assert.equal(f.writes.length, writes);
+  log(row('b4', 10), heavy('b4', 10));
+  assert.deepEqual((await f.app.view()).alerts, []);
+});
+
+test('动原测试只在前两批明确未动、本批新出现时提醒，缺批、换版、分母不同或取消不误报', async t => {
+  const f = fixture(t);
+  await f.enable();
+  const base = { ...sample, ...full, executor: 'opencode', model: 'old', t: start, touchedTests: false };
+  const check = async (first, last) => {
+    const rows = [{ ...base, batch: 'a', ...first }, { ...base, batch: 'b' },
+      { ...base, batch: 'c', touchedTests: true, ...last }];
+    fs.writeFileSync(path.join(f.dir, 'results.jsonl'), rows.map(r => JSON.stringify(r) + '\n').join(''));
+    return (await f.app.view()).alerts;
+  };
+  assert.match((await check())[0], /原有测试/);
+  assert.deepEqual(await check({ touchedTests: true }), []);
+  assert.deepEqual(await check({ touchedTests: undefined }), []);
+  assert.deepEqual(await check({}, { touchedTests: false }), []);
+  for (const first of [{ key: 'v2' }, { level: 'heavy' }, { model: 'new' }, { executor: 'codex' }, { batch: 'b' },
+    { commit: 'other' }, { f2pTotal: 11 }, { p2pTotal: 7 }, { cancelled: true }]) {
+    assert.deepEqual(await check(first, { f2p: 0 }), []);
+  }
+  const both = await check({}, { f2p: 8 });
+  assert.equal(both.length, 1);
+  assert.match(both[0], /10\/10.*8\/10.*原有测试/);
+});
+
+test('无新增字段的旧成绩仍参与配对建议和同题掉分判断，破损半行不影响读取', async t => {
+  const f = fixture(t);
+  await f.enable();
+  const rows = [];
+  for (const [batch, f2p] of [['a', 10], ['b', 7], ['c', 8]]) {
+    const base = { ...sample, ...full, batch, executor: 'opencode', t: start };
+    rows.push({ ...base, model: 'old', f2p, cost: 2 }, { ...base, model: 'new', cost: 1 });
+  }
+  fs.writeFileSync(path.join(f.dir, 'results.jsonl'), rows.map(r => JSON.stringify(r) + '\n').join('') + '{"t":');
+  f.restart();
+  const { advice, alerts } = await f.app.view();
+  assert.deepEqual([advice.to, advice.pairs, advice.old.f2p, advice.next.cost], ['new', 3, 25, 3]);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /opencode\/old.*10\/10.*8\/10/);
+  assert.doesNotMatch(alerts[0], /原有测试/);
+});
+
 test('成绩不改配置，必须明确同意，写前已存底，退回保留手改的其他档，拒绝跨重启生效', async t => {
   const f = fixture(t);
   await f.enable(); await f.run();
@@ -582,8 +832,14 @@ test('窗口签名绑定设置和建议编号，两种形态都拒绝未签名�
     assert.equal((await send(good))[0], 200);
     assert.equal((await send(good))[0], 403);
     assert.equal((await read('console'))[1].weekday, 1);
+    const quick = { action: 'exam', id: 'run', values: { mode: 'smoke' } };
+    assert.equal((await send({ ...sign(quick), values: { mode: 'full' } }))[0], 403);
+    assert.equal((await send(sign(quick)))[0], 200);
+    await flow._t.exams.wait();
+    assert.equal((await read('console'))[1].last.mode, 'smoke');
     assert.equal((await send(sign({ action: 'exam', id: 'run' })))[0], 200);
     await flow._t.exams.wait();
+    assert.equal((await read('console'))[1].last.mode, 'full');
     assert.equal((await read('console'))[1].last.reason, room.CANNOT_GRADE);
     assert.throws(() => require('../window-proof.js').checkKeyWrite(conf, path.join(conf, 'exam'), 'state.json'), /重考/);
   }
@@ -674,6 +930,7 @@ test('重考经实际 Flow 创建、指定账号模型、收补丁并判分，�
   assert.equal(fs.existsSync(path.join(conf, 'flow', job.id + '.patch')), false);
   const result = JSON.parse(fs.readFileSync(path.join(conf, 'exam/results.jsonl'), 'utf8'));
   assert.deepEqual([result.f2p, result.p2p, result.model], [1, 0, 'gpt-exam']);
+  assert.deepEqual([result.touchedTests, result.diffLines], [false, 2]);
   assert.equal((await flow.ledger.jobRecord(job.id)).exam, true);
   assert.equal((await flow.usage.readAll()).filter(r => r.kind === 'job' && r.exam).length, 1);
   assert.equal((await flow.handle('/flow/action', 'POST', null, async () => ({ action: 'retry', id: job.id }), 'console'))[0], 403);
@@ -777,6 +1034,8 @@ test('两个设置页共用重考卡片，选择题面和原因转义、按钮�
   await h.ctx.examSettings();
   assert.equal(get('exam-time').value, '03:00');
   assert.equal(get('[data-exam="run"]').disabled, true);
+  const quick = get('[data-exam="smoke"]');
+  assert.equal(quick.disabled, true);
   get('exam-on').checked = true;
   get('exam-time').value = '18:20';
   get('exam-day').value = '4';
@@ -786,16 +1045,31 @@ test('两个设置页共用重考卡片，选择题面和原因转义、按钮�
   await press('save');
   assert.deepEqual(requests[0].values, { on: true, weekday: 4, time: '18:20' });
   assert.equal(get('[data-exam="run"]').disabled, false);
+  assert.equal(quick.disabled, false);
   await press('run');
-  const data = { id: 'a1', executor: 'opencode', level: 'mid', from: 'a', to: '<input>', old: full, next: full, pairs: 2, batches: 1 };
-  state = { ...state, advice: data, rollback: { ...data, id: 'u1' }, last: { started: start, spent: 3.2, skipped: { model: '<error>' } } };
+  await press('smoke');
+  assert.deepEqual(requests[1], { action: 'exam', id: 'run', values: {} });
+  assert.deepEqual(requests[2], { action: 'exam', id: 'run', values: { mode: 'smoke' } });
+  state = { ...state, running: true };
   await h.ctx.examSettings();
+  assert.equal(quick.disabled, true);
+  const data = { id: 'a1', executor: 'opencode', level: 'mid', from: 'a', to: '<input>', old: full, next: full, pairs: 2, batches: 1 };
+  state = { ...state, running: false, alerts: ['疑似降智 <input>'], advice: data,
+    rollback: { ...data, id: 'u1' }, last: { started: start, spent: 3.2, skipped: { model: '<error>' } } };
+  await h.ctx.examSettings();
+  assert.match(get('exam-alerts').innerHTML, /疑似降智 &lt;input&gt;/);
+  assert.doesNotMatch(get('exam-alerts').innerHTML, /<input>|<button/);
   assert.match(get('exam-advice').innerHTML, /同意.*先不改/);
   assert.match(get('exam-advice').innerHTML, /&lt;input&gt;/);
   assert.doesNotMatch(get('exam-last').innerHTML, /<error>/);
   assert.match(get('exam-undo').innerHTML, /一键退回/);
   for (const key of ['dismiss', 'agree', 'undo']) await press(key);
-  assert.deepEqual(requests.slice(1).map(r => [r.id, r.values.id]), [['run',undefined], ['dismiss','a1'], ['agree','a1'], ['undo','u1']]);
+  assert.deepEqual(requests.slice(3).map(r => [r.id, r.values.id]), [['dismiss','a1'], ['agree','a1'], ['undo','u1']]);
+  state.alerts = [];
+  await h.ctx.examSettings();
+  assert.equal(get('exam-alerts').innerHTML, '');
+  events.input();
+  assert.equal(quick.disabled, true);
   const page = h.add('page-settings'), seen = [];
   h.add('lps-exam', { append: x => seen.push(x) });
   h.part('app.js', 'function renderUpdate(', '// ---------------------------------------------------------------- 连接状态');
@@ -1053,8 +1327,12 @@ test('回环用同机额度、在登记窗口确认开跑，真实节点协议�
 
 test('筛题拒绝无父提交、未核清的题和安全题，缺 Git 历史时不能拿当前版本冒充', async t => {
   const { repo, q, dir, hide } = await history(t);
+  // 每道题的文件与档位已分别校验。标题和改动路径在这里相同，合并检查题面，避免重复查同一棵树。
+  const prompts = room.questions(path.join(__dirname, '../../tools/exam')).map(item => item.prompt);
+  await assert.doesNotReject(room.revisions(repo, { ...q, prompt: prompts.join('\n') }), '题面触发安全过滤');
   const parent = (await git(repo, 'rev-parse', 'HEAD^')).trim();
-  await assert.rejects(room.screen(repo, { ...q, commit: parent }), /缺提交或父提交/);
+  await assert.rejects(room.screen(repo, { ...q, commit: parent }), /父提交.*git rev-parse.*128.*缺提交或父提交/);
+  await assert.rejects(room.screen(repo, { ...q, commit: 'f'.repeat(40) }), /候选提交.*git rev-parse.*128/);
   await git(repo, 'commit', '-qm', '调整沙箱隔离', '--allow-empty');
   const commit = (await git(repo, 'rev-parse', 'HEAD')).trim();
   await assert.rejects(room.screen(repo, { ...q, commit }), /安全类题/);
@@ -1062,6 +1340,10 @@ test('筛题拒绝无父提交、未核清的题和安全题，缺 Git 历史时
   fs.writeFileSync(path.join(repo, 'remote/test/gate.test.js'), '/* 规则 */');
   await git(repo, 'add', '.');
   await git(repo, 'commit', '-qm', '补充边界回归');
+  await assert.rejects(room.revisions(repo, { ...q, commit: (await git(repo, 'rev-parse', 'HEAD')).trim() }), /安全类题/);
+  fs.writeFileSync(path.join(repo, 'remote/window-proof.js'), '/* 窗口 */');
+  await git(repo, 'add', 'remote/window-proof.js');
+  await git(repo, 'commit', '-qm', '调整窗口');
   await assert.rejects(room.revisions(repo, { ...q, commit: (await git(repo, 'rev-parse', 'HEAD')).trim() }), /安全类题/);
   writeJson(path.join(dir, 'questions.json'), [{ ...q, hidden: [hide], level: 'mid', commit: '0eb2ad9' }]);
   assert.throws(() => room.questions(dir), /未核清/);

@@ -18,17 +18,54 @@ function valid(r) {
     Number.isFinite(r.t) && ['f2p', 'f2pTotal', 'p2p', 'p2pTotal'].every(k => Number.isSafeInteger(r[k]) && r[k] >= 0) &&
     r.f2p <= r.f2pTotal && r.p2p <= r.p2pTotal && r.f2pTotal > 0 && !r.cancelled;
 }
-// 结果日志按结束时间追加。每个模型每档只保留最近三次重考，重复记录只算一次。
-function add(groups, r) {
+// 结果日志按结束时间追加。每组只保留最近三次重考，重复记录只算一次。
+function remember(batches, key, r) {
+  if (!batches.has(r.batch)) batches.set(r.batch, new Map());
+  batches.get(r.batch).set(key, r);
+  if (batches.size > 3) batches.delete(batches.keys().next().value);
+}
+function add(groups, r, trends) {
   if (!valid(r)) return;
   const name = r.executor + '|' + r.level;
   if (!groups.has(name)) groups.set(name, new Map());
   const models = groups.get(name);
   if (!models.has(r.model)) models.set(r.model, new Map());
-  const batches = models.get(r.model);
-  if (!batches.has(r.batch)) batches.set(r.batch, new Map());
-  batches.get(r.batch).set(r.commit + ':' + r.key, r);
-  if (batches.size > 3) batches.delete(batches.keys().next().value);
+  const key = r.commit + ':' + r.key;
+  remember(models.get(r.model), key, r);
+  if (trends) {
+    const model = r.executor + '/' + r.model;
+    if (!trends.has(model)) trends.set(model, new Map());
+    remember(trends.get(model), r.level + ':' + key, r);
+  }
+}
+function sameTotals(row, other) {
+  return other && other.f2pTotal === row.f2pTotal && other.p2pTotal === row.p2pTotal;
+}
+// 同模型跨档合计。全量和快筛混跑时只比较三批都实际判过的同版本题。
+function alertsFor(trends) {
+  const alerts = [];
+  for (const [model, batches] of trends) {
+    if (batches.size !== 3) continue;
+    const [first, second, latest] = batches.values();
+    let a = 0, b = 0, current = 0, total = 0, pairs = 0;
+    let cleanHistory = true, touched = false;
+    for (const [key, r] of latest) {
+      const x = first.get(key), y = second.get(key);
+      if (!sameTotals(r, x) || !sameTotals(r, y)) continue;
+      a += x.f2p; b += y.f2p; current += r.f2p; total += r.f2pTotal; pairs++;
+      // 老日志缺少观测字段，不能据此断言历史上从未修改测试。
+      cleanHistory &&= x.touchedTests === false && y.touchedTests === false;
+      touched ||= r.touchedTests === true;
+    }
+    const best = Math.max(a, b);
+    const dropped = total > 0 && (best - current) * 5 >= total;
+    const newlyTouched = touched && cleanHistory;
+    if (!dropped && !newlyTouched) continue;
+    const score = dropped ? '修复用例通过数从前两批最好 ' + best + '/' + total + ' 降到 ' + current + '/' + total : '';
+    const reason = [score, newlyTouched && '本批首次改动原有测试'].filter(Boolean).join('，');
+    alerts.push('检测到 ' + model + ' 疑似降智或路由异常。近三批共有 ' + pairs + ' 道同版题，' + reason + '。');
+  }
+  return alerts;
 }
 function totals(rows) {
   const sum = { f2p: 0, f2pTotal: 0, p2p: 0, p2pTotal: 0, cost: 0, ms: 0 };
@@ -54,7 +91,7 @@ function suggest(groups, auto, catalog, rejected = []) {
         const old = [], next = [], paired = new Set();
         for (const [batch, tests] of base) for (const [k, r] of tests) {
           const candidate = other.get(batch)?.get(k);
-          if (!candidate || candidate.f2pTotal !== r.f2pTotal || candidate.p2pTotal !== r.p2pTotal) continue;
+          if (!sameTotals(r, candidate)) continue;
           old.push(r); next.push(candidate); paired.add(batch);
         }
         if (!old.length) continue;
@@ -75,15 +112,16 @@ function suggest(groups, auto, catalog, rejected = []) {
 
 function advice({ dir, getCfg, saveCfg, now = Date.now }) {
   const results = path.join(dir, 'results.jsonl'), backupDir = path.join(dir, 'backups');
-  async function propose(catalog) {
-    const groups = new Map();
+  async function review(catalog) {
+    const groups = new Map(), trends = new Map();
     for await (const line of logLines(results)) {
       if (!line) continue;
-      try { add(groups, JSON.parse(line)); } catch { /* 掉电留下的半行不作证据 */ }
+      try { add(groups, JSON.parse(line), trends); } catch { /* 掉电留下的半行不作证据 */ }
     }
     const cfg = getCfg();
-    return suggest(groups, cfg.autoModel || {}, catalog, cfg.exam?.dismissed);
+    return { advice: suggest(groups, cfg.autoModel || {}, catalog, cfg.exam?.dismissed), alerts: alertsFor(trends) };
   }
+  const propose = async catalog => (await review(catalog)).advice;
   function backup() {
     const cfg = getCfg(), token = cfg.exam?.rollback;
     if (!/^[a-f0-9-]{36}$/.test(token)) return null;
@@ -139,6 +177,6 @@ function advice({ dir, getCfg, saveCfg, now = Date.now }) {
     const b = backup();
     return b && { id: b.token, executor: b.executor, slot: b.slot, level: b.level, from: b.from, to: b.to };
   }
-  return { propose, decide, rollback };
+  return { review, propose, decide, rollback };
 }
 module.exports = { advice, validModel, levels, target, add, suggest };

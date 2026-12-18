@@ -5,6 +5,7 @@ const { randomUUID } = require('crypto');
 const { writeJson, readJson } = require('./jsonfile.js');
 const { summary, jobClass } = require('./flow-ledger.js');
 const { remote } = require('./flow-nodes.js');
+const { normRepo, repoKey } = require('./flow-repo.js');
 
 const { absolutize } = require('./reldate.js');
 const { redactStyle, privateOutput } = require('./flow-private-output.js');
@@ -16,7 +17,8 @@ const names = { reject: '你拒绝', rework: '你返工', verify: '验收没过'
 const failures = { rejected: '改动被拒绝', failed: '派单失败', cancelled: '派单已取消', done: '派单结束，没有合入改动' };
 const describe = e => ({ ...e, sourceName: e.type === 'praise' ? '你认可' : names[e.kind] });
 function matches(rule, e) {
-  return e.type !== 'praise' && rule.form !== 'practice' && rule.repo === e.repo && rule.keywords.some(k => e.reason.toLowerCase().includes(k.toLowerCase()));
+  return e.type !== 'praise' && rule.form !== 'practice' && normRepo(rule.repo) === normRepo(e.repo) &&
+    rule.keywords.some(k => e.reason.toLowerCase().includes(k.toLowerCase()));
 }
 function field(value, name, max) {
   if (typeof value !== 'string' || !value.trim() || [...value.trim()].length > max) throw Error(name + '要填，最多 ' + max + ' 字');
@@ -24,6 +26,10 @@ function field(value, name, max) {
 }
 function target(repo) {
   if (path.isAbsolute(repo) || path.win32.isAbsolute(repo)) return { cwd: repo };
+  if (repo.startsWith('node:')) {
+    const [node, project] = repo.slice(5).split('/');
+    return { node, project };
+  }
   const cut = repo.indexOf(':');
   return { node: repo.slice(0, cut), project: repo.slice(cut + 1) };
 }
@@ -31,7 +37,14 @@ function target(repo) {
 function lessonKey(r) {
   if (r.lessonRepo) return r.lessonRepo;
   const location = target(r.repo);
-  return location.cwd || 'node:' + location.node + '/' + location.project;
+  return location.cwd || repoKey(location);
+}
+function definition({ form, title, text, keywords, verify }, read = field) {
+  if (!['lesson','redline','test','practice'].includes(form)) throw Error('规则形式要选踩坑、红线、测试或好做法');
+  if (!Array.isArray(keywords) || !keywords.length || keywords.length > 8 || keywords.some(k => typeof k !== 'string' || [...k.trim()].length < 2))
+    throw Error('关键词要填 1 到 8 个，每个至少 2 字');
+  return { form, title: read(title, '标题', 60), text: read(text, '规矩', 600), keywords: keywords.map(k => k.trim()),
+    ...(form === 'redline' && verify && { verify: field(verify, '验收命令', 500) }) };
 }
 
 module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [], beat = () => {}, now = Date.now }) {
@@ -126,13 +139,10 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
     }).filter(group => group.events.length);
   }
   function draft(b, author = '主控') {
-    const { repo, form, keywords, events } = b;
-    if (!['lesson','redline','test','practice'].includes(form)) throw Error('规则形式要选踩坑、红线、测试或好做法');
+    const { repo, form, events } = b;
     const t = now();
     const dated = (value, name, max) => absolutize(field(value, name, max), t);
-    const title = dated(b.title, '标题', 60), text = dated(b.text, '规矩', 600), why = dated(b.why, '归纳理由', 300);
-    if (!Array.isArray(keywords) || !keywords.length || keywords.length > 8 || keywords.some(k => typeof k !== 'string' || [...k.trim()].length < 2))
-      throw Error('关键词要填 1 到 8 个，每个至少 2 字');
+    const fields = definition(b, dated), why = dated(b.why, '归纳理由', 300);
     if (!Array.isArray(events) || !events.length) throw Error('至少要引用一条事件');
     if (form !== 'practice' && events.length < 2) throw Error('至少要引用两条不同的事件');
     if (new Set(events).size !== events.length) throw Error('引用的事件重复了');
@@ -145,10 +155,19 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
       if (used.has(id)) throw Error('事件 ' + id + ' 已被引用');
       return describe(e);
     });
-    const d = { id: randomUUID(), t, repo, form, title, text, why, keywords: keywords.map(k => k.trim()), events, evidence,
-      ...(form === 'redline' && b.verify && { verify: field(b.verify, '验收命令', 500) }), author, external: evidence.some(e => e.external), status: 'pending' };
+    const d = { id: randomUUID(), t, repo, ...fields, why, events, evidence, author, external: evidence.some(e => e.external), status: 'pending' };
     save({ drafts: [...db.drafts, d] });
     return d;
+  }
+  // 文件不能声明自己可信。只有派单机已经确认过来源、会写进提示词的字段逐项相同，才能沿用本机来源。
+  function importDrafts(repo, rows) {
+    if (!rows.length) return;
+    const content = r => JSON.stringify([r.form, r.title, r.text, r.keywords, r.verify || '']);
+    const local = new Set([...db.rules, ...db.drafts].filter(r => r.external === false).map(content));
+    const drafts = rows.map(row => ({ id: randomUUID(), t: now(), repo: normRepo(repo), ...definition(row),
+      why: '从工程记忆文件导入，请核对是否适合这个仓库。', events: [], evidence: [], author: '导入', imported: true,
+      external: !local.has(content(row)), status: 'pending' }));
+    save({ drafts: [...db.drafts, ...drafts] });
   }
   function pending(id) {
     const d = db.drafts.find(x => x.id === id);
@@ -157,7 +176,7 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
   }
   function withdraw(id, author = '主控') {
     const d = pending(id);
-    if (d.author !== author) throw Error('只能撤回自己起草的规则');
+    if (d.imported || d.author !== author) throw Error('只能撤回自己起草的规则');
     save({ drafts: replace(db.drafts, { ...d, status: 'withdrawn' }) });
     return { ok: true };
   }
@@ -172,12 +191,12 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
     const d = existing ? db.drafts.find(d => d.id === id) : pending(id);
     const { repo, form, title, text, keywords, external } = d;
     const location = target(repo);
-    const base = { id, repo, form, title, text, keywords, external, ...(d.verify && { verify: d.verify }) };
+    const base = { id, repo, form, title, text, keywords, external, ...(d.imported && { imported: true }), ...(d.verify && { verify: d.verify }) };
     const accepted = r => save({ drafts: replace(db.drafts, { ...d, status: 'approved' }),
       rules: existing ? replace(db.rules, r) : [...db.rules, r] });
     if (pinned(form)) {
       // 踩坑沿用派单的 cwd，这样执行机项目原有的普通条目也会一起附上。
-      const lessonRepo = location.cwd || 'node:' + location.node + '/' + location.project;
+      const lessonRepo = lessonKey(d);
       // 先记住同意时刻；写两份文件之间重启，sync 会按同一 id 补齐常驻条目。
       accepted({ ...base, lessonRepo, status: 'landing', approvedAt: now() });
       sync();
@@ -190,7 +209,7 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
     accepted(r); dispatching.add(id);
     try {
       await create({ ...location, title, prompt, executor, mode: 'write', needs_approval: true, batch: false, from: 'page',
-        ...(external && { taint: { why: '规则引用了外部打回意见' } }) }, { entry: 'desktop', ruleJob: r.job });
+        ...(external && { taint: { why: d.imported ? '从工程记忆文件导入的规矩' : '规则引用了外部打回意见' } }) }, { entry: 'desktop', ruleJob: r.job });
     } catch (e) {
       if (!jobs().some(j => j.id === r.job)) save({ rules: replace(db.rules, { ...r, status: 'failed', error: summary(e.message) }) });
       throw e;
@@ -207,8 +226,8 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
     const row = { ...r, status: 'retired', retiredAt: now() };
     save({ rules: replace(db.rules, row) }); return row;
   }
-  function list() {
-    sync(true);
+  function list(refresh = true) {
+    if (refresh) sync(true);
     return { drafts: db.drafts, rules: db.rules.map(({ before = [], ...r }) => {
       const age = r.effectiveAt == null ? 0 : Math.max(0, (r.retiredAt ?? now()) - r.effectiveAt);
       return { ...r, fp: ruleFp(r), stats: { days: age / DAY, after: r.recurrences?.length || 0,
@@ -220,5 +239,6 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
     const label = pending.some(d => d.form === 'practice') ? '规则草稿' : '打回规则草稿';
     return pending.length ? [{ kind: 'rules', id: 'rules', title: '有 ' + pending.length + ' 条' + label + '等你过目', at: pending.at(-1).t }] : [];
   }
-  return { praise, note, candidates, draft, withdraw, decline, approve, retire, list, needs, sync };
+  return { praise, note, candidates, draft, importDrafts, withdraw, decline, approve, retire, list, needs, sync };
 };
+module.exports.definition = definition;

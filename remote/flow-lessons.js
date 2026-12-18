@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const { writeJson } = require('./jsonfile.js');
 const { redactStyle } = require('./flow-private-output.js');
+const { normRepo } = require('./flow-repo.js');
 
 const KEEP_N = 30, KEEP_MS = 30 * 864e5, ATTACH_N = 5, SCOPED_N = 2, SAME = 0.6, LEARN_N = 3, EV_N = 3;
 // 一份小证据合计约 600 字以内：挂在哪 200、文件 3 个各 80、执行者那句 200
@@ -133,7 +134,7 @@ function jobScope(job) {
     const base = path.posix.basename(f, ext);
     if (!base || !/[a-z0-9一-鿿]/i.test(base)) continue;
     const dir = dirOf(f);
-    clues.push({ ext, dir: dir.toLowerCase() });
+    clues.push({ ext, dir: dir.toLowerCase(), name: path.posix.basename(f).toLowerCase() });
   }
   return { actual, clues, platform: PLATFORMS.includes(job.platform) ? job.platform : '' };
 }
@@ -211,7 +212,8 @@ const fault = (status, message) => Object.assign(Error(message), { status });
 
 // redact：调用方注入的凭证打码（flow.js 给节点令牌原文），和按样式认的一起，在这里统一过（2f H2）
 // onFull(repo, n)：自动记的新条目把满额的旧条目挤掉了 n 条（过期的不算），flow.js 拿去发告知卡（2e ② M4）
-module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
+// archive 只接自动淘汰的教训，手动「忘掉」和停用规则不留副本。
+module.exports = function lessons({ DIR, redact = s => s, onFull = () => {}, archive = () => true }) {
   const FILE = path.join(DIR, 'lessons.json');
   // 落盘前统一打码，不靠调用方记得（审查打回那条原样进来、模型改写的结果也没人过）。先打码再截断：截断会把凭证切成半截，样式就认不出了
   const clean = v => {
@@ -265,7 +267,7 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
   // keys：和 items 一一对应的比对用原文（验收教训按「挂在哪」比，改写过的说法不影响合并）；by：model 模型改写 / raw 原样
   // ev：验收教训的一份小证据（挂在哪、改了哪些文件、执行者那句），每条留最近 EV_N 份，复犯时拿来重新提炼（2c ⑤）
   // refuseFull：满了而且要新开一条时直接拒（手记用，一条都不挤）；自动记的照挤，挤掉了回调 onFull
-  function put(repo, { title, answer, items, keys, src, external, kind, files, cmd, attached, by, ev, refuseFull, scope, platform, failure }) {
+  function put(repo, { title, answer, items, keys, src, external, kind, files, cmd, attached, by, ev, refuseFull, scope, platform, failure, fixJob }) {
     const texts = repo ? items ? items.map(clean) : extract(clean(answer)) : [];
     if (!texts.length) return [];
     const manual = scope == null ? undefined : cleanScope(scope, true);
@@ -301,7 +303,7 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
         if (proof) same.ev = [...(same.ev || []), proof].slice(-EV_N);
         touched.push({ row: same, merged: true, again }); continue;
       }
-      const row = { id: newId(), t: Date.now(), title: clean(title).slice(0, 60), text, src: String(src || ''),
+      const row = { id: newId(), t: Date.now(), title: clean(title).slice(0, 60), text, src: String(src || ''), ...(fixJob && { fixJob }),
         ...(typeof external === 'boolean' && { external }), ...(kind && { kind }), ...(key !== text && { key }), ...(by && { by }), ...(proof && { ev: [proof] }),
         ...(paths.length && { files: paths.slice(0, 10).map(f => f.slice(0, 200)) }), ...(cmd && { cmd: command.slice(0, 200) }), ...(range && { scope: range }), conf: 0.5 };
       list.push(row); touched.push({ row, merged: false });
@@ -367,6 +369,22 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
     const [{ row, merged }] = put(repo, { items: [text], title: String(title || '主控记下').trim(), src: 'lead', external: false, kind: 'lead', scope, refuseFull: true });
     return { id: row.id, merged, n: row.n || 1 };
   }
+  // 预览已逐条比过。导入不做模糊合并、不覆盖或挤掉本地教训，也不能从文件设置常驻。
+  function importRows(repo, rows) {
+    if (!rows.length) return;
+    repo = normRepo(repo);
+    const count = Object.keys(db).filter(r => normRepo(r) === repo).reduce((n, r) => n + live(r).length, 0);
+    if (count + rows.length > KEEP_N) throw fault(409, '这个仓库最多留 ' + KEEP_N + ' 条近期教训，还能导入 ' + Math.max(0, KEEP_N - count) + ' 条');
+    // 无法在本机核实的文字仍是外部来源，不附到没有沙箱的单子。
+    const content = x => JSON.stringify([x.kind || 'review', x.title, x.text, x.files || [], x.scope?.dirs, x.scope?.exts, x.scope?.platform]);
+    const local = new Set(list().filter(x => !x.pinned && x.external === false).map(content));
+    const added = rows.map(x => ({ id: require('crypto').randomUUID(), t: Date.now(), title: clean(x.title), text: clean(x.text),
+      kind: x.kind, src: 'import', external: !local.has(content(x)), conf: 0.5, ...(x.files?.length && { files: x.files.map(clean) }),
+      ...(x.scope && { scope: cleanScope(x.scope, true) }) }));
+    const next = { ...db, [repo]: [...(db[repo] || []), ...added] };
+    if (!writeJson(FILE, next)) throw Error('导入的教训没写进去');
+    db = next;
+  }
   function pin(repo, { id, title, text, external, form }) {
     const rows = db[repo] || [];
     if (rows.some(x => x.id === id)) return;
@@ -375,16 +393,33 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
     db = next;
   }
   // 没过期的非常驻条目（占满额的那些）
-  function live(repo) { const cut = Date.now() - KEEP_MS; return (db[repo] || []).filter(x => !x.pinned && x.t >= cut); }
+  function live(repo) {
+    const cut = Date.now() - KEEP_MS;
+    return (db[repo] || []).filter(x => !x.pinned && !x.archivePending && x.t >= cut);
+  }
   function findSame(repo, kind, key) {
     const g = kind === 'verify' ? 'verify' : 'review';
-    return (db[repo] || []).find(x => !x.pinned && group(x) === g && (norm(x.key || x.text) === norm(key) || similar(x.key || x.text, key)));
+    return live(repo).find(x => group(x) === g && (norm(x.key || x.text) === norm(key) || similar(x.key || x.text, key)));
   }
   function prune(repo) {
     const rows = db[repo] || [], kept = live(repo), over = Math.max(0, kept.length - KEEP_N);
-    db[repo] = [...kept.slice(-KEEP_N), ...rows.filter(x => x.pinned)];
+    const active = [...kept.slice(-KEEP_N), ...rows.filter(x => x.pinned)];
+    // 转存失败的原条目留在文件里供下次重试，但不再附进提示。
+    const pending = rows.filter(x => !active.includes(x) && !archive(repo, x));
+    const changed = rows.length !== pending.length + active.length || pending.some(x => !x.archivePending);
+    for (const x of pending) x.archivePending = true;
+    db[repo] = [...pending, ...active];
     if (!db[repo].length) delete db[repo];
     if (over) { try { onFull(repo, over); } catch { /* 告知卡发不出去不挡记教训 */ } }
+    return { active, changed };
+  }
+  function maintain() {
+    let changed = false;
+    for (const repo of Object.keys(db)) {
+      if (!Array.isArray(db[repo]) || db[repo].some(x => !x || typeof x !== 'object')) continue;
+      if (prune(repo).changed) changed = true;
+    }
+    if (changed) save();
   }
 
   // 和这一单的相关度：条目的字、文件名和任务说明重叠多少；验收命令一样再加分
@@ -400,9 +435,10 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
   // 附给执行者的几段（没有就空串）。job = { text: 标题 + 任务说明, verify, files: 返工前改的文件, platform }
   function attach(repo, include = () => true, used, job = {}) {
     if (!repo || !db[repo]) return '';
-    prune(repo);
+    const { active, changed } = prune(repo);
+    if (changed) save();
     const ctx = { text: String(job.text || ''), verify: String(job.verify || '') }, jobToks = toks(ctx.text);
-    const rows = (db[repo] || []).filter(x => x.pinned || !x.learned && !x.covered).filter(include).reverse();
+    const rows = active.filter(x => x.pinned || !x.learned && !x.covered).filter(include).reverse();
     const hints = jobScope(job), now = Date.now();
     function rankedSection(g, max, title) {
       const candidates = rows.filter(x => !x.pinned && group(x) === g)
@@ -439,7 +475,8 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
 
   function list(repo) {
     const repos = repo ? [repo] : Object.keys(db), now = Date.now();
-    return repos.flatMap((r) => (db[r] || []).map((x) => ({ repo: r, ...x, ...(!x.pinned && { conf: confidence(x, now) }), fp: fingerprint(x.text) })));
+    return repos.flatMap(r => (db[r] || []).filter(x => !x.archivePending)
+      .map(x => ({ repo: r, ...x, ...(!x.pinned && { conf: confidence(x, now) }), fp: fingerprint(x.text) })));
   }
   // fp：列表里给的正文指纹；带了就核对，对不上（看过之后被合并 / 改写了）不删。不带的老调用照旧
   function forget(id, fp) {
@@ -456,8 +493,12 @@ module.exports = function lessons({ DIR, redact = s => s, onFull = () => {} }) {
     }
     return false;
   }
-  return { add, put, refine, note, markShown, outcome, stubborn, cover, pin, attach, list, forget, extract, verifyText, fallbackText, checkLesson };
+  return { add, put, refine, note, importRows, markShown, outcome, stubborn, cover, pin, attach, list, forget, maintain, extract, verifyText, fallbackText, checkLesson };
 };
+module.exports.toks = toks;
+module.exports.overlap = overlap;
+module.exports.body = body;
+module.exports.fileNames = text => jobScope({ text }).clues.map(f => f.name).filter(Boolean);
 module.exports.verifyText = verifyText;
 module.exports.fingerprint = fingerprint;
 module.exports.KEEP_N = KEEP_N;

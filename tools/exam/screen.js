@@ -6,6 +6,24 @@ const os = require('node:os');
 const exam = require('../../remote/exam-room.js');
 
 const { candidates } = exam;
+const excluded = {
+  '0eb2ad9': '历史试考只过一半，原题和断言未核清',
+  'bfffd45': '改动 remote/window-proof.js，安全类题不收',
+  '8f682a5': '改动 remote/window-proof.js，安全类题不收',
+  'e2601eb': '上次 VPS 筛题用例不稳，暂不启用',
+  '8dbfe45': '轻档替补 1，未启用',
+  'f28d868': '轻档替补 2，未启用',
+  '894daf1': '中档替补 1，未启用',
+  '5b84e45': '中档替补 2，未启用',
+};
+function smokeSummary(accepted) {
+  const smoke = accepted.filter(q => q.smoke);
+  const rows = smoke.map(q => q.level + ' ' + q.commit);
+  const status = '快筛收题 ' + smoke.length + ' / 3' + (rows.length ? '，' + rows.join('，') : '');
+  if (!smoke.some(q => q.level === 'heavy') && accepted.some(q => q.commit === 'e294c98'))
+    return status + '。快筛重档未收，请把 questions.json 的重档 smoke 标记移到已通过的 e294c98 后复筛';
+  return status;
+}
 async function trusted(cwd, args, opts) {
   // 部分测试容器中 Node 的 stdout 管道会丢 TAP，显式写专用文件。
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'vpsc-tap-'));
@@ -40,14 +58,14 @@ async function main(args) {
       if (current) continue;
       let missing = false;
       try { await exam.run('git', ['rev-parse', '--verify', commit + '^'], repo); } catch { missing = true; }
-      const why = commit === '0eb2ad9' ? '历史试考只过一半，原题和断言未核清' : '未核准接口和输出原文';
+      const why = excluded[commit] || '未核准接口和输出原文';
       console.log(commit, '不收', missing ? '缺提交或父提交，' + why : why);
       continue;
     }
     try {
       if (current) { await checkCurrent(repo, q); continue; }
       const r = await exam.screen(repo, q, { launch: trusted, progress: console.log });
-      console.log(commit, '收', r.level, '三遍一致，修复', q.f2p.length, '条，保持', q.p2p.length, '条');
+      console.log(commit, '收', r.level, q.smoke ? 'smoke' : '常规', '三遍一致，修复', q.f2p.length, '条，保持', q.p2p.length, '条');
       accepted.push(r);
     } catch (e) {
       console.log(commit, current ? 'HEAD 校验失败' : '不收', e.message);
@@ -56,8 +74,9 @@ async function main(args) {
   }
   if (!current) {
     console.log('收题', accepted.length, '/', candidates.length);
+    console.log(smokeSummary(accepted));
     if (accepted.length < 8 || new Set(accepted.map(q => q.level)).size < 3) process.exitCode = 1;
   }
 }
 if (require.main === module) main(process.argv.slice(2)).catch(e => { console.error(e.message); process.exitCode = 1; });
-module.exports = { trusted, candidates };
+module.exports = { trusted, candidates, smokeSummary };

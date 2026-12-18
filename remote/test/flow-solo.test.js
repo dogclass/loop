@@ -21,6 +21,9 @@ const platform = require('../platform/index.js');
 const flowSolo = require('../flow-solo.js');
 const { gitRepo } = require('./helpers/git-fixture.js');
 
+// 权限桥优先用真实回环。沙箱拒绝监听时，复用同一套 HTTP 解析器和内存连接。
+test.before(require('./fixtures/loopback.js').loopback);
+
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 function temp(t, prefix = 'flow-solo-') {
@@ -54,8 +57,10 @@ async function waitUntil(pred, ms = 10000) {
 // 统一用「Node 可执行程序 + 脚本参数」作为测试假执行者，不生成 .cmd，Windows / Linux 均可直接进入目标场景
 function makeFakeClaudeCli(root, name, scriptLines) {
   const binScript = path.join(root, `${name}.js`);
+  // 帮助和版本输出后立刻退出，像其他执行者夹具一样把整行同步写给父进程。
+  const output = "const console = { log: line => require('node:fs').writeSync(1, line + '\\n') };";
   const prelude = 'if (process.argv.slice(2).includes("--version")) { console.log("1.0.0"); process.exit(0); }';
-  fs.writeFileSync(binScript, [prelude, ...scriptLines].join('\n'));
+  fs.writeFileSync(binScript, [output, prelude, ...scriptLines].join('\n'));
   return { cmd: process.execPath, args: [binScript] };
 }
 
@@ -146,14 +151,15 @@ function loadBridge(conf, handle, { chat = 'chat1', phone = false, env = {}, clo
 }
 
 // ---------------------------------------------------------------- 1. 工具表与说明文字（含基线哈希）
-test('工具表与说明文字：solo 在最末尾且带副本说明；其余工具逐字节不变；VPS 版与手机桥逐字节不变且硬调被拒', async (t) => {
+test('工具表与说明文字：solo 在最末尾且带副本说明；根因查询仅桌面可用；原有工具与手机桥逐字节不变且硬调被拒', async (t) => {
   const dir = temp(t);
   const vps = loadBridge(dir, () => [200, {}], { chat: 'c1', env: { VPSC_LOCAL_CONTROL: '' } });
   const loop = loadBridge(dir, () => [200, {}], { chat: 'c1', env: { VPSC_LOCAL_CONTROL: '1' } });
   const phoneVps = loadBridge(dir, () => [200, {}], { chat: 'c1', phone: true, env: { VPSC_LOCAL_CONTROL: '' } });
   const phoneLoop = loadBridge(dir, () => [200, {}], { chat: 'c1', phone: true, env: { VPSC_LOCAL_CONTROL: '1' } });
 
-  assert.equal(vps.tools.length, 38);
+  assert.equal(vps.tools.length, 39);
+  assert.equal(vps.tools.at(-3).name, 'rootcause');
   assert.equal(vps.tools.at(-1).name, 'job_file');
   assert.equal(vps.tools.some((x) => x.name === 'solo'), false);
   assert.doesNotMatch(vps.instructions, /单跳/);
@@ -164,7 +170,8 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；其余工
   await assert.rejects(vps.call('solo', { action: 'open' }), /没有这个工具/);
   assert.equal(vps.requests.length, 0);
 
-  assert.equal(loop.tools.length, 39);
+  assert.equal(loop.tools.length, 40);
+  assert.equal(loop.tools.at(-4).name, 'rootcause');
   assert.equal(loop.tools.at(-2).name, 'job_file');
   assert.equal(loop.tools.at(-1).name, 'solo');
   const schedLoop = loop.tools.find((x) => x.name === 'schedule');
@@ -218,17 +225,25 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；其余工
     phoneVpsExposed: '8a85977e61dc2a20f9ac5e0f443f279e41640185948b6d1b0c5cc42c612671cc',
     phoneLoopExposed: '9ed5ede8f36b93f7a4f6fd8a5a125e702f9f9f3cacb9ad43401873580659b2da',
   };
-  assert.equal(sha256(JSON.stringify(vps.tools.slice(0, -1))), BASELINE_HASHES.vpsPrev37);
-  assert.equal(sha256(JSON.stringify(vps.tools)), BASELINE_HASHES.vpsTools38);
+  // 桌面主控第二页多了只读根因查询。逐项检查新增位置，原 11 个摘要和手机桥仍按旧基线核对。
+  const beforeCauses = tools => {
+    const original = tools.filter(t => t.name !== 'rootcause');
+    assert.equal(tools.length - original.length, 1);
+    return original;
+  };
+  assert.deepEqual(vpsP2.tools.at(-3), vps.tools.at(-3));
+  assert.deepEqual(loopP2.tools.at(-4), loop.tools.at(-4));
+  assert.equal(sha256(JSON.stringify(beforeCauses(vps.tools.slice(0, -1)))), BASELINE_HASHES.vpsPrev37);
+  assert.equal(sha256(JSON.stringify(beforeCauses(vps.tools))), BASELINE_HASHES.vpsTools38);
   assert.equal(sha256(JSON.stringify(vpsP1.tools)), BASELINE_HASHES.vpsPage1);
-  assert.equal(sha256(JSON.stringify(vpsP2.tools)), BASELINE_HASHES.vpsPage2);
+  assert.equal(sha256(JSON.stringify(beforeCauses(vpsP2.tools))), BASELINE_HASHES.vpsPage2);
   assert.equal(sha256(vps.instructions), BASELINE_HASHES.vpsInstr);
   const vpsInit = await vps.rpc('initialize', {});
   assert.equal(sha256(vpsInit.instructions), BASELINE_HASHES.vpsInstr);
 
-  assert.equal(sha256(JSON.stringify(loop.tools.slice(0, -1))), BASELINE_HASHES.loopTools38);
+  assert.equal(sha256(JSON.stringify(beforeCauses(loop.tools.slice(0, -1)))), BASELINE_HASHES.loopTools38);
   assert.equal(sha256(JSON.stringify(loopP1.tools)), BASELINE_HASHES.loopPage1);
-  assert.equal(sha256(JSON.stringify(loopP2.tools.slice(0, -1))), BASELINE_HASHES.loopPage2Base);
+  assert.equal(sha256(JSON.stringify(beforeCauses(loopP2.tools.slice(0, -1)))), BASELINE_HASHES.loopPage2Base);
   assert.ok(loop.instructions.endsWith(flowSolo.SOLO_INSTRUCTIONS));
   assert.equal(sha256(loop.instructions.slice(0, -flowSolo.SOLO_INSTRUCTIONS.length)), BASELINE_HASHES.loopInstrBase);
   const loopInit = await loop.rpc('initialize', {});
@@ -243,7 +258,7 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；其余工
   assert.equal(sha256(JSON.stringify(phoneLoopList)), BASELINE_HASHES.phoneLoopExposed);
   assert.equal(sha256(phoneLoop.instructions), BASELINE_HASHES.loopInstrBase);
   assert.deepEqual(loop.tools.slice(0, -1).map((x) => x.name), vps.tools.map((x) => x.name));
-  assert.equal(JSON.stringify(phoneLoop.tools), JSON.stringify(loop.tools.slice(0, -1)));
+  assert.equal(JSON.stringify(phoneLoop.tools), JSON.stringify(beforeCauses(loop.tools.slice(0, -1))));
 
   const walkEnum = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -1566,7 +1581,8 @@ test('开跑前任何一步失败均完整回滚（删副本、删会话、清�
     assert.equal(fs.existsSync(forksDir) ? fs.readdirSync(forksDir).length : 0, 0, '失败后副本目录必须清干净');
     const sessDir = path.join(a.conf, 'flow', 'code-sessions');
     assert.equal(fs.existsSync(sessDir) ? fs.readdirSync(sessDir).length : 0, 0);
-    const refs = execFileSync('git', ['for-each-ref', 'refs/vpsc/code/'], { cwd: a.projDir, encoding: 'utf8' }).trim();
+    const refs = execFileSync('git', ['for-each-ref', 'refs/vpsc/code/'],
+      { cwd: a.projDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
     assert.equal(refs, '');
   }
 

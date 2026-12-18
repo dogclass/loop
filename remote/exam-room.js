@@ -39,47 +39,76 @@ function run(cmd, args, cwd, { input, extra, tests = false, timeout = 60000 } = 
     child.stdin?.end(input);
   });
 }
-const git = async (cwd, args, opts) => (await run('git', ['-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false',
-  '-c', 'core.hooksPath=' + os.devNull, '--literal-pathspecs', ...args], cwd, opts)).out;
+async function git(cwd, args, opts) {
+  try {
+    return (await run('git', ['-c', 'core.fsmonitor=false', '-c', 'core.autocrlf=false',
+      '-c', 'core.hooksPath=' + os.devNull, '--literal-pathspecs', ...args], cwd, opts)).out;
+  } catch (e) {
+    // 只带子命令，避免把本机路径或答卷内容带到状态页。
+    throw Error('git ' + (args[0] === '-c' ? 'commit' : args[0]) + '：' + e.message);
+  }
+}
 
 function validate(q) {
   const list = (v, check) => Array.isArray(v) && v.every(x => typeof x === 'string' && check(x));
   if (!/^[0-9a-f]{7,40}$/.test(q?.commit) || !['light', 'mid', 'heavy'].includes(q.level) ||
+      (q.smoke !== undefined && typeof q.smoke !== 'boolean') ||
       typeof q.prompt !== 'string' || !q.prompt.trim() || q.prompt.length > 50000 ||
       !list(q.hidden, x => hiddenPath.test(x)) || !q.hidden.length || !list(q.tests, x => testPath.test(x)) ||
       new Set([...q.hidden, ...q.tests]).size !== q.hidden.length + q.tests.length ||
       ![q.f2p, q.p2p].every(a => list(a, x => x.trim() && !/[\r\n]/.test(x)) && a.length) ||
       new Set([...q.f2p, ...q.p2p]).size !== q.f2p.length + q.p2p.length) throw Error('考卷格式不对');
 }
-function questions(dir) {
+function questions(dir, select = () => true) {
   const list = readJson(path.join(dir, 'questions.json'));
   if (!Array.isArray(list) || !list.length) throw Error('未找到 tools/exam/questions.json，请检查考卷仓库');
-  const seen = new Set();
-  return list.map(q => {
+  const seen = new Set(), selected = [];
+  for (const q of list) {
     validate(q);
     if (!pool[q.level].includes(q.commit) || seen.has(q.commit) || q.commit === '0eb2ad9') throw Error('重复、未核清或不属于本档候选的考卷');
     seen.add(q.commit);
+    if (!select(q)) continue;
     const files = {};
     for (const name of q.hidden) files[name] = fs.readFileSync(path.join(dir, 'hidden', path.basename(name)), 'utf8');
-    return { ...q, files };
-  });
+    selected.push({ ...q, files });
+  }
+  return selected;
 }
-async function revisions(repo, q) {
+async function revisions(repo, q, progress) {
   validate(q);
   let after, parent;
   try {
     after = (await git(repo, ['rev-parse', '--verify', q.commit + '^{commit}'])).trim();
     parent = (await git(repo, ['rev-parse', '--verify', after + '^'])).trim();
-  } catch { throw Error('缺提交或父提交，无法做改前改后各三遍验证'); }
+  } catch (e) {
+    const step = after ? '父提交' : '候选提交';
+    throw Error(step + '解析失败，' + e.message + '。请检查是否缺提交或父提交，无法做改前改后各三遍验证');
+  }
   if (!after.startsWith(q.commit) || ![after, parent].every(x => /^[a-f0-9]{40}$/.test(x))) throw Error('提交号不匹配');
-  const pkg = await git(repo, ['show', parent + ':package.json']);
-  if (JSON.parse(pkg)?.name !== 'vps-console') throw Error('只收 vps-console 仓库的题');
+  // 早期版本还没有 npm 入口，直接 git show <父>:package.json 会以 128 退出。
+  // 缺文件才用后代核名；损坏的包、同名路径缺失的外来项目和旁支对象均不能借此过关。
+  const markers = ['remote/agent.js', 'remote/flow.js', 'local/server.js'];
+  const files = new Set((await git(repo, ['ls-tree', '--name-only', '-z', parent, '--', 'package.json', ...markers, ...q.tests])).split('\0'));
+  const wrongRepo = '只收 vps-console 仓库的题';
+  let identity = parent;
+  if (!files.has('package.json')) {
+    if (!markers.every(p => files.has(p))) throw Error(wrongRepo);
+    identity = (await git(repo, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+    try { await git(repo, ['merge-base', '--is-ancestor', after, identity]); }
+    catch { throw Error(wrongRepo + '，旧题不在当前历史中'); }
+  }
+  let pkg;
+  try { pkg = JSON.parse(await git(repo, ['show', identity + ':package.json'])); }
+  catch { throw Error(wrongRepo + '，无法核实 package.json'); }
+  if (pkg?.name !== 'vps-console') throw Error(wrongRepo);
   const title = await git(repo, ['log', '-1', '--format=%s', after]);
   const paths = await git(repo, ['diff', '--no-renames', '--name-only', '-z', parent, after]);
   const protectedPath = /^(?:local\/win-box\/|(?:remote|local)\/(?:test\/(?:fixtures\/)?)?(?:gate|sandbox|window-proof|window-sign|linux-box|release-root)(?:\.test)?\.js$)/;
   if (/沙箱|门卫|签名|低权限|bwrap|sandbox|\b(?:signature|signing|low[- ]privilege)\b/i.test(title + '\n' + q.prompt) ||
       paths.split('\0').some(p => protectedPath.test(p)))
     throw Error('安全类题不收');
+  if (!files.has('package.json')) progress?.(q.commit + ' 父提交缺少 package.json，已核对旧版入口、祖先关系和 HEAD 包名');
+  for (const name of q.tests) if (!files.has(name)) throw Error('父提交缺少原测试：' + name);
   return { after, parent };
 }
 
@@ -105,6 +134,12 @@ async function makeRoom({ repo, batch, question: q, executor }) {
     if (q.parent && (q.parent !== parent || q.after !== after)) throw Error('考卷起点已变，需要重新筛题');
     await exportTree(repo, parent, cwd);
     await fsp.rm(path.join(cwd, 'tools', 'exam'), { recursive: true, force: true });
+    // 派单仍固定 npm test。只给没有入口的旧考场补公开验收，不复制当前仓库的脚本、历史或答案。
+    const pkg = path.join(cwd, 'package.json');
+    if (!fs.existsSync(pkg)) {
+      const entry = { name: 'vps-console', private: true, scripts: { test: 'node --check remote/flow.js && node --test' } };
+      await fsp.writeFile(pkg, JSON.stringify(entry), { flag: 'wx' }); // guard:ok 新建的考场临时文件
+    }
     await git(cwd, ['init', '-q', '--template=']);
     await git(cwd, ['add', '-f', '.']);
     await git(cwd, ['-c', 'user.name=exam', '-c', 'user.email=exam@example.invalid', 'commit', '-qm', '考场起点', '--no-gpg-sign']);
@@ -181,17 +216,31 @@ function score(q, before, after) {
 }
 async function grade(room, q, patch, launch) {
   const { cwd, base } = room;
-  if (patch?.length) await git(cwd, ['apply', '--binary', '--whitespace=nowarn', '-'], { input: patch });
   const originals = (await git(cwd, ['ls-tree', '-r', '--name-only', '-z', base])).split('\0').filter(p => TEST_FILE_RE.test(p));
+  let touchedTests = false, diffLines = 0;
+  if (patch?.length) {
+    // 直接读补丁的 numstat，含新增文件。纯改名和二进制文件不增加文本行数。
+    const stats = await git(cwd, ['apply', '--numstat', '-z', '--apply', '--binary', '--whitespace=nowarn', '-'], { input: patch });
+    for (const line of stats.split('\0')) {
+      const counts = /^(\d+)\t(\d+)\t/.exec(line);
+      if (counts) diffLines += Number(counts[1]) + Number(counts[2]);
+    }
+    // 改名按原路径删除看待。新增的测试文件不算动过起点测试。
+    const changed = await git(cwd, ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', base, '--']);
+    const paths = new Set(changed.split('\0'));
+    touchedTests = originals.some(p => paths.has(p));
+  }
   if (originals.length) await git(cwd, ['restore', '--source=' + base, '--staged', '--worktree', '--pathspec-from-file=-', '--pathspec-file-nul'],
     { input: originals.join('\0') + '\0' });
-  return score(q, q.before, await check(cwd, q, launch));
+  return { ...score(q, q.before, await check(cwd, q, launch)), touchedTests, diffLines };
 }
 
 async function screen(repo, q, { launch, cache, progress = () => {}, signal } = {}) {
   signal?.throwIfAborted();
-  const { parent, after } = await revisions(repo, q);
-  const key = hash(JSON.stringify([3, process.version, parent, after, q]));
+  const { parent, after } = await revisions(repo, q, progress);
+  // smoke 只决定抽哪几题，标记变动不改变同题版本、判分或三遍缓存。
+  const { smoke, ...version } = q;
+  const key = hash(JSON.stringify([3, process.version, parent, after, version]));
   const file = cache && path.join(cache, q.commit + '.json');
   const saved = file && readJson(file);
   const changed = (before, fixed) => q.f2p.every(k => before?.[k] === 'fail' && fixed?.[k] === 'pass');
@@ -217,15 +266,18 @@ async function screen(repo, q, { launch, cache, progress = () => {}, signal } = 
           await fsp.writeFile(path.join(cwd, name), original); // guard:ok 筛题临时目录，树中已拒绝链接
         }
         const result = await check(cwd, q, launch);
-        if (first && Object.keys(first).some(k => first[k] !== result[k])) throw Error(phase + '三遍不一致');
+        const different = first && Object.keys(first).filter(k => first[k] !== result[k]);
+        if (different?.length) throw Error(phase + '三遍不一致，第 ' + i + ' 遍：' + different.join('、'));
         first = result;
       } finally { await fsp.rm(cwd, { recursive: true, force: true, maxRetries: 3 }); }
     }
     runs.push(first);
   }
   const [before, fixed] = runs;
-  if (!changed(before, fixed)) throw Error('指定修复用例没有全部从失败变为通过');
-  if (!stable(before, fixed)) throw Error('指定回归用例没有保持通过');
+  const details = (names, start) => names.filter(k => before[k] !== start || fixed[k] !== 'pass')
+    .map(k => k + '（' + before[k] + ' → ' + fixed[k] + '）').join('、');
+  if (!changed(before, fixed)) throw Error('指定修复用例没有全部从失败变为通过：' + details(q.f2p, 'fail'));
+  if (!stable(before, fixed)) throw Error('指定回归用例没有保持通过：' + details(q.p2p, 'pass'));
   if (file && !writeJson(file, { key, parent, after, before, fixed, rounds: 3 })) throw Error('筛题记录保存失败');
   return { ...q, parent, after, before, key };
 }

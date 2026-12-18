@@ -21,10 +21,12 @@ const TOO_LONG = '改动太长，审查者一次看不完整，请你检查完�
 const { DEP_DIRS, RO_DEPS, DEP_CACHES, wantedDeps, cleanEnv, workerHome, boxCommand, FREE_PORT, freeProxy, publicTarget, outboundProxy } = require('./sandbox.js');
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
-// 节点与控制面共用基础动作。只有控制面持有本机工具输出，单独把它的只读动作接在表尾。
+// 节点与控制面共用基础动作。只在控制面提供的查询单独接在表尾。
 function controlActions(deps, DIR) {
   const registry = require('./actions.js').createRegistry(deps);
-  registry.items.push(require('./flow-mcp.js').queryAction(DIR));
+  const bridge = require('./flow-mcp.js');
+  registry.items.push(bridge.rootCauseAction(deps));
+  registry.items.push(bridge.queryAction(DIR));
   registry.items.push(require('./flow-job-file.js').jobFileAction(deps));
   return registry;
 }
@@ -219,9 +221,11 @@ const procCpu = require('./proc-cpu.js');
   const batchMod = require('./flow-batch.js'); // ⑤ 小单合批 + 预审没过自动返工一轮（纯函数，有测试）
   const red = require('./redlines.js');
   const verifyMod = require('./flow-verify.js'); // 验收命令推荐 + 「验收命令本身跑不起来」识别
+  const { repoKey, normRepo } = require('./flow-repo.js');
   const verifiers = require('./plugins.js').workflow(plugins);
   const usageMod = require('./flow-usage.js')({ CONF_DIR, freeProviders: () => cfg.autoModel?.freeProviders,
     examIds: () => jobs.filter(j => j.exam).map(j => j.id),
+    weeklyChanges: async (usage, from, to) => productsMod.weeklyLine((await ledger.jobRows()).jobs, usage, from, to),
     gatewayDir: localControl ? platform.nodeGatewayDir(CONF_DIR) : undefined });
   const suggestMod = require('./flow-suggest.js'); // 队形建议（只建议期）
   const teamMod = require('./flow-team.js');
@@ -233,7 +237,9 @@ const procCpu = require('./proc-cpu.js');
   // 满额挤掉旧条目时开（或更新）一张告知卡，一个仓库一张（2e ② M4）
   const lessonsFull = (repo, n) => stepsMod.add({ kind: 'notice', key: 'lessons-full:' + repo, title: '踩坑清单满了',
     text: `${String(homeShort(repo)).slice(-120)} 的踩坑清单满了（每个仓库最多 ${require('./flow-lessons.js').KEEP_N} 条），刚挤掉了 ${n} 条最旧的。建议让主控用 lessons list 看一遍，合并相似的、删掉过时的。` }, '系统');
-  const lessonsMod = require('./flow-lessons.js')({ DIR, redact: text => nodes.redactSecrets(text), onFull: lessonsFull }); // 踩坑清单：审查没过的地方按仓库记，下次派写单自动附上
+  const rootCause = require('./flow-rootcause.js')({ DIR, now: nowMs, jobs: () => jobs,
+    redact: (text, j) => boardSecret?.(text) ? '[已打码]' : nodes.redactSecrets(j ? privateRun(j).redact(text) : text) });
+  const lessonsMod = require('./flow-lessons.js')({ DIR, redact: text => nodes.redactSecrets(text), onFull: lessonsFull, archive: rootCause.archive });
   const stepsMod = require('./flow-steps.js')({ DIR, now: () => nowMs() }); // 需要你处理里的外部步骤 / 告知卡（2e ① B1）
   // 操作记录：谁（你 / Claude / 自动 / 定时 / 流程）在哪（哪个页面、浮窗、主控对话、终端里的 Claude）做了什么。保留 180 天。
   const AUDIT_FILE = path.join(DIR, 'audit.jsonl'), AUDIT_KEEP = 180 * 864e5;
@@ -268,9 +274,14 @@ const procCpu = require('./proc-cpu.js');
   const nodeOnly = cfg.localExec === false;
   const nodeOnlyError = '本机版不在控制面上直接执行，请派给节点';
   const ledgerMod = require('./flow-ledger.js');
+  const productsMod = require('./flow-products.js');
   const learn = require('./flow-learn.js')({ DIR, history: (cls, t) => ledger.history(cls, t),
     enabled: () => cfg.autoOpt?.learn !== false && cfg.autoOpt?.ledger !== false, beat: (ok, note) => beatMod.beat('learn', ok, note) });
-  const ledger = ledgerMod({ DIR, getCfg: () => cfg, price: usageMod.costOf, observe: learn.observe, beat: (ok, note) => beatMod.beat('ledger', ok, note) });
+  const ledger = ledgerMod({ DIR, getCfg: () => cfg, price: usageMod.costOf,
+    observe(r) { learn.observe(r); if (r.kind === 'job') products.invalidate(); },
+    beat: (ok, note) => beatMod.beat('ledger', ok, note) });
+  const products = productsMod({ DIR, getCfg: () => cfg, saveGroups: products => saveCfg(cfg.verify, { products }),
+    jobs: () => jobs, tickets: () => board.allTickets(), ledger, readUsage: usageMod.readAll, now: nowMs });
   const loopData = require('./loopdata.js')({ CONF_DIR, getCfg: () => cfg, now: nowMs, price: usageMod.costOf,
     context(j) {
       const previous = j.ledgerParent && jobs.find(p => p.id === j.ledgerParent);
@@ -282,9 +293,22 @@ const procCpu = require('./proc-cpu.js');
   function finishJob(j, account) {
     ledger.job(j, account);
     loopData.job(j);
+    if (j.status === 'applied' && j.lock?.length) {
+      try { memory.applied(j); } catch (e) { log(j, '已合入，但没能记下上次锁过的测试：' + e.message); }
+    }
+    if (j.status === 'applied' && j.verifyResult?.code === 0) recordVerified(j);
   }
   const rulesMod = require('./flow-rules.js')({ DIR, getCfg: () => cfg, jobs: () => jobs, create, lessons: lessonsMod, now: nowMs,
     beat: (ok, note) => beatMod.beat('rules', ok, note) });
+  const memory = require('./flow-memory.js')({ DIR, HOME, products, rules: rulesMod, lessons: lessonsMod, rootCause,
+    getCfg: () => cfg, saveVerify: (repo, cmd) => saveCfg({ ...cfg.verify, [repo]: cmd }), now: nowMs, projectDir, nodeOnly,
+    projects: () => nodes.list().filter(n => n.name !== 'vps').flatMap(n => n.projects.map(project => ({ node: n.name, project }))),
+    redact(text) {
+      if (boardSecret?.(text)) return '[已打码]';
+      for (const secret of [cloud?.token(), cloud?.relayToken()]) if (secret) text = text.split(secret).join('[已打码]');
+      return /[a-f0-9]{64}/.test(text) ? nodes.redactSecrets(text) : text;
+    },
+  });
   function noteRework(j, raw, fallback, source, kind) {
     ledger.rework(j, raw, fallback, source);
     rulesMod.note(j, raw, fallback, source, kind);
@@ -297,7 +321,7 @@ const procCpu = require('./proc-cpu.js');
   }
   // 验收教训：「验收没过 → 返工 → 验收过了」才记（同一单内几轮，或返工 / 续做的下一单转过）；
   // 环境类失败（命令跑不起来、超时、连不上、额度）和改锁定文件不记 —— 那不是代码该吸取的。
-  const lessonWorthy = v => Boolean(v?.code) && !v.locked && !v.timeout && !v.timedOut && !verifyMod.envFail(v) && !classifyMod.VERIFY_ENV_RE.test(String(v.out || ''));
+  const lessonWorthy = rootCause.worthy;
   // 2c：先原样记（挂在哪 + 修好那轮改了哪些文件），新条目再交轻量模型只看窄证据核对改写，后台跑、不卡单子；
   // 要等 receiveRounds 收下轮次以后调，修好那一轮的增量补丁和回复才在。
   function verifyLesson(j, r, files) {
@@ -305,23 +329,44 @@ const procCpu = require('./proc-cpu.js');
     if (j.mode !== 'write' || !j.verify || j.triage === 'env' || j.budgetStop || verifies.at(-1)?.code !== 0) return;
     let from = j, failed = verifies.findLast(v => v.code);
     if (!failed) {
-      from = j.parent && jobs.find(p => p.id === j.parent);
-      failed = from && from.verify === j.verify && from.triage !== 'env' && from.verifyResult;
+      // 普通请求也能填 parent。只认系统建立的同仓返工链，避免无关的通过记录在教训淘汰时被当成修复。
+      from = j.ledgerParent && jobs.find(p => p.id === j.ledgerParent);
+      failed = from && from.verify === j.verify && repoKey(from) === repoKey(j) && from.verifyResult;
     }
-    if (!lessonWorthy(failed)) return;
-    const failure = privateRun(from).redact(String(failed.out || ''));
-    const failText = lessonsMod.verifyText(j.verify, failure);
+    const failText = failed && rootCause.failure(from, failed);
     if (!failText) return;
     const ev = lessonEvidence(j, r, files), fail = failText.replace(/^验收「[^」]*」曾挂在：/, '');
     const [hit] = lessonsMod.put(j.cwd, { kind: 'verify', items: [lessonsMod.fallbackText(failText, ev.files)], keys: [failText], by: 'raw',
-      title: j.title, src: from.id, cmd: j.verify, external: Boolean(j.taint || from.taint), files: files.map(f => f.path), attached: from.mech?.lesIds,
+      title: j.title, src: from.id, fixJob: j.id, cmd: j.verify, external: Boolean(j.taint || from.taint), files: files.map(f => f.path), attached: from.mech?.lesIds,
       ev: { fail, files: ev.files, said: ev.said }, platform: lessonPlatform(from) });
     if (!hit) return;
+    // 留下本次已打码的教训键。教训合并或忘掉后仍能识别这一次，交棒的前 40 行另按原规则保留。
+    j.verifyLessonKey = failText;
     log(j, '验收没过又改好了，记进踩坑清单');
     // 新条目提炼一次；同一处第 2、4 次又挂，或附上提醒了还犯，拿留底的几份证据重新提炼（2c ⑤）
     const again = hit.merged && (hit.again || hit.row.n === 2 || hit.row.n === 4);
     if (!hit.merged || again) refineLesson(j, hit.row.id, { fail, ...ev },
       again && { before: (hit.row.ev || []).slice(0, -1), text: hit.row.text }).catch(() => {});
+  }
+  function recordVerified(j) {
+    // 修好后可能又因审查意见改过几轮。只沿同仓库、同验收命令且尚未合入的链回找修好的那一轮。
+    let fixed = j;
+    const seen = new Set();
+    while (!fixed.verifyLessonKey && !fixed.usedRound) {
+      if (seen.has(fixed.id)) return;
+      seen.add(fixed.id);
+      const prev = fixed.ledgerParent && jobs.find(x => x.id === fixed.ledgerParent);
+      if (!prev || prev.status === 'applied' || prev.verify !== j.verify || repoKey(prev) !== repoKey(j) || prev.verifyResult?.code !== 0) return;
+      fixed = prev;
+    }
+    let symptom = fixed.verifyLessonKey;
+    if (fixed.usedRound) {
+      // 选回早先轮次时不能把之后的失败算进来。
+      const prior = fixed.rounds?.findLast(r => r.n < fixed.usedRound && r.verify?.code);
+      const prev = fixed.ledgerParent && jobs.find(x => x.id === fixed.ledgerParent && x.verify === j.verify && repoKey(x) === repoKey(j));
+      symptom = prior ? rootCause.failure(fixed, { ...prior.verify, out: prior.verifyOut }) : prev && rootCause.failure(prev);
+    }
+    rootCause.verify(j, fixed, symptom);
   }
   // 窄证据：修好那一轮的增量补丁（没有就整单补丁，截到约 3000 字）、那轮改的文件、执行者那句「教训：」（没写取回复末尾）
   function lessonEvidence(j, r, files) {
@@ -358,6 +403,7 @@ const procCpu = require('./proc-cpu.js');
     waiting: phoneWaiting,
     handle: (...args) => handle(...args), features, autoRun: !opts.noTimers }) : null;
   const board = require('./board.js')({ dir: path.join(CONF_DIR, 'board'), projectDir: localControl ? nodeProjectDir : projectDir,
+    rootCause,
     executors: Object.keys(nodeOnly ? nodeRunners : EXEC), destination,
     dependencyBeat: (ok, msg) => beatMod.beat('waitFor', ok, msg),
     checkQueued: (fields, link) => create(fields, { ...link, checkOnly: true }),
@@ -424,6 +470,7 @@ const procCpu = require('./proc-cpu.js');
       if (kid) { j.retried = kid.id; j.ack = true; } else delete j.retried;
     }
   } catch { jobs = []; }
+  products.restore(jobs);
   // 存盘只留最近 80 单，但这些不管多旧都留着：还没结束的、等你批准的、失败 / 冲突了你还没点「知道了」的（两周内）。
   // 以前纯按先后截，跑得多时还在等批准的旧单会从状态里消失（补丁文件还在，界面却找不到，流程里的引用也悬空）。
   const PIN_FAIL_MS = 14 * 864e5;
@@ -483,7 +530,7 @@ const procCpu = require('./proc-cpu.js');
   }
   function saveNow() {
     clearTimeout(saveT);
-    const keep = keepList(jobs).map((j) => { const { proc, out, ...rest } = j; return { ...rest, answer: j.role === 'impact' && !TERMINAL.has(j.status) ? '' : j.answer || (out ? answer(j) : '') }; });
+    const keep = keepList(jobs).map((j) => { const { proc, out, curPrompt, ...rest } = j; return { ...rest, answer: j.role === 'impact' && !TERMINAL.has(j.status) ? '' : j.answer || (out ? answer(j) : '') }; });
     const saved = writeJson(JOBS_FILE, keep);
     if (saved) {
       const ids = new Set(keep.map(j => j.id));
@@ -1728,6 +1775,7 @@ const procCpu = require('./proc-cpu.js');
     if (j.commit) throw new Error('已经提交过了：' + j.commit.slice(0, 8));
     return changing(j, async () => {
       j.commit = await recordPatch(j, msg, false); j.commitMsg = msg;
+      rootCause.commit(j);
       log(j, `已提交 ${j.commit.slice(0, 8)}：${msg}`);
       return j.commit;
     });
@@ -2418,6 +2466,8 @@ const procCpu = require('./proc-cpu.js');
   // ⑩ 每小时：变更日志被删了就重建；上个月的现状说明还没有就生成（1 号那天服务没开，起来后补）
   function monthlyTick() {
     loopData.maintain();
+    rootCause.maintain();
+    lessonsMod.maintain();
     try { changelogMod.ensure(jobs); } catch (e) { console.error('变更日志重建出错：' + e.message); }
     try {
       const f = changelogMod.monthly(() => ({ jobs, scheds: scheds.map(schedBrief), executors: executors(), auth: authBad(), beats: beatProblems() }));
@@ -2613,6 +2663,15 @@ const procCpu = require('./proc-cpu.js');
       else if (!child) failBeforeStart(j, '影响面说明没写出来');
     }
   }
+  // 历史原文只在实际组装返工提示时取，不写回任务说明、看板或通讯记录。沿用教训的外部来源门禁。
+  function similarPrompt(j, failed, files) {
+    if (!failed || failed.verify !== j.verify || repoKey(failed) !== repoKey(j)) return '';
+    const q = rootCause.failure(failed);
+    if (!q) return '';
+    const cleanOnly = isRemote(j) && !sandboxed(nodes.describe(j.node));
+    return rootCause.prompt({ repo: repoKey(j), q, files,
+      include: r => !cleanOnly || cleanHint({ src: r.job }), used: r => markHintSource(j, { src: r.job }) });
+  }
   function makeSpec(j, notes = [], preview = false) {
     if (!preview && j.fixedTarget) verifyFixedTargetJob(j);
     let prompt = taskPrompt(j) + RULES + red.reminders(j) + (j.mode === 'write' ? RULE_COMMIT : '') + persistLine(j);
@@ -2620,6 +2679,7 @@ const procCpu = require('./proc-cpu.js');
       j.mech = { les: false, ctx: false };
       const cleanOnly = isRemote(j) && !sandboxed(nodes.describe(j.node));
       const lesIds = [], previous = j.parent && jobs.find(p => p.id === j.parent);
+      if (previous && j.ledgerParent === previous.id) prompt += similarPrompt(j, previous, previous.files);
       const L = lessonsMod.attach(j.cwd, cleanOnly ? cleanHint : undefined, row => { markHintSource(j, row); lesIds.push(row.id); },
         { text: j.title + '\n' + j.prompt, verify: j.verify, platform: lessonPlatform(j), files: previous?.cwd === j.cwd ? previous.files : [] });
       if (L) { j.mech.les = true; j.mech.lesIds = lesIds; prompt += L; notes.push('附上了这个仓库的历史经验'); }
@@ -2770,7 +2830,7 @@ const procCpu = require('./proc-cpu.js');
         if (j.round === 1 && j.tok) j.tok1 = { ...j.tok };
         j.round++; j.status = 'running';
         output.cutSegment(j, 'round');
-        j.curPrompt = feedback + RULES + red.reminders(j) + impactPrompt(j) + persistLine(j);
+        j.curPrompt = feedback + similarPrompt(j, j, checkpoints.at(-1)?.files) + RULES + red.reminders(j) + impactPrompt(j) + persistLine(j);
         say(j, 'sys', 'sys', j.executor, `验收没过，打回重做（第 ${j.round} 轮）：\n` + feedback);
         await recovery.runSafe(j, () => runExec(j, false, spec.timeouts.runMs)); midErr();
         feedback = await check(true);
@@ -3498,7 +3558,7 @@ const procCpu = require('./proc-cpu.js');
       if (j.ledgerParent) j.ledgerBase = jobs.find(p => p.id === j.ledgerParent)?.ledgerTotal || j.ledgerBase;
       finishJob(j, accOf(j));
       if (measuring) save(); // 上面那次存盘早于测量，账本累计（ledgerTotal / ledgerQuota）补存一次
-      await usageMod.record({ kind: 'job', ...(j.exam && { exam: true }), ...flowGateway.usageFields(j), ...ledgerMod.segmentFields(j),
+      await usageMod.record({ kind: 'job', repo: repoKey(j), ...(j.exam && { exam: true }), ...flowGateway.usageFields(j), ...ledgerMod.segmentFields(j),
         ...(j.segs?.length && !j.tok && j.ledgerCost != null ? { cost: j.ledgerCost } : {}), id: j.id, executor: j.executor, account: accOf(j), model: j.model || '', level: (j.pick && j.pick.level) || '', auto: Boolean(j.pick && j.pick.auto), status: j.status, from: j.from, rounds: j.round || 0, title: String(j.title || '').slice(0, 40), role: j.role || 'job', verdict: j.verdict || '', ...(j.verifyBaseMs != null && { verifyBaseMs: j.verifyBaseMs }), secs: Math.max(0, Math.round((j.endedAt - (j.startedAt || j.endedAt) - (j.verifyBaseMs || 0)) / 1000)), tok: j.tok || null, ...(j.tok1 ? { tok1: j.tok1 } : {}), files: (j.files || []).length, parent: j.parent || '', ...(j.soloFrom ? { soloFrom: j.soloFrom } : {}), ...(j.mech ? { les: j.mech.les, ctx: j.mech.ctx, pre: Boolean(j.review) } : {}), ...(j.batchOf ? { batch: j.batchOf.length } : {}), ...(j.autoReworkOf ? { arw: j.autoReworkOf } : {}) });
       if (j.ticket) await boardRun(j);
       const pending = j.reviewOf ? jobs.find(t => t.id === j.reviewOf) : j;
@@ -4769,6 +4829,8 @@ const procCpu = require('./proc-cpu.js');
       if (!b.project && verifyOptions.saveVerify) j.pendingSaveVerify = true;
     }
     const requested = verifiers.paths(b.lock);
+    if (b.lockRepo && (repoKey(j) !== normRepo(b.lockRepo) || !requested.length ||
+        JSON.stringify(memory.last(j).locks) !== JSON.stringify(requested))) throw Error('仓库或测试锁已变化，请重新选择要锁的测试');
     const lock = verifiers.paths([...new Set([...(previous?.lock || []), ...requested])]);
     if (lock.length) {
       const missing = pendingProject ? '' : remote ? await nodes.missingLock(node, b.project, lock) :
@@ -4846,6 +4908,7 @@ const procCpu = require('./proc-cpu.js');
       if (supersede) { carried.status = 'awaiting'; delete carried.supersededBy; }
       save(); throw Error('运行记录写入失败');
     }
+    products.recordJobs([j]);
     // 只建议期：人或 Claude 新派的单（不含流程里的、预审 / 终审 / 返工 / 定时 / 自动生成的）记一句队形建议，和实际派法对比
     if (!j.exam && role === 'job' && !j.pipe && !j.reviewOf && !j.impactOf && !routing.redo && !j.sched && !j.ticket && !verifyOptions.ruleJob && !verifyOptions.batchParents)
       j.sug = (await teamSuggest(j.id, { mode, prompt }, suggestMod.actualOf({ executor: j.executor })))?.team;
@@ -5016,7 +5079,7 @@ const procCpu = require('./proc-cpu.js');
       ...(nodeTag && { nodeTag }),
       ...(remote ? { node: b.node, project: b.project, subdir: b.subdir || '' } : {}),
       executor: b.executor, prompt, cwd: remote ? (b.project ? 'node:' + b.node + '/' + b.project : String(b.cwd || '')) : pickDir(b.cwd), mode: b.mode === 'write' ? 'write' : 'read',
-      ...(b.lock !== undefined && { lock: verifiers.paths(b.lock) }),
+      ...(b.lock !== undefined && { lock: verifiers.paths(b.lock), ...(b.lockRepo && { lockRepo: normRepo(b.lockRepo) }) }),
       verify: b.verify === undefined ? undefined : remote && nodes.describe(b.node).requiresApproval ? String(b.verify || '') : String(b.verify || '').trim().slice(0, 500), model: b.model ? String(b.model) : '', effort: b.effort ? String(b.effort) : '',
       level: LEVELS.includes(b.level) ? b.level : '',
       needs_approval: b.needs_approval === undefined ? approveDef : Boolean(b.needs_approval),
@@ -5356,6 +5419,10 @@ const procCpu = require('./proc-cpu.js');
     '/flow/learn': { learn: '恢复学习默认档位' },
     '/flow/exam': { exam: '管理模型重考和选模型建议' },
     '/flow/auto-opt': { 'auto-opt': '设置省额度选项' },
+    '/flow/products': { 'product-groups': '设置产品归组', 'product-launch': '标记或撤销产品上线' },
+    '/flow/memory': { 'memory-import': '导入工程记忆' },
+    '/flow/rules': { 'rule-approve': '同意规矩', 'rule-decline': '拒绝规矩', 'rule-retire': '停用规矩' },
+    '/flow/lessons': { 'lesson-forget': '忘掉教训', 'lesson-add': '记下教训' },
     '/flow/loopdata': { loopdata: '管理闭环数据' },
     '/flow/chat-auto-switch': { 'chat-auto-switch': '设置额度不足时自动接手' },
     '/flow/gateway': { 'gateway-calibrate': '校准套餐额度', 'gateway-caps': '改网关每单上限' },
@@ -5363,7 +5430,7 @@ const procCpu = require('./proc-cpu.js');
     '/flow/act': { review: '审查改动', commit: '起草提交说明', pr: '起草 PR 说明', 'ci-rework': 'CI 失败返工', compact: '压缩主控对话', btw: '旁路一问', init: '起草项目规矩', doctor: '诊断检查', 'solo-open': '开单跳会话' },
   };
   // 包一层：所有改东西的请求成功后都记一笔（「知道了」这类不记）
-  const mcpReads = new Set(['/flow/rules', '/flow/lessons', '/flow/steps', '/flow/nodes', '/flow/status', '/flow/account-rank', '/flow/autopick', '/flow/job', '/flow/pipes', '/flow/runs', '/flow/templates', '/flow/usage', '/flow/schedules', '/flow/actions', '/flow/project-files', '/flow/tools', '/flow/tools/catalog','/flow/tools/catalog/item','/flow/tools/catalog/changes','/flow/tools/catalog/policy']);
+  const mcpReads = new Set(['/flow/rules', '/flow/lessons', '/flow/rootcause', '/flow/steps', '/flow/nodes', '/flow/status', '/flow/account-rank', '/flow/autopick', '/flow/job', '/flow/pipes', '/flow/runs', '/flow/templates', '/flow/usage', '/flow/schedules', '/flow/actions', '/flow/project-files', '/flow/tools', '/flow/tools/catalog','/flow/tools/catalog/item','/flow/tools/catalog/changes','/flow/tools/catalog/policy']);
   const mcpWrites = new Set(['/flow/rule-drafts', '/flow/lessons', '/flow/steps', '/flow/jobs', '/flow/action', '/flow/templates', '/flow/pipes', '/flow/runs', '/flow/schedules', '/flow/act']);
   async function feishuJob(b) {
     if (b.executor !== 'agy' || typeof b.prompt !== 'string' ||
@@ -5606,8 +5673,10 @@ const procCpu = require('./proc-cpu.js');
     const at = Date.now(), start = j.waitAt || j.endedAt || at;
     j.decidedAt = at;
     const sug = j.sug || (j.pipe ? pipe.runSug(j.pipe) : '');
-    return usageMod.record({ kind: 'decide', id: j.id, act, by: actor, executor: j.executor, team: j.pipe ? pipe.runName(j.pipe) || '流程' : '直接派', ...(sug && { sug }),
-      total: Math.max(0, at - start), ...(j.seenAt ? { wait: Math.max(0, j.seenAt - start), look: Math.max(0, at - Math.max(j.seenAt, start)) } : {}) }).catch(() => {});
+    const decision = { kind: 'decide', id: j.id, repo: repoKey(j), act, by: actor, executor: j.executor, team: j.pipe ? pipe.runName(j.pipe) || '流程' : '直接派', ...(sug && { sug }),
+      total: Math.max(0, at - start), ...(j.seenAt ? { wait: Math.max(0, j.seenAt - start), look: Math.max(0, at - Math.max(j.seenAt, start)) } : {}) };
+    products.recordJobs([j], decision.look);
+    return usageMod.record(decision).catch(() => {});
   }
   // 每单上限（网关签 key 用）：金额 cfg.gatewayAmount、token cfg.gatewayBudgets，按档位；没配 = 金额不限、token 用默认
   function gatewayCaps() {
@@ -7147,16 +7216,27 @@ const procCpu = require('./proc-cpu.js');
         }
         return [200, info];
       }
+      if (p === '/flow/memory' && M === 'GET' && isWindow) {
+        if (q.get('locks') === '1') {
+          const target = q.get('node') ? { node: q.get('node'), project: q.get('project') } : { cwd: projectDir(q.get('cwd')) };
+          const last = memory.last(target);
+          return [200, { ...last, locks: verifiers.paths(last.locks) }];
+        }
+        const repo = q.get('node') ? repoKey({ node: q.get('node'), project: q.get('project') }) : q.get('repo');
+        return [200, memory.page(repo)];
+      }
+      if (p === '/flow/memory' && M === 'POST' && signedWindow) return [200, memory.act(await body())];
+      if (p === '/flow/memory') return [403, { error: '请在控制台窗口操作工程记忆' }];
       if (p === '/flow/rules') {
         if (M === 'GET' && (isWindow || actor === 'claude')) {
           if (q.get('action') === 'candidates') return [200, { candidates: rulesMod.candidates({ repo: q.get('repo'), since: q.get('since') }), stubborn: lessonsMod.stubborn(q.get('repo') || '') }];
           return [200, rulesMod.list()];
         }
-        if (!isWindow || M !== 'POST') return [403, { error: '请在控制台窗口处理打回规则' }];
+        if (!signedWindow || M !== 'POST') return [403, { error: '请在控制台窗口处理打回规则' }];
         const b = await body();
-        if (b.action === 'approve') return [200, await rulesMod.approve(b.id, b.executor)];
-        if (b.action === 'decline') return [200, rulesMod.decline(b.id, b.note)];
-        if (b.action === 'retire') return [200, rulesMod.retire(b.id, b.fp ? String(b.fp) : '')];
+        if (b.action === 'rule-approve') return [200, await rulesMod.approve(b.id, b.executor)];
+        if (b.action === 'rule-decline') return [200, rulesMod.decline(b.id, b.note)];
+        if (b.action === 'rule-retire') return [200, rulesMod.retire(b.id, b.fp ? String(b.fp) : '')];
         throw Error('请选择同意、不同意或停用');
       }
       if (p === '/flow/rule-drafts') {
@@ -7177,15 +7257,24 @@ const procCpu = require('./proc-cpu.js');
         if (!isWindow) return [403, { error: '请在控制台窗口处理' }];
         return [200, stepsMod.act(b.id, b.action)];
       }
-      if (p === '/flow/lessons' && M === 'GET') return[200, { list: lessonsMod.list(q.get('repo') || '') }];
+      if (p === '/flow/rootcause') {
+        if (M !== 'GET' || !isWindow && source !== 'mcp') return [403, { error: '根因库只供窗口和主控查询' }];
+        const repo = normRepo(q.get('repo'));
+        return [200, { list: rootCause.search({ repo, q: q.get('q'), category: q.get('category'), limit: q.get('limit'),
+          ...(q.get('only') === '1' && { include: r => normRepo(r.repo) === repo }) }) }];
+      }
+      if (p === '/flow/lessons' && M === 'GET') return [200, { list: lessonsMod.list(q.get('repo') || '') }];
       if (p === '/flow/lessons' && M === 'POST') {
         const b = await body();
-        if (b.action === 'add') {
+        // 窗口改教训属于工程记忆写入，只认窗口签名（lesson-add / lesson-forget）；主控和脚本沿用原来的 add / forget。
+        if (isWindow && !signedWindow) return [403, { error: '请在控制台窗口确认修改教训' }];
+        if (signedWindow && b.action === 'lesson-add') return [200, lessonsMod.note(b.id, b.values || {})];
+        if (!signedWindow && b.action === 'add') {
           // 只有主控（工作流桥 mcp）和控制台窗口能记：执行者写进来的话会附进以后的派单
-          if (source !== 'mcp' && !isWindow) return [403, { error: '只有主控或控制台窗口能记教训' }];
+          if (source !== 'mcp') return [403, { error: '只有主控或控制台窗口能记教训' }];
           return [200, lessonsMod.note(b.repo, { text: b.text, title: b.title, scope: b.scope })];
         }
-        if (b.action !== 'forget') throw new Error('bad action');
+        if (b.action !== (signedWindow ? 'lesson-forget' : 'forget')) throw new Error('bad action');
         const ok = lessonsMod.forget(String(b.id || ''), b.fp ? String(b.fp) : ''); // fp 对不上 409（2e ② M4）
         rulesMod.sync();
         return [200, { ok }];
@@ -7246,12 +7335,15 @@ const procCpu = require('./proc-cpu.js');
             if (mobile && ['awaiting', 'conflict'].includes(j.status)) phoneWhy = phonePatchBlock(j, full);
           } catch (e) { patchError = e.message; }
         }
-        const approval = nodes.turnView(j) || (j.status === 'awaiting-start' && isRemote(j) && !j.sensitiveToolsBlock && makeSpec(j, [], true));
+        // 完整的开跑预览含返工时附的根因原文，只给签署开跑的窗口。
+        const approval = isWindow && (nodes.turnView(j) || (j.status === 'awaiting-start' && isRemote(j) && !j.sensitiveToolsBlock && makeSpec(j, [], true)));
         const start = approval ? proto.startFields(approval) : null;
         const target = start && nodes.describe(j.node);
+        const symptom = isWindow && rootCause.failure(j);
         const policy = j.redlines && { redlines: j.redlines, redVerify: j.redVerify, redResults: j.redResults || [],
           redChecks: j.redChecks || [], redChecked: !!j.redChecks, impact: j.impact || null, impactSha256: j.impact && sha256(j.impact.text) };
         return [200, { ...brief(j), ...(j.rounds && { rounds: j.rounds }), ...await flowGateway.detail(j, !isRemote(j) || localTrace && j.node === cfg.defaultNode), ...(start ? { start, nodePlatform: target.platform, nodeSandboxed: target.sandboxed, carryFiles: jobs.find(k => k.id === j.carry)?.files?.length || 0 } : {}),
+          ...(symptom && { similar: rootCause.similar({ repo: repoKey(j), q: symptom, files: j.files }) }),
           ...policy, ...(j.segs?.length ? { modelReq: j.modelReq, segs: j.segs } : {}), prompt: j.prompt, needs_approval: Boolean(j.needsApproval), ...(j.review ? { review: j.review } : {}), ...(j.final ? { final: j.final } : {}), ...(j.finalWant ? { finalWant: true } : {}),
           answer: j.role === 'impact' && !TERMINAL.has(j.status) ? '' : j.answer || (j.out ? answer(j) : ''),
           log: j.log, verify: j.verify, ...(j.lock?.length && { lock: j.lock }), verifyResult: j.verifyResult || null, fileList: j.files || [], patch, sha256: hash, ...(j.mode === 'write' && j.status === 'applied' && !j.reverted && (!isRemote(j) || nodes.describe(j.node).jobRevertFile) && { revertFile: true }), ...(j.edits?.length && { edits: j.edits }), ...(j.mode === 'write' && j.status === 'applied' && !j.reverted && !j.reverting && (!localControl || isRemote(j)) && { fileEdit: !isRemote(j) || nodes.describe(j.node).fileEdit ? true : 'old' }),
@@ -7559,7 +7651,7 @@ const procCpu = require('./proc-cpu.js');
         ].sort((a, b) => b.ackAt - a.ackAt).slice(0, 10);
         const active = jobs.filter((j) => !TERMINAL.has(j.status) || j.status === 'awaiting');
         const act = (mobile ? active : active.slice(-5)).reverse();
-        const ruleNeeds = rulesMod.needs();
+        const ruleNeeds = mobile ? [] : rulesMod.needs();
         const visibleNeeds = mobile ? needs : needs.slice(0, 30 - ruleNeeds.length);
         for (const n of concatNeeds) if (!visibleNeeds.includes(n)) visibleNeeds.push(n);
         visibleNeeds.push(...ruleNeeds);
@@ -7640,6 +7732,15 @@ const procCpu = require('./proc-cpu.js');
       }
       if (p === '/flow/audit' && M === 'GET') return [200, { list: await auditList(Math.max(1, Math.min(500, Number(q.get('n')) || 100)), ['you', 'client', 'claude', 'auto', 'schedule', 'pipe'].includes(q.get('who')) ? q.get('who') : '') }];
       if (p === '/flow/ledger' && M === 'GET') return [200, { ...await ledger.report(), learning: learn.list() }];
+      if (p === '/flow/products' && M === 'GET' && isWindow) return [200, q?.get('settings') === '1' ? products.settings() : await products.report()];
+      if (p === '/flow/products' && M === 'POST' && signedWindow) {
+        const b = await body();
+        if (b.action === 'product-groups' && b.id === 'groups') return [200, products.configure(b.values)];
+        if (b.action !== 'product-launch') throw Error('产品操作无效');
+        await products.launch(b.id, b.values);
+        return [200, await products.report()];
+      }
+      if (p === '/flow/products') return [403, { error: '请在控制台窗口管理产品' }];
       if (p === '/flow/usage' && M === 'GET') return [200, await usageMod.summary(q.get('weeks'))];
       if (p === '/flow/gateway') {
         // 网关页：总览只读；校准套餐、改每单上限都要窗口签名（上面 handle 已拦非窗口来源）
@@ -7754,6 +7855,7 @@ const procCpu = require('./proc-cpu.js');
       if (!j.project) {
         j.project = j.fixedTarget?.project || destination(j).project;
         j.cwd = 'node:' + j.node + '/' + j.project;
+        products.recordJobs([j]);
         if (j.pendingSaveVerify) await saveCfg({ ...cfg.verify, [j.cwd]: j.verify });
         else if (!j.verify && cfg.verify[j.cwd]) Object.assign(j, jobVerification(j.cwd));
         delete j.pendingSaveVerify;
@@ -7800,6 +7902,7 @@ const procCpu = require('./proc-cpu.js');
     },
     applied: (j, b) => nodeApplied(j, b)
   });
+  lessonsMod.maintain(); // 等节点令牌可用再转存升级前已过期的教训
   const exams = require('./exam-flow.js').connect({ HOME, CONF_DIR, getCfg: () => cfg, saveCfg: changes => saveCfg(cfg.verify, changes),
     localControl, nodeOnly, nodes, accounts, picker, executors, models, create, cancel: cancelJob, patchFile,
     jobs: () => jobs, now: nowMs, readUsage: usageMod.readAll, overrides: opts.exam });
@@ -7862,6 +7965,7 @@ const procCpu = require('./proc-cpu.js');
   if (jobs.some(j => j.waitFor?.length && j.status === 'queued')) void refreshJobDependencies().then(pump);
   // 启动后：接住重启打断的写单，清扫过期临时副本（之后每天一次）
   if (!opts.noTimers) {
+    products.start();
     const examTick = () => exams.tick().catch(e => console.error('重考检查失败', e.message));
     setTimeout(examTick, 10000).unref();
     setInterval(examTick, 60000).unref();

@@ -388,6 +388,7 @@ test('接口：自动挤掉时「需要你处理」里出一张告知卡，同�
   const rows = Array.from({ length: L.KEEP_N }, (_, i) => ({ id: 'o' + i, t: now - (L.KEEP_N - i) * 1000, title: '审查', text: distinct(i + 1), src: 'review' }));
   fs.writeFileSync(path.join(store, 'lessons.json'), JSON.stringify({ [repo]: rows }));
   const api = flow({ HOME: dir, CONF_DIR: dir }, { noTimers: true });
+  const sign = require('./fixtures/window.js').testWindow(dir);
   const call = (body, source = 'console') => api.handle('/flow/lessons', 'POST', new URLSearchParams(), () => body, source);
   assert.equal((await call({ action: 'add', repo, text: '满了的手记：发版前跑冒烟' }, 'mcp'))[0], 409);
   api._t.lessons().put(repo, { items: [distinct(300)], title: '审查', src: 'review' });
@@ -398,6 +399,6 @@ test('接口：自动挤掉时「需要你处理」里出一张告知卡，同�
   assert.match(cards[0].title, /踩坑清单满了/);
   assert.match(cards[0].why, /挤掉了 1 条最旧的/);
   const list = (await api.handle('/flow/lessons', 'GET', new URLSearchParams({ repo }), () => ({}), 'mcp'))[1].list;
-  assert.equal((await call({ action: 'forget', id: list[0].id, fp: 'ffffffffffff' }))[0], 409);
-  assert.deepEqual(await call({ action: 'forget', id: list[0].id, fp: list[0].fp }), [200, { ok: true }]);
+  assert.equal((await call(sign({ action: 'lesson-forget', id: list[0].id, fp: 'ffffffffffff' })))[0], 409);
+  assert.deepEqual(await call(sign({ action: 'lesson-forget', id: list[0].id, fp: list[0].fp })), [200, { ok: true }]);
 });

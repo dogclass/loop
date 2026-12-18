@@ -409,3 +409,106 @@ test('3 秒轮询重画派单区：内容没变不重写下拉框和红线；同
   await round();
   assert.equal(asked.length, 3);
 });
+
+test('两版共用的账本产品页：对照快照、少样本、决定覆盖率和缺数，原样提交上线和撤销涉及的仓库', async () => {
+  const at = Date.parse('2026-10-01T00:00:00+08:00'), writes = [];
+  const row = { id: 'group:甲', name: '甲<img>', repos: ['node:pc/api', '/web<script>'], samples: 2, merged: 3,
+    timed: 2, untimed: 1, medianMs: 120000, meanMs: 150000, waitMs: 300000, fixMs: 7200000, fixSamples: 2,
+    goneMs: null, goneSamples: 0, opening: { firstJobAt: at, days: 1, activeDays: 1, userMs: 300000, launchedAt: null } };
+  const current = { quarter: '2026-Q4', at, rows: [row] };
+  const previous = { quarter: '2026-Q3', rows: [{ ...row, repos: [row.repos[0]], untimed: 0, medianMs: 180000, fixMs: 3600000 }] };
+  let previousDamaged = false;
+  const w = page(async (route, opts) => {
+    assert.equal(route, '/flow/products');
+    if (opts) {
+      writes.push(JSON.parse(JSON.stringify(opts.body)));
+      row.opening.launchedAt = opts.body.values.launched ? at : null;
+    }
+    return { current, previous: previousDamaged ? null : previous, previousDamaged, previousQuarter: previous.quarter };
+  });
+  w.ctx.window = w.ctx;
+  vm.runInContext(source('products.js'), w.ctx);
+  const box = w.$('#fl-products');
+  await w.ctx.ACTS['ledger-view']({ dataset: { view: 'products' } });
+  assert.equal(box.hidden, false);
+  assert.equal(w.$('#fl-ledger').hidden, true);
+  const text = box.innerHTML.replace(/<[^>]*>/g, '');
+  for (const value of ['2026-Q4', '2026-Q3', '↓ 1 分钟', '↑ 1 小时', '样本少', '决定计时覆盖率 67%（2/3）',
+    '上季覆盖率 100%（2/2）', '归组已变化', '每合入一个改动，你花的时间',
+    '没计时的决定 1 次', '等你多久（中位） 5 分钟', '云端确认消失 —', '还在开，已 1 天', '甲&lt;img&gt;', '/web&lt;script&gt;'])
+    assert.ok(text.includes(value), value);
+  const launch = () => w.ctx.ACTS['product-launch']({ dataset: { i: '0' } });
+  await launch();
+  assert.match(box.innerHTML, /撤销上线/);
+  assert.match(box.innerHTML, /上线 2026-10-01/);
+  await launch();
+  assert.deepEqual(writes, [true, false].map(launched => ({
+    action: 'product-launch', id: row.id, values: { repos: row.repos, launched }
+  })));
+  previous.rows[0].id = 'group:其他产品';
+  previous.damaged = true;
+  await w.ctx.ACTS['product-refresh']();
+  assert.match(box.innerHTML, /上季快照有部分账本记录缺失/);
+  assert.match(box.innerHTML, /上季没有这个产品的记录/);
+  assert.doesNotMatch(box.innerHTML, /↓ 1 分钟|上季覆盖率/);
+  previousDamaged = true;
+  await w.ctx.ACTS['product-refresh']();
+  assert.match(box.innerHTML, /上季 2026-Q3（快照读不出）/);
+  assert.match(box.innerHTML, /没计时的决定 1 次/);
+  assert.doesNotMatch(box.innerHTML, /↓ 1 分钟/);
+  w.ctx.flowProducts.select(false);
+  assert.equal(box.hidden, true);
+  assert.equal(w.$('#fl-ledger').hidden, false);
+});
+
+test('产品归组可以直接选已有的独立产品，名称相同的仓库不会被自动归入', async () => {
+  const repos = ['/srv/shop', 'node:pc/api', '/srv/api'].map(repo => ({ repo, name: repo.split('/').at(-1), product: '' }));
+  const fields = repos.map(() => ({ value: '' }));
+  const w = page(async (route, opts) => {
+    if (!opts) return { repos };
+    assert.deepEqual(JSON.parse(JSON.stringify(opts.body.values)), { shop: ['/srv/shop', 'node:pc/api'] });
+    return { repos };
+  }, { $$: s => s === 'select' ? fields : [] });
+  w.ctx.window = w.ctx;
+  vm.runInContext(source('products.js'), w.ctx);
+  const { panel, settings } = w.ctx.flowProducts;
+  await settings();
+  assert.match(panel.innerHTML, /<option value="shop">/);
+  assert.doesNotMatch(panel.innerHTML, /<option value="api">/);
+  fields[1].value = 'shop';
+  w.listeners.get('#product-settings/change')({ target: fields[1] });
+  assert.deepEqual(fields.map(f => f.value), ['shop', 'shop', '']);
+  await w.ctx.ACTS['product-save']();
+});
+
+test('产品归组：新建名字供其余仓库选择，设置重绘不丢草稿，保存后可改回单独统计', async () => {
+  const fields = [0, 1].map(() => ({ value: '', options: [], add(option) { this.options.push(option); } }));
+  const repos = [{ repo: '/web<1>', name: 'web<1>', product: '' }, { repo: 'node:worker/api', name: 'api', product: '' }];
+  const writes = [];
+  let reads = 0;
+  const w = page(async (route, opts) => {
+    if (route === '/flow/products?settings=1') { reads++; return { repos }; }
+    assert.equal(route, '/flow/products');
+    writes.push(JSON.parse(JSON.stringify(opts.body)));
+    return { repos: repos.map(r => ({ ...r, product: opts.body.values['商店&']?.includes(r.repo) ? '商店&' : '' })) };
+  }, { $$: s => s === 'select' ? fields : [], ask: async () => ({ name: ' 商店& ' }),
+    Option: class { constructor(text, value) { this.text = text; this.value = value; } } });
+  w.ctx.window = w.ctx;
+  vm.runInContext(source('products.js'), w.ctx);
+  const { panel, settings } = w.ctx.flowProducts;
+  await settings();
+  assert.match(panel.innerHTML, /web&lt;1&gt;/);
+  await w.ctx.ACTS['product-new']({ dataset: { i: '0' }, isConnected: true });
+  assert.equal(fields[0].value, '商店&');
+  fields[1].value = fields[1].options[0].value;
+  await settings();
+  assert.equal(reads, 1);
+  await w.ctx.ACTS['product-save']();
+  assert.equal(panel.disabled, false);
+  assert.equal((panel.innerHTML.match(/value="商店&amp;" selected/g) || []).length, 2);
+  fields[1].value = '';
+  await w.ctx.ACTS['product-save']();
+  assert.deepEqual(writes, [['/web<1>', 'node:worker/api'], ['/web<1>']].map(keys => ({
+    action: 'product-groups', id: 'groups', values: { '商店&': keys }
+  })));
+});

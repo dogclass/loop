@@ -123,18 +123,20 @@ function setupControl(t, options = {}) {
   };
 }
 
-test('工具表：job_file 在最末尾、只读；其余 37 个工具逐字节不变；手机桥不含且硬调被拒', async t => {
+test('工具表：job_file 在最末尾、只读；新增根因查询后原 37 个工具逐字节不变；手机桥不含且硬调被拒', async t => {
   const dir = temp(t);
   const mcp = bridge(dir, () => [200, {}], { chat: '', env: { VPSC_CONF_DIR: dir } });
-  assert.equal(mcp.tools.length, 38);
+  assert.equal(mcp.tools.length, 39);
+  assert.equal(mcp.tools.at(-3).name, 'rootcause');
   assert.equal(mcp.tools.at(-2).name, 'query_output');
   assert.equal(mcp.tools.at(-1).name, 'job_file');
-  // 其余全部工具的名字、顺序、参数、描述与改前逐字节完全一致
-  assert.equal(sha256(JSON.stringify(mcp.tools.slice(0, -1))), PREV_TOOLS_SHA256);
+  // 只拿掉新增的根因查询，原有工具的名字、顺序、参数、描述继续对照原摘要。
+  assert.equal(sha256(JSON.stringify(mcp.tools.slice(0, -1).filter(t => t.name !== 'rootcause'))), PREV_TOOLS_SHA256);
 
   const page1 = await mcp.rpc('tools/list');
   const page2 = await mcp.rpc('tools/list', { cursor: page1.nextCursor });
   assert.equal(page1.tools.some(x => x.name === 'job_file'), false);
+  assert.equal(page2.tools.at(-3).name, 'rootcause');
   assert.equal(page2.tools.at(-2).name, 'query_output');
   const tool = page2.tools.at(-1);
   assert.equal(tool.name, 'job_file');

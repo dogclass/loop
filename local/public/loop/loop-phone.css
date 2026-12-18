@@ -74,7 +74,7 @@ html.lp-narrow .lp-head {
   min-height: calc(48px + env(safe-area-inset-top, 0px));
   height: auto;
   padding: env(safe-area-inset-top, 0px) max(10px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--hairline);
   background: var(--panel);
 }
 html.lp-narrow .lp-ib.lp-menu {
@@ -530,8 +530,8 @@ html.lp-narrow .lp-conv:has(> .lp-newpad) {
   padding: 16px max(12px, env(safe-area-inset-right, 0px)) calc(20px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
 }
 html.lp-narrow .lp-newcol > .lp-hello {
-  font-size: 22px;
-  margin-bottom: 6px;
+  font-size: 26px;
+  margin-bottom: 8px;
 }
 html.lp-narrow .lp-newcol > .lp-finding {
   font-size: var(--fs-ui);
@@ -680,7 +680,9 @@ html.lp-narrow .lp-pad > .lp-col > .lp-titlerow {
   min-height: 48px;
   flex-wrap: wrap;
   gap: 6px 8px;
-  border-bottom: 1px solid var(--line);
+  /* 去盒化：多任务时顶上菜单栏已有一条细线，这一层不再画底边，靠下面的留白分开 */
+  border-bottom: 0;
+  margin-bottom: 10px;
 }
 html.lp-narrow .lp-titlerow h1 {
   max-width: 100%;
@@ -712,7 +714,7 @@ html.lp-narrow .lp-pad > .lp-col > .lp-ask {
 html.lp-narrow .lp-art {
   max-width: 100%;
   min-height: 56px;
-  padding: 12px;
+  padding: 8px 0;
 }
 html.lp-narrow .lp-decide .acts {
   display: grid;
@@ -1854,7 +1856,7 @@ html.lp-narrow .lp-slide {
   transition: border-color .16s ease, background-color .16s ease;
 }
 html.lp-narrow .lp-slide:focus-visible {
-  outline: 2px solid var(--focus);
+  outline: 1px solid var(--focus-line);
   outline-offset: 2px;
 }
 html.lp-narrow .lp-slide.lp-slide-compact {
@@ -2025,6 +2027,37 @@ html.lp-narrow #toasts {
 }
 html.lp-narrow #toasts .toast {
   max-width: none;
+}
+
+/* 自绘复选框 / 单选、开关（loop.css「复选框 / 单选」「开关」两段）在手机上放大一档：框 20px（外面整行 label 都能点），开关 42×24 */
+html.lp-narrow input:is([type="checkbox"], [type="radio"]):not(.sw > input, .lpsc-seg input) {
+  width: 20px;
+  height: 20px;
+  vertical-align: -5px;
+}
+html.lp-narrow input[type="checkbox"]:not(.sw > input, .lpsc-seg input)::before {
+  width: 12px;
+  height: 12px;
+}
+html.lp-narrow input[type="radio"]:not(.sw > input, .lpsc-seg input)::before {
+  width: 10px;
+  height: 10px;
+}
+html.lp-narrow[data-loop] .sw,
+html.lp-narrow .lpsc-sw {
+  width: 42px;
+  height: 24px;
+}
+html.lp-narrow[data-loop] .sw i::after,
+html.lp-narrow .lpsc-sw span {
+  width: 20px;
+  height: 20px;
+}
+html.lp-narrow[data-loop] .sw input:checked + i::after {
+  left: 20px;
+}
+html.lp-narrow .lpsc-sw[aria-checked="true"] span {
+  transform: translateX(18px);
 }
 
 /* 确认框里的长串（如首屏批准时的 64 位补丁指纹）不断词，会在 360px 宽屏上把对话框横向撑出滚动条 */

@@ -32,3 +32,9 @@ test('分清环境故障和代码错误', () => {
   assert.equal(envFail(null), '');
   assert.equal(envFail({ code: 0, out: 'command not found' }), '');
 });
+test('已有验收命令仍随开工须知下发', t => {
+  const repo = fixture(t, {});
+  const { build } = require('../../../remote/flow-context.js');
+  const { text } = build({ repo, stopAt: repo, prompt: '检查项目', verify: 'npm test' });
+  assert.ok(text.includes('npm test'));
+});

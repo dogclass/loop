@@ -15,8 +15,8 @@ const HANDOFF_DIR = /^(?:work(?:\/[^/]+)?|vps-console-repo)(?:\/\.agents)?$/;
 const UNITS = '.config/systemd/user';
 const UNIT = /^(?:vpsc-[\w@.-]+|freellmapi)\.(?:service|timer|socket|path|target|mount)$/;
 // tools-operations：插件操作记录和停用备份，里面有 MCP 配置原段（含 env 密钥明文）；各家 CLI 配置本来就不进备份，这个也不进
-// 闭环数据和本机盐不随自动备份离开派单机。
-const SKIP = /(?:^|\/)(?:auth\.json|\.claude[^/]*|\.codex[^/]*|\.cursor|\.grok|[^/]*\.sock)(?:\/|$)|^\.config\/vpsc\/(?:(?:backup|loopdata|tools-operations)(?:\/|$)|syncthing\/index-[^/]*(?:\/|$))/;
+// 闭环数据、本机盐和根因库原文不随自动备份离开派单机。
+const SKIP = /(?:^|\/)(?:auth\.json|\.claude[^/]*|\.codex[^/]*|\.cursor|\.grok|[^/]*\.sock)(?:\/|$)|^\.config\/vpsc\/(?:(?:backup|loopdata|flow\/rootcause|tools-operations)(?:\/|$)|syncthing\/index-[^/]*(?:\/|$))/;
 const MAGIC = Buffer.from('VPSCBK');
 const VERSION = 1, HEADER = MAGIC.length + 1 + 32 + 44 + 12;
 const NAME = /^vpsc-1-(\d{13})-([a-f0-9]{64})\.bak$/;

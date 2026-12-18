@@ -155,6 +155,23 @@ test('起点通过沿用退出码；起点失败只认新增失败和单跑锁�
     const v = await judge(b,r); assert.equal(v.code,r.code); assert.match(exam.verifyLog(v),/输出认不出失败名单，只能按退出码判/);
   }
 });
+test('没有起点名单时失败用例排在最前面，长输出截尾也看得到挂了哪几条', async () => {
+  const oks = Array.from({ length: 800 }, (_, i) => 'ok - 普通用例第 ' + i + ' 条，输出很长很长很长很长');
+  const long = receipt(tap('ok - 开头', 'not ok - 早早挂的一条', ...oks, 'not ok - 中间挂的一条', ...oks));
+  assert.ok(long.out.length > 20000);
+  for (const b of [undefined, exam.baseResult(receipt('正常', 0)), exam.baseResult(receipt('认不出的报错'))]) {
+    const v = await exam.judgeRound(b, long, []);
+    assert.equal(v.code, 1);
+    assert.ok(v.out.length <= 6000, String(v.out.length));
+    assert.match(v.out, /^这次挂的用例（共 2 条）：\n- 早早挂的一条\n- 中间挂的一条/);
+    assert.match(v.out, /输出末尾：\n[\s\S]*1\.\.1603$/);
+    assert.match(exam.retryPrompt('npm test', v), /早早挂的一条/);
+  }
+  // 通过、认不出名单时照旧只给末尾
+  const passed = receipt(tap(...oks), 0);
+  assert.equal((await exam.judgeRound(undefined, passed, [])).out, passed.out.slice(-6000));
+  assert.equal((await exam.judgeRound(undefined, receipt('普通报错'), [])).out, '普通报错');
+});
 test('起点缓存按仓库、提交、命令和锁定集合复用，六小时失效，超时可重试', async () => {
   let calls = 0, now = 10;
   const cached = exam.baseCache(() => now);

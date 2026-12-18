@@ -33,8 +33,10 @@ test('周报机制分组和不顺比例', () => {
   assert.deepEqual(m.ctx, { y: { n: 1, bad: 0 }, n: { n: 2, bad: 2 } });
   assert.ok(mechText(m).includes('预审 有 2 单不顺 50% / 没有 1 单 100%'));
 });
-test('原有 token 累加口径', () => {
-  const { addTokens } = require('../../../remote/flow-usage.js');
-  const result = addTokens({ in: 2, out: 1, cached: 3 }, { usage: { input_tokens: 5, output_tokens: 4, cached_input_tokens: 2 } });
+test('原有 token 累加口径', t => {
+  const CONF_DIR = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'exam-usage-'));
+  t.after(() => fs.rmSync(CONF_DIR, { recursive: true, force: true }));
+  const usage = require('../../../remote/flow-usage.js')({ CONF_DIR });
+  const result = usage.addTokens({ in: 2, out: 1, cached: 3 }, { usage: { input_tokens: 5, output_tokens: 4, cached_input_tokens: 2 } });
   assert.deepEqual(result, { in: 7, out: 5, cached: 5 });
 });

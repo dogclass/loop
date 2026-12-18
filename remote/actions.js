@@ -824,9 +824,9 @@ function buildActions(deps = {}) {
     },
     {
       id: 'memory', slash: 'memory', aliases: [],
-      title: '打回规则与记忆', desc: '打开「打回规则」页，并附当前规则、草稿与踩坑条数摘要', argHint: '',
+      title: '工程记忆', desc: '按仓库查看规矩、教训、验收、红线和根因，导出或导入记忆', argHint: '',
       kind: 'nav', readonly: true, scope: ['project', 'global'],
-      surfaces: { vc: null, mcp: null, ui: true }, auth: 'any', pinned: 6,
+      surfaces: { vc: null, mcp: null, ui: true }, auth: 'window', pinned: 6,
       args: { repo: { type: 'string', description: '可选仓库标识' } },
       run: async (ctx = {}, args = {}) => {
         const { drafts = [], rules = [] } = deps.getRulesList?.() || {};

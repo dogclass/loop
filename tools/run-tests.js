@@ -2,8 +2,20 @@
 // 跑全部单元测试：自己列出 remote/test、tools/test、cloud/test 下的 *.test.js 再交给 node --test。
 // 不能在 package.json 里写通配符：Windows 的命令行不展开 *.test.js，Node 18 的 --test 也不认通配符（CI windows + 18 一条都没跑）。
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+
+// Node 默认用可用核数减一。两核 VPS 会把几百个测试文件串行跑，连等子进程时也空着另一个核。
+// 只调整全量 npm test，手动并发、部署自检和 Windows 的独立策略保持原样。
+function npmTestArgs(extra, platform = process.platform, cores = os.availableParallelism?.(), version = process.versions.node) {
+  if (platform !== 'linux' || cores !== 2 || extra.some(s => /^--test-concurrency(?:=|$)/.test(s))) return extra;
+  const [major, minor] = version.split('.').map(Number);
+  const supported = major >= 21 || (major === 20 && minor >= 10) || (major === 18 && minor >= 19);
+  return supported ? ['--test-concurrency=2', ...extra] : extra;
+}
+module.exports = { npmTestArgs };
+if (require.main !== module) return;
 
 const ROOT = path.resolve(__dirname, '..');
 const files = ['remote/test', 'tools/test', 'cloud/test'].flatMap((d) => {
@@ -30,5 +42,5 @@ if (process.platform === 'win32') {
   if (w.retried.length) console.log('# ' + w.sum);
   process.exit(w.status);
 }
-const r = spawnSync(process.execPath, ['--test', ...process.argv.slice(2), ...files], { cwd: ROOT, stdio: 'inherit', env });
+const r = spawnSync(process.execPath, ['--test', ...npmTestArgs(process.argv.slice(2)), ...files], { cwd: ROOT, stdio: 'inherit', env });
 process.exit(r.status === null ? 1 : r.status);

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { EventEmitter, once } = require('node:events');
 
-function bridge(respond) {
+function bridge(respond, argv = []) {
   const file = require.resolve('../flow-mcp.js'), mod = { exports: {} }, requireLocal = require('node:module').createRequire(file);
   const requests = [];
   function request(opts, cb) {
@@ -21,7 +21,7 @@ function bridge(respond) {
   const load = name => name === 'http' ? { request } : name === 'fs' ? { readFileSync: () => 'fixture' } : requireLocal(name);
   load.main = mod;
   const stdin = new EventEmitter(), replies = new EventEmitter();
-  const proc = { stdin, stdout: { write: s => replies.emit('reply', JSON.parse(s).result) }, argv: [], env: {} };
+  const proc = { stdin, stdout: { write: s => replies.emit('reply', JSON.parse(s).result) }, argv, env: {} };
   vm.compileFunction(fs.readFileSync(file, 'utf8'), ['require','module','process'])(load, mod, proc);
   const rpc = async (method, params) => {
     const response = once(replies, 'reply');
@@ -44,6 +44,22 @@ test('主控发现只读节点工具，派单原样转发节点、项目和子�
   await mod.exports.call(2, 'dispatch', { executor:'cursor', prompt:'测试', node:'worker', project:'demo', subdir:'src', wait:false });
   const [method, route, body] = requests[1];
   assert.deepEqual([method,route,body.node,body.project,body.subdir], ['POST','/flow/jobs','worker','demo','src']);
+});
+
+test('根因库只读查询仅传搜索参数，原文不进输出存底', async () => {
+  const list = [{ symptom: '跨月'.repeat(10000) }];
+  const { mod, requests, rpc } = bridge(() => ({ list }));
+  const first = await rpc('tools/list', {});
+  const tool = (await rpc('tools/list', { cursor: first.nextCursor })).tools.find(t => t.name === 'rootcause');
+  assert.equal(tool.annotations.readOnlyHint, true);
+  assert.deepEqual(tool.inputSchema.properties.category.enum, require('../flow-verify.js').ROOT_CAUSES);
+  const args = { repo: 'node:worker/demo', q: '日期 & 跨月', category: 'logic', limit: 2 };
+  assert.deepEqual(JSON.parse(await mod.exports.call(1, 'rootcause', { ...args, action: 'forget' })), { list });
+  assert.deepEqual(requests, [['GET', '/flow/rootcause?' + new URLSearchParams(args), undefined]]);
+  const mobile = bridge(() => ({ list }), ['--feishu']);
+  assert.equal((await mobile.rpc('tools/list', {})).tools.some(t => t.name === 'rootcause'), false);
+  await assert.rejects(mobile.mod.exports.call(1, 'rootcause', args), /电脑控制台/);
+  assert.deepEqual(mobile.requests, []);
 });
 
 test('主控手记可带适用范围，列表用中文带出范围和把握；用量表的数字另给，不混进周报正文', async () => {

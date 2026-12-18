@@ -196,7 +196,7 @@ function retryPrompt(cmd, main, redResults = [], collect = false) {
   const reasons = [];
   if (main?.code) {
     if (main.base?.code && !main.fallback) reasons.push(main.out + '\n请修好这些验收问题。' + ENV_NOTE);
-    else reasons.push(fixPrompt(cmd, main.code, main.fallback ? '输出认不出失败名单，只能按退出码判' : main.out));
+    else reasons.push(fixPrompt(cmd, main.code, main.fallback && !main.out.startsWith(FAIL_HEAD) ? '输出认不出失败名单，只能按退出码判' : keepHead(main.out)));
   }
   for (const row of redResults) {
     if (row.code != null && row.code !== 0)
@@ -398,13 +398,31 @@ function newFailures(before, after) {
     return false;
   }).slice(0, 25);
 }
+// 没有起点名单可比（起点没跑、超时或认不出）时，失败名单放在最前面：只给输出末尾的话，
+// 全量测试里挂的那几条常被截掉，返工的人不知道该修哪条（第 5 批 A 单第 1 轮）。
+const FAIL_HEAD = '这次挂的用例（共 ', TAIL_MARK = '\n\n输出末尾：\n';
+function failFirst(r, current) {
+  const tail = r.out.slice(-6000);
+  if (!r.code || !current.parsed || !current.fails.length) return tail;
+  const head = [FAIL_HEAD + current.fails.length + ' 条）：', ...current.fails.slice(0, 25).map(name =>
+    '- ' + (name.length > 160 ? name.slice(0, 159) + '…' : name)
+    + (current.details.has(name) ? '\n  报错：' + current.details.get(name) : ''))].join('\n').slice(0, 3000);
+  return head + TAIL_MARK + tail.slice(-(6000 - head.length - TAIL_MARK.length));
+}
+// fixPrompt 只取最后 3000 字：带失败名单的输出先压到 3000 字以内，名单保住、末尾少给一些。
+function keepHead(out, max = 3000) {
+  const i = out.startsWith(FAIL_HEAD) ? out.indexOf(TAIL_MARK) : -1;
+  if (i < 0 || out.length <= max) return out;
+  const head = out.slice(0, Math.min(i, 1800));
+  return head + TAIL_MARK + out.slice(i + TAIL_MARK.length).slice(-(max - head.length - TAIL_MARK.length));
+}
 async function judgeRound(base, r, lock, runLocked) {
   const current = tapList(r);
   const res = { code: r.code, out: r.out.slice(-6000), at: r.at,
     ...baseFields(base),
     ...(current.skipped.length && { sandboxSkipped: current.skipped.length }) };
-  if (!base || !base.code) return res;
-  if (!base.parsed || !current.parsed) return { ...res, fallback: true };
+  if (!base || !base.code) return { ...res, out: failFirst(r, current) };
+  if (!base.parsed || !current.parsed) return { ...res, out: failFirst(r, current), fallback: true };
   res.newFails = newFailures(base.fails, current.fails);
   // 起点就挂、这次还挂着的条数。验收先行的锁定测试起点必挂，做完就过了，不该算进风险。
   if (!res.newFails.length) res.stillFail = current.fails.length;

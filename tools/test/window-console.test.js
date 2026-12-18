@@ -219,6 +219,8 @@ for (const product of [false, true]) test(product ? '3910 登录页、搭建和�
   for (const [route, b] of [
     ['/flow/backup-key', key], ['/flow/feishu-app', { action: 'feishu-app', id: 'bind' }], ['/flow/action', { action: 'approve', id: 'j1', sha256: 'a'.repeat(64) }],
     ['/flow/runs', { action: 'continue', id: 'r1' }], ['/flow/feishu-app', { action: 'feishu-app', id: 'fallback-off' }], ['/flow/auto-opt', { action: 'auto-opt', id: 'ledger:off' }],
+    ['/flow/products', { action: 'product-groups', id: 'groups', values: { 商店: ['node:worker/api'] } }],
+    ['/flow/products', { action: 'product-launch', id: 'group:商店', values: { repos: ['node:worker/api'], launched: true } }],
     ['/flow/idle-sources', { action: 'idle-sources', id: 'token', owner: 'example', token: 'synthetic_only' }],
     ['/flow/learn', { action: 'learn', id: 'all' }],
     ['/ai/account-remove', { action: 'account-remove', id: 'codex:project4', duplicateOf: 'default' }],
@@ -235,6 +237,7 @@ for (const product of [false, true]) test(product ? '3910 登录页、搭建和�
     assert.equal(forwarded.headers['x-vpsc-window'], undefined);
     assert.ok(forwarded.body.windowProof.signature);
     assert.equal(forwarded.body.id, b.id);
+    if (route === '/flow/products') assert.deepEqual(forwarded.body.values, b.values);
     if (b.action === 'account-remove') assert.equal(forwarded.body.duplicateOf, 'default');
   }
   const settings = { source: 'risk', enabled: false, dailyCap: 3 };

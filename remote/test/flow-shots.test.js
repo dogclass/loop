@@ -26,18 +26,24 @@ async function noTools() {
   assert.match(r.error, /找不到视频工具/);
 }
 function ff(...args) {
-  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { windowsHide: true });
+  const r = spawnSync('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', '-filter_threads', '1', ...args],
+    { windowsHide: true, timeout: 60000 });
   assert.equal(r.status, 0, String(r.stderr));
   return r.stdout;
 }
 const names = [1, 2, 3, 4].map(i => '第' + i + '段.mp4');
+// 只有四种固定输入。每种用 ffmpeg 真编码一次，按字节写独立副本，故意损坏某一段不会影响其他用例。
+// 成品仍逐次转码、拼接并解码验像素。
+const clips = new Map();
 function clip(file, n) {
+  if (clips.has(n)) return fs.writeFileSync(file, clips.get(n), { flag: 'wx' });
   const gray = (n * 48).toString(16).repeat(3);
-  ff('-f', 'lavfi', '-i', 'color=c=0x' + gray + ':s=128x96:r=10', '-t', '0.6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', file);
+  ff('-f', 'lavfi', '-i', 'color=c=0x' + gray + ':s=128x96:r=10', '-t', '0.6', '-c:v', 'libx264', '-threads', '1', '-pix_fmt', 'yuv420p', file);
+  clips.set(n, fs.readFileSync(file));
 }
 // 每段六帧。按实际像素辨认镜头，不能只比派单的文件名或时长。
 function order(file) {
-  const frames = ff('-i', file, '-vf', 'scale=2:2,format=gray', '-f', 'rawvideo', '-');
+  const frames = ff('-threads', '1', '-i', file, '-vf', 'scale=2:2,format=gray', '-threads', '1', '-f', 'rawvideo', '-');
   const result = [];
   for (let i = 0; i < frames.length; i += 4) {
     const n = Math.round(frames[i] / 48);
@@ -51,6 +57,20 @@ const denoise = file => ({ id: 'denoise', files: [file], opts: { picture: 'yes' 
 const concat = { id: 'concat', files: [], opts: { fade: 'no' } };
 const output = (root, id, file) => path.join(hybrid.outDir(root, id), file);
 const fixtureParent = platform => platform === 'win32' ? os.homedir() : os.tmpdir();
+
+test('同一灰度只生成一次，写坏一个镜头不会污染别的镜头和后续用例', t => {
+  if (!real) return noTools();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-clips-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const files = names.map(name => path.join(dir, name));
+  clip(files[0], 1);
+  const bytes = clips.get(1);
+  clip(files[1], 1);
+  fs.writeFileSync(files[0], '损坏');
+  clip(files[2], 1);
+  assert.strictEqual(clips.get(1), bytes);
+  for (const file of files.slice(1, 3)) assert.deepEqual(fs.readFileSync(file), bytes);
+});
 
 test('Windows 的测试项目避开受保护的 AppData，其他系统仍用临时目录', () => {
   assert.equal(fixtureParent('win32'), os.homedir());
@@ -381,7 +401,9 @@ async function damaged(t) {
   const part = await h.run(await h.take());
   assert.equal(part.status, 'ok', part.error);
   assert.equal(part.recipe.issues[0].job, ids[1]);
-  assert.deepEqual(order(output(h.root, id, '拼接-部分.mp4')), [1, 3, 4]);
+  const partial = output(h.root, id, '拼接-部分.mp4');
+  assert.deepEqual(order(partial), [1, 3, 4]);
+  const partialBytes = fs.readFileSync(partial);
   const relay = await h.take();
   assert.equal(relay.relayFor, id);
   await h.fail(relay, 'codex_quota', '达到使用上限');
@@ -396,7 +418,7 @@ async function damaged(t) {
     assert.match(row.why, /镜头 2/);
   }
   assert.deepEqual(await h.poll(), []);
-  return { ...h, ids, id, relay };
+  return { ...h, ids, id, relay, partialBytes };
 }
 async function finish(h, spec) {
   assert.equal((await h.detail(spec.id)).reconcatOf, h.id);
@@ -404,7 +426,8 @@ async function finish(h, spec) {
   const r = await h.run(spec);
   assert.equal(r.status, 'ok', r.error);
   assert.deepEqual(order(output(h.root, spec.id, '拼接.mp4')), [1, 2, 3, 4]);
-  assert.deepEqual(order(output(h.root, h.id, '拼接-部分.mp4')), [1, 3, 4]);
+  // 部分片已逐帧核对。每次重拼后再逐字节确认原片仍在且没有被覆盖。
+  assert.deepEqual(fs.readFileSync(output(h.root, h.id, '拼接-部分.mp4')), h.partialBytes);
   assert.equal((await h.detail(h.id)).concat.full, spec.id);
   assert.equal((await h.needs()).some(n => n.id === h.id), false);
   assert.equal(h.jobs().filter(j => j.relayFor === h.id).length, 1);

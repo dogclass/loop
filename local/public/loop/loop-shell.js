@@ -38,7 +38,7 @@
   const NAV = [
     { id: 'dispatch', name: '工作流', crumb: '工作流 · 派单' }, { id: 'board', name: '看板' }, { id: 'team', name: '队伍' },
     // 定时任务是回环自己的页（loop-sched.js，挂在任务页那块上，lpt）；「自动化」里只剩流程，改叫「流程」
-    { id: 'sched', name: '定时任务', lpt: true }, { id: 'auto', name: '流程' }, { id: 'rules', name: '打回规则' },
+    { id: 'sched', name: '定时任务', lpt: true }, { id: 'auto', name: '流程' }, { id: 'rules', name: '工程记忆' },
     // 技能与工具也是回环自己的页（loop-tools.js）：三家的 MCP 插件和 Skills 对照、同步、从目录 / GitHub 添加
     { id: 'tools', name: '技能与工具', lpt: true },
     { id: 'claude', name: 'AI 账号', page: true }, { id: 'settings', name: '设置', page: true },
@@ -301,7 +301,7 @@
 
     // 导航：当前页、提示数字（打回规则待过目、看板卡住）；队伍 / 流程 / 打回规则收进折叠组
     const rulesN = document.getElementById('ag-rules-n');
-    const rulesBadge = rulesN && !rulesN.hidden && rulesN.textContent.trim() ? '待过目 ' + rulesN.textContent.trim() : '';
+    const rulesBadge = !window.LoopPhone && rulesN && !rulesN.hidden && rulesN.textContent.trim() ? '待过目 ' + rulesN.textContent.trim() : '';
     const stuck = typeof BD === 'object' && BD.list && BD.list.length && typeof jvBoardSummary === 'function' ? jvBoardSummary(BD.list).stuck : 0;
     const cur = curNav();
     const FLOW_MORE = ['team', 'auto', 'rules'];
@@ -309,7 +309,7 @@
       const badge = n.id === 'rules' ? rulesBadge : n.id === 'board' && stuck ? '卡住 ' + stuck : '';
       return `<button class="lp-row" data-lp-nav="${n.id}" aria-current="${n.id === cur}">${ICON[n.id]}<span class="t">${n.name}</span>${badge ? `<span class="n">${badge}</span>` : ''}</button>`;
     };
-    const navList = NAV.filter((n) => (n.id !== 'claude' || S.features?.accounts) && (n.id !== 'tools' || (S.features?.toolsSkills !== false && window.lpTools)));
+    const navList = NAV.filter((n) => (n.id !== 'rules' || !window.LoopPhone) && (n.id !== 'claude' || S.features?.accounts) && (n.id !== 'tools' || (S.features?.toolsSkills !== false && window.lpTools)));
     const mainNav = navList.filter((n) => !FLOW_MORE.includes(n.id));
     const moreNav = navList.filter((n) => FLOW_MORE.includes(n.id));
     const moreOpen = typeof LP.flowMore === 'boolean' ? LP.flowMore : get('lp.flowMore', '') === '1';
@@ -373,6 +373,12 @@
     render();
   }
   window.lpSetApp = setApp;
+  window.lpOpenMemory = () => {
+    if (window.LoopPhone) return;
+    if (appMode() === 'code') { LPUX.appModeSet('flow'); document.documentElement.dataset.app = 'flow'; }
+    openView('rules');
+    render();
+  };
   // needs 一条对应哪一单（等批准 / 失败 / 冲突的 id 就是单号，流程等你的单号在 job）；对不上就按类型去对应页面
   function needJob(n, jobs) { return [n.job, n.id].find((x) => x && jobs.some((j) => j.id === x)) || ''; }
   const NEED_EXTRA = { 'code-approve': ['Code 等你批准', 'wait'], rules: ['规则草稿', 'wait'], board: ['看板', 'wait'], 'node-away': ['等机器上线', 'off'], 'github-cap': ['GitHub 上限', 'wait'], 'signal-cap': ['信号上限', 'wait'], 'cloud-quota': ['云端额度', 'wait'],
@@ -505,7 +511,12 @@
     if (b.dataset.lp === 'new') return newTask();
     if (b.dataset.lp === 'search') return typeof palOpen === 'function' && palOpen();
     if (b.dataset.lpJob) return openJob(b.dataset.lpJob);
-    if (b.dataset.lpView) return openView(b.dataset.lpView);
+    if (b.dataset.lpView) {
+      if (b.dataset.lpView === 'log') window.flowProducts?.select(!!b.dataset.lpProducts);
+      openView(b.dataset.lpView);
+      if (b.dataset.lpProducts) document.getElementById('fl-ledger-card')?.scrollIntoView({ block: 'start' });
+      return;
+    }
     if (b.dataset.lpProj) { if (typeof agSetProj === 'function') agSetProj(b.dataset.lpProj); return openView('dispatch'); }
     const n = NAV.find((x) => x.id === b.dataset.lpNav); if (!n) return;
     if (n.lpt) return LPT.showPage(n.id);
@@ -539,5 +550,42 @@
     if (Date.now() - LP.flowAt > 4500) loadFlow(true);
     else render();
   }, 5000);
+
+  // ---- 动效：分段按钮底下的细线游标（Code | Flow、设置外观、AI 账号用量、改动面板页签、预览 / 代码……）----
+  // 量出选中项的位置写进 --ink-x / --ink-w，loop.css 用 translateX + scaleX 平滑滑过去（不动布局属性）。
+  // 分段整块重画成新节点时按 aria-label 记住上一次的位置，先摆回旧位置再滑到新位置；第一次出现直接落位不滑。
+  const INK = { sel: '.lp-modes, .lp-seg, .lp-wstabs', at: new WeakMap(), last: new Map(), q: 0 };
+  function inkSync() {
+    INK.q = 0;
+    if (typeof document.querySelectorAll !== 'function') return;
+    try {
+      for (const g of document.querySelectorAll(INK.sel)) {
+        const on = g.querySelector('[aria-pressed="true"], [aria-selected="true"]');
+        const key = g.getAttribute('aria-label') || g.className;
+        if (!on) { g.classList.remove('lp-ink'); INK.at.delete(g); continue; }
+        if (!on.offsetWidth) continue; // 藏着（窄屏、收起）量不出来：下次显示再量
+        const inset = Math.min(10, Math.round(on.offsetWidth / 4)), x = on.offsetLeft + inset, w = Math.max(1, on.offsetWidth - inset * 2);
+        const prev = INK.at.get(g);
+        if (prev && prev.x === x && prev.w === w) continue;
+        const from = prev || INK.last.get(key);
+        const put = (p) => { g.style.setProperty('--ink-x', p.x + 'px'); g.style.setProperty('--ink-w', String(p.w)); };
+        if (!prev) {
+          g.classList.add('lp-ink', 'lp-ink-now');
+          put(from || { x, w });
+          void g.offsetWidth; // 先落在旧位置（或直接落位），再打开过渡
+          g.classList.remove('lp-ink-now');
+        }
+        put({ x, w });
+        INK.at.set(g, { x, w }); INK.last.set(key, { x, w });
+      }
+    } catch { /* 纯装饰：量不出来就不画线，选中的白底照旧 */ }
+  }
+  const inkQueue = () => { if (!INK.q && typeof requestAnimationFrame === 'function') INK.q = requestAnimationFrame(inkSync); };
+  document.addEventListener('click', (e) => { if (e.target?.closest?.(INK.sel + ', [data-lp-nav], [data-lps], [data-lpt]')) inkQueue(); });
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    new MutationObserver(inkQueue).observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['aria-pressed', 'aria-selected'] });
+  }
+  window.addEventListener?.('resize', inkQueue);
   render();
+  inkQueue();
 })();

@@ -14,6 +14,7 @@ const { advice, target, validModel } = require('./exam-advice.js');
 
 const DEFAULTS = { on: false, weekday: 0, time: '03:00' };
 const DAY = 864e5, CHECK = 30000;
+const smokeTrio = list => list.length === 3 && new Set(list.map(q => q.level)).size === 3;
 const reasonOf = e => e?.name === 'AbortError' ? '已关闭重考' : String(e?.message || '重考异常').slice(0, 240);
 function settings(input = {}) {
   const { on, weekday, time } = input;
@@ -47,6 +48,17 @@ function quotaReason(r) {
   if (!Number.isFinite(r.week)) return '查不到周剩余额度';
   if (r.week < 40) return '周剩余 ' + r.week + '%，不足 40%';
   return '';
+}
+// 只记录明确的路由标识，不保存地址、凭据或整份网关元数据。
+function observations(j) {
+  const providers = Object.entries(j.gateway?.providers || {}).filter(([, p]) => p?.requests > 0);
+  const configured = /^vpsc\/(?!group\/)([\w.-]+)\//.exec(j.model)?.[1];
+  const route = j.gateway?.route || j.route || j.gateway?.provider ||
+    (providers.length === 1 ? providers[0][0] : !providers.length && !j.gateway?.switches && configured);
+  const fields = {};
+  if (typeof route === 'string' && /^[\w.-][\w./-]{0,79}$/.test(route)) fields.route = route;
+  if (typeof j.effort === 'string' && /^[\w-]{1,32}$/.test(j.effort)) fields.effort = j.effort;
+  return fields;
 }
 function append(file, row) {
   const fd = platform.privateAppendFd(file);
@@ -108,11 +120,13 @@ function exam(opts) {
   }
   const recover = () => recovering ||= interrupted().finally(() => { recovering = null; });
   async function questions(report, signal) {
-    if (opts.questions) return opts.questions(report, signal);
+    const select = q => report.mode !== 'smoke' || q.smoke === true;
+    if (opts.questions) return (await opts.questions(report, signal)).filter(select);
     if (readJson(path.join(repo, 'package.json'))?.name !== 'vps-console') throw Error('未找到 vps-console 考卷仓库，请检查 VPSC_EXAM_REPO');
     const shipped = path.join(__dirname, '../tools/exam');
     const source = fs.existsSync(path.join(shipped, 'questions.json')) ? shipped : path.join(repo, 'tools', 'exam');
-    const list = room.questions(source), accepted = [];
+    const list = room.questions(source, select), accepted = [];
+    if (report.mode === 'smoke' && !smokeTrio(list)) throw Error('快筛须轻、中、重各标记一题');
     const cache = path.join(dir, 'screen');
     fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
     for (const q of list) {
@@ -120,6 +134,8 @@ function exam(opts) {
       try { accepted.push(await room.screen(repo, q, { cache, signal, progress: note => { report.progress = note; } })); }
       catch (e) { signal.throwIfAborted(); report.skipped[q.commit] = reasonOf(e); }
     }
+    if (report.mode === 'full' && (accepted.length < 8 || new Set(accepted.map(q => q.level)).size < 3))
+      report.reason = '改前改后各三遍验证通过的考题须至少 8 道并覆盖三档';
     return accepted;
   }
   async function catalog() {
@@ -132,7 +148,7 @@ function exam(opts) {
     const last = active?.report || state.last;
     return { ...cfg, running: Boolean(active), last: last && structuredClone(last),
       unavailable: process.platform === 'win32' ? room.CANNOT_GRADE : '',
-      advice: !active && cfg.on ? await advise.propose(list) : null, rollback: advise.rollback() };
+      ...(!active && cfg.on ? await advise.review(list) : { advice: null, alerts: [] }), rollback: advise.rollback() };
   }
   async function bill(active, book) {
     const month = monthKey(now());
@@ -252,7 +268,8 @@ function exam(opts) {
       }
       signal.throwIfAborted();
       append(path.join(dir, 'results.jsonl'), { t: now(), batch: report.id, job: j.id, executor, model,
-        commit: q.commit, level: q.level, key: q.key, ...score, cost, ms: Math.max(0, (j.endedAt || now()) - (j.startedAt || start)) });
+        commit: q.commit, level: q.level, key: q.key, ...score, ...observations(j), cost,
+        ms: Math.max(0, (j.endedAt || now()) - (j.startedAt || start)) });
       report.graded++;
     } finally {
       try { if (j) await opts.cleanup?.(j); } finally { await arena.dispose(); }
@@ -262,7 +279,9 @@ function exam(opts) {
     if (!await canGrade()) { report.reason = room.CANNOT_GRADE; return; }
     const list = await questions(report, signal);
     report.questions = list.length;
-    if (!list.length) { report.reason = '没有通过改前改后各三遍验证的考题'; return; }
+    if (report.mode === 'smoke' && !smokeTrio(list))
+      report.reason = '快筛须轻、中、重各一题通过改前改后各三遍验证';
+    if (report.reason || !list.length) { report.reason ||= '没有通过改前改后各三遍验证的考题'; return; }
     const entries = preloaded || await catalog();
     state.catalog = entries;
     state.index = { ...state.index, ...indexOf(entries, readRates()) };
@@ -292,10 +311,13 @@ function exam(opts) {
       delete state.pending;
     }
   }
-  function start(reason = '手动重考', preloaded) {
+  function start(options = {}, preloaded) {
     if (!policy().on) throw Error('请先打开重考');
     if (active) throw Error('已有一批正在重考');
-    const report = { id: randomUUID(), reason: '', trigger: reason, started: now(), spent: 0, dispatched: 0, graded: 0, skipped: {} };
+    const { mode = 'full' } = options;
+    if (mode !== 'full' && mode !== 'smoke') throw Error('不支持的重考模式');
+    const trigger = typeof options === 'string' ? options : mode === 'smoke' ? '手动快筛（3 题）' : '手动重考';
+    const report = { id: randomUUID(), reason: '', trigger, mode, started: now(), spent: 0, dispatched: 0, graded: 0, skipped: {} };
     const controller = new AbortController();
     const task = active = { controller, report };
     task.done = recover().then(() => run(report, controller.signal, preloaded)).catch(e => { report.reason = reasonOf(e); }).finally(() => {
@@ -341,7 +363,7 @@ function exam(opts) {
       configure(values);
       if (opening) await tick(); // 首次保存即建立基准，下一次轮询就能发现降价。
     }
-    else if (id === 'run') start();
+    else if (id === 'run') start({ mode: values?.mode });
     else {
       if (active) throw Error('请等这批重考结束再处理建议');
       const fresh = id === 'agree' ? await catalog() : state.catalog || [];

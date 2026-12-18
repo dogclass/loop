@@ -403,7 +403,16 @@ function flSetExec(sel, cur) {
   if ([...sel.options].some((o) => o.value === cur && !o.disabled)) sel.value = cur;
   else if (sel.selectedOptions[0]?.disabled) sel.value = [...sel.options].find((o) => !o.disabled)?.value || '';
 }
+function flLockTarget() {
+  if (FL.mode !== 'write' || $('#fl-tag')?.value || $('#fl-target')?.selectedOptions?.[0]?.disabled) return;
+  const [node, project] = ($('#fl-target')?.value || '').split('/');
+  return node ? { node, project } : { cwd: $('#fl-cwd').value.trim() };
+}
+function flLocks(refresh = false) {
+  globalThis.flowMemory?.showLocks($('#fl-locks'), flLockTarget(), refresh);
+}
 function renderFlowExec() {
+  flLocks();
   const sel = $('#fl-exec'); const cur = sel.value || store.get('flExec', 'codex');
   const remote = selectedNode();
   flLoadPayg();
@@ -551,6 +560,7 @@ function flEfforts() {
 }
 function flSetMode(v) {
   FL.mode = v; store.set('flMode', v);
+  flLocks();
   $$('#fl-mode button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
   $('#fl-verify').closest('label').hidden = v !== 'write';
   flVSug();
@@ -1088,6 +1098,7 @@ function flDetailHtml(id) {
     ${jvTraceHtml(d, esc)}
     <details class="jv-more" data-k="ans"${!v.text && !live ? ' open' : ''}><summary>执行者回复</summary><pre class="fl-pre ans">${esc(d.answer || (live ? '（还在做…）' : '（没有回复）'))}</pre></details>
     ${d.verify && vr ? `<details class="jv-more" data-k="vout"${vr.code !== 0 ? ' open' : ''}><summary>验收输出 <code>${esc(d.verify)}</code></summary><pre class="fl-pre">${esc(vr.out)}</pre></details>` : ''}
+    ${vr?.code && d.similar?.length ? jvRootCauses(d.similar, esc) : ''}
     <details class="jv-more" data-k="prompt"><summary>任务说明</summary><pre class="fl-pre">${esc(d.prompt)}</pre></details>`;
 }
 
@@ -1275,8 +1286,13 @@ Object.assign(ACTS, {
   'fl-send': async () => {
     const body = flFormBody(); if (!body) return;
     const exec = $('#fl-exec').value, prompt = $('#fl-prompt').value, wait = $('#fl-wait-for').value;
-    const target = $('#fl-target').value, open = FL.open;
+    const target = $('#fl-target').value, open = FL.open, tag = $('#fl-tag')?.value, dir = $('#fl-cwd').value;
+    const locks = globalThis.flowMemory?.pickLocks($('#fl-locks'), flLockTarget());
+    if (locks) Object.assign(body, locks.fields);
+    let verify = $('#fl-verify').value;
     const same = () => $('#fl-prompt').value === prompt && $('#fl-wait-for').value === wait
+      && (body.mode !== 'write' || $('#fl-verify').value === verify)
+      && $('#fl-cwd').value === dir && $('#fl-tag')?.value === tag && (!locks || locks.same())
       && $('#fl-exec').value === exec && $('#fl-target').value === target && !$('#fl-target').selectedOptions?.[0]?.disabled
       && $('#fl-model').value === body.model && $('#fl-effort').value === body.effort && FL.mode === body.mode;
     if (!same() || !exec || $('#fl-exec').selectedOptions?.[0]?.disabled || (flProvOf(exec) && !body.model.startsWith(flProvOf(exec) + '/'))) {
@@ -1291,11 +1307,13 @@ Object.assign(ACTS, {
     if (FL.mode === 'write' && !String(body.verify || '').trim() && FL.st?.verifyFirst !== false) {
       const cmd = await flAskVerify(body.node || body.nodeTag ? '' : cwd, Boolean(body.node || body.nodeTag));
       if (cmd === null) return;
-      if (cmd) { body.verify = cmd; $('#fl-verify').value = cmd; }
+      if (cmd && same()) { body.verify = cmd; $('#fl-verify').value = verify = cmd; }
     }
     const j = await flDispatch(body, same);
     if (!j) return;
-    if (same()) {
+    const follow = same();
+    locks?.sent();
+    if (follow) {
       FL.resendOf = ''; FL.formTaint = null;
       if (cwd) store.set('flCwd', cwd);
       store.set('flExec', exec);
@@ -1394,6 +1412,10 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'fl-model') flEfforts();
   if (e.target.id === 'fl-cwd' && FL.st) { const v = FL.st.verify[e.target.value.trim()]; $('#fl-verify').value = v || ''; flVSug(); }
   if (e.target.id === 'fl-verify') flVSug();
+  if (e.target.id === 'fl-tag' || e.target.id === 'fl-cwd') flLocks();
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'fl-cwd') globalThis.flowMemory?.showLocks($('#fl-locks'), null);
 });
 document.addEventListener('input', (e) => { if (e.target.id === 'fl-verify') flVSug(); }); // 边打边更新「没填验收」提醒（flVSug 自带防抖）
 
@@ -2720,7 +2742,7 @@ const AG_SUGS = [
   ['建定时任务', '建一个每天早上 9 点的定时任务：在这个目录跑一遍测试，不过就告诉我。'],
 ];
 function agView(v) {
-  if (S.st?.control === 'local' && v === 'chat') v = 'board';
+  if (S.st?.control === 'local' && v === 'chat' || v === 'rules' && (globalThis.LoopPhone || !flPhoneCan('GET', '/flow/memory'))) v = 'board';
   if (!AG_VIEWS.has(v)) v = 'chat';
   store.set('agView', v);
   $$('#page-flow .ag-view').forEach((el) => el.classList.toggle('on', el.dataset.v === v));
@@ -2728,8 +2750,12 @@ function agView(v) {
   agRenderChats();
   if (v === 'board') boardPage();
   if (v === 'team' && typeof teamPage === 'function') teamPage();
-  if (v === 'log') loadLedger();
+  if (v === 'log') {
+    if (globalThis.flowProducts?.active()) globalThis.flowProducts.load();
+    else loadLedger();
+  }
   if (v === 'rules' && typeof rulesPage === 'function') rulesPage();
+  if (v === 'dispatch') flLocks(true);
   if (v === 'dispatch' && typeof rtWires === 'function') { rtWires(); rtArcs(); } // 藏着时量不出位置，切过来再画
 }
 document.addEventListener('click', (e) => { const b = e.target.closest('#page-flow [data-agv]'); if (b) agView(b.dataset.agv); });

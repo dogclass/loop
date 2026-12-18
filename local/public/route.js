@@ -290,6 +290,8 @@ ACTS['fl-send'] = async (b) => {
   if (!cwd) { toast('先填目录', 'err'); return; }
   rtFix();
   let steps = rtAll();
+  const locks = globalThis.flowMemory?.pickLocks($('#fl-locks'), { cwd });
+  if (locks?.fields.lock) Object.assign(steps[0].job, locks.fields);
   // 和派单按钮一样：有写单没带验收、这个目录也没存过就问一次；选了命令就填进这些写单（拷一份改，不动线路本身）
   const saved = (FL.st && FL.st.verify && FL.st.verify[cwd]) || '';
   const bare = (s) => s.type === 'job' && s.job && s.job.mode === 'write' && !String(s.job.verify ?? saved).trim();
@@ -299,8 +301,10 @@ ACTS['fl-send'] = async (b) => {
     if (cmd) steps = steps.map((s) => bare(s) ? { ...s, job: { ...s.job, verify: cmd } } : s);
   }
   try {
+    if (locks && (!locks.same() || cwd !== $('#fl-cwd').value.trim())) return toast('请核对线路目录和测试锁后再派单。', 'err');
     b.disabled = true;
     const r = await vps('/flow/runs', { method: 'POST', body: { action: 'start', name: steps.filter((s) => s.type !== 'commit' && s.type !== 'confirm').map(rtStepName).join(' → ').slice(0, 40), cwd, prompt, ...flFormSource(), maxLoops: 2, steps } });
+    locks?.sent();
     toast(`已按线路派出：${r.name}`, 'ok');
     store.set('flCwd', cwd);
     await Promise.all([loadFlow(), rtLoadRuns()]);

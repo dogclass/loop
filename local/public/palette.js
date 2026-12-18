@@ -25,7 +25,7 @@ function palActions() {
     A('需要你处理', 'AI 工作流', scrollTo('#fl-needs')),
     A('定时任务', 'AI 工作流', scrollTo('#fl-sch')),
     A('流程', 'AI 工作流', scrollTo('#pp-card')),
-    A('打回规则', 'AI 工作流 · 反复打回归纳的规矩，逐条同意', () => ACTS['rl-go']()),
+    !globalThis.LoopPhone && A('工程记忆', 'AI 工作流 · 打回规则、教训、验收、红线与根因', () => ACTS['rl-go']()),
     A('操作记录', 'AI 工作流 · 谁批准了什么', scrollTo('#fl-aud')),
     A('每周用量', 'AI 工作流', scrollTo('#fl-use')),
     S.features?.term && A('进入工作台', 'CloudCLI', () => go('wb')),

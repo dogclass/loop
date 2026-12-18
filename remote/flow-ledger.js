@@ -5,6 +5,7 @@ const path = require('path');
 const { logLines } = require('./jsonfile.js');
 const { category } = require('./flow-size.js');
 const { modelRows } = require('./flow-month.js');
+const { repoKey } = require('./flow-repo.js');
 const { bj, ymd } = require('./time.js');
 
 const DAY = 864e5;
@@ -78,7 +79,7 @@ function segmentFields(j) {
 function jobRow(j, account, cost, at) {
   const result = j.cascadeNext || j.supersededBy ? 'continued' : j.reverted ? 'rejected' : RESULT[j.status];
   const upgrades = j.cascade?.upgrades ?? j.ledgerBase?.cascadeUpgrades;
-  const r = { kind: 'job', id: label(j.id), ...(j.exam && { exam: true }), entry: entries.includes(j.entry) ? j.entry : entryOf(j), executor: label(j.executor),
+  const r = { kind: 'job', id: label(j.id), repo: repoKey(j), ...(j.exam && { exam: true }), entry: entries.includes(j.entry) ? j.entry : entryOf(j), executor: label(j.executor),
     account: label(account), model: label(j.model), ...segmentFields(j), level: label(j.pick?.level || j.level), cls: jobClass(j),
     mode: j.mode === 'write' ? 'write' : 'read', createdAt: j.createdAt || j.startedAt || at, endedAt: j.endedAt || at,
     ...(j.verifyBaseMs != null && { verifyBaseMs: j.verifyBaseMs }),
@@ -401,6 +402,16 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     }, false, true);
     return found;
   }
-  return { job, jobRecord, chat, text, rework, struggle, strongerResend, hint, report, history, members };
+  // 产品季报和周报沿 parent 找整条返工链。和 report 一样取每单最后一行（包括撤销），父单可能在上个季度。
+  async function jobRows() {
+    const jobs = new Map();
+    const damaged = await readRows(now(), 0, r => {
+      if (r?.kind !== 'job' || !r.id) return;
+      const { id, repo, parent, accepted } = r;
+      jobs.set(id, { id, repo, parent, accepted: accepted && { root: accepted.root, at: accepted.at } });
+    });
+    return { jobs, damaged };
+  }
+  return { job, jobRecord, jobRows, chat, text, rework, struggle, strongerResend, hint, report, history, members };
 };
-Object.assign(module.exports, { OPTIONS, optionState, entryOf, evaluate, label, summary, jobClass, segmentFields });
+Object.assign(module.exports, { OPTIONS, optionState, entryOf, evaluate, label, summary, jobClass, jobRow, segmentFields });

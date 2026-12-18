@@ -12,6 +12,7 @@ const cloudAccount = require('../cloud-account.js');
 const board = require('../board.js');
 
 async function bootCloud(t) {
+  await require('./fixtures/loopback.js').loopbackFetch(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-client-'));
   let h = null;
   // 不复用连接：全量测试满负载时，空闲长连接被服务端关掉的那一刻再用会报 fetch failed（12-11 全量跑挂过一次）
@@ -259,11 +260,13 @@ test('修复验证（4b）：合进代码 → 报云端等发版 → 发版后�
   assert.equal((await get()).status, 'done');
 
   // 1.1 又出现：重开原单
+  const stillAt = c.clock.t;
   await send({ title: '下单失败', fingerprint: 'order', release: '1.1' });
   await pull();
   let tk = await get();
   assert.equal(await count(), 1);
   assert.deepEqual([tk.status, tk.signal.watch.state], ['triage', 'still']);
+  assert.equal(tk.signal.watch.endAt, stillAt);
   assert.ok(tk.labels.includes('修复未生效'));
   assert.ok(tk.comments.some((x) => /修复没生效：1\.1 上线后又出现了（第 1 轮修复），重开这张单/.test(x.text)));
 
@@ -277,10 +280,13 @@ test('修复验证（4b）：合进代码 → 报云端等发版 → 发版后�
   w = (await get()).signal.watch;
   assert.equal(w.state, 'watching');
   assert.equal((await call('ticket', { action: 'signal-live', id: 'BD-1' }))[0], 400, '已经在盯守了不能再点');
-  c.clock.t = w.until; c.cloud.tick();
+  // 盯守期限、云端确认消失、窗口拉取是三个不同时间。
+  const goneAt = w.until + 60000;
+  c.clock.t = goneAt; c.cloud.tick();
   await pull();
   tk = await get();
   assert.deepEqual([tk.status, tk.signal.watch.state], ['done', 'gone']);
+  assert.equal(tk.signal.watch.endAt, goneAt);
   assert.match(await lastText(), /修复验证通过：上线后 [\d.]+ 天没再出现/);
   assert.match(await lastText(), /自动关单/);
   await pull();
