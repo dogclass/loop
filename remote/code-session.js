@@ -22,6 +22,11 @@ const proto = require('./node-proto.js');
 const { safeSlot } = proto;
 const codeView = require('./code-view.js');
 const codeBase = require('./code-base.js'); // N1：非 Git 文件夹开聊前自动认子项目 + 存底
+const writeGate = require('./code-write-gate.js'); // 存底不卡对话 B：先开聊，第一次写之前才等存底
+const { readJson: readJsonFile, writeJson: writeJsonFile } = require('./jsonfile.js');
+const snapStore = require('./snap-store.js'); // 存底不卡对话 F：外置存底（会话记在 s.store）
+const snapBig = require('./snap-big.js'); // 存底不卡对话 J3 / J4：大文件硬链接兜底、按文件记原样
+const snapIdle = require('./snap-idle.js'); // 存底不卡对话 D：预存、空闲刷新（后台队列，全局同时最多 1 个）
 const codeFork = require('./code-fork.js');
 const picker = require('./flow-chat-pick.js');
 const flowSolo = require('./flow-solo.js');
@@ -391,7 +396,11 @@ module.exports = function codeSession({
   platformName = process.platform,
   gitBin = 'git',
   autoBase = false, // N1：非 Git 文件夹开聊前自动认子项目 + 存底。回环版 agent.js 打开；默认关，测试里的临时目录不会被 git init
-  ensureBase = null, // 测试注入：代替真正的自动存底（local/node-work.js ensureRepo / node-hybrid）
+  ensureBase = null, // 测试注入：代替真正的自动存底（local/node-work.js ensureRepo / node-hybrid）；收 (dir, { signal, onProgress })
+  gateGraceMs = null, // 写闸门：存底 + 轮前快照在这么久内做完就照原样等它；超了且执行者能拦写就先开跑（默认要存底 1 秒、已有仓库 3 秒）
+  gateTimeoutMs = 10 * 60 * 1000, // 写闸门上限：到点还没存好，这一轮按「不能一键恢复」放行
+  snapIdleMs = snapIdle.IDLE_MS, // 一轮结束后这么久没有新的轮次，就在后台刷新外置存底的索引（D）
+  snapStoreRoot = '', // 外置存底放哪（测试 / 手验指定；空 = 文件夹同盘的 .loop-store，见 snap-store.js）
   killTree = platform.killTree,
   processStartId = null,
   killTreeVerified = null,
@@ -417,6 +426,7 @@ module.exports = function codeSession({
   const redact = redactExact ? text => redactStyle(redactExact(text)) : redactStyle;
   const SESSIONS_DIR = path.join(CONF_DIR, 'flow', 'code-sessions');
   const USAGE_FILE = path.join(CONF_DIR, 'flow', 'usage.jsonl');
+  const GATE_WAIT_FILE = path.join(CONF_DIR, 'flow', 'gate-waits.jsonl'); // 每轮 AI 第一次写时闸门让它等了多久（tools/gate-waits.js 汇总）
   const readNodesList = getNodes || (() => (nodes?.list ? nodes.list() : []));
   const getProcessStartId = processStartId || ((pid) => (platformName === process.platform ? platform.processStartId(pid) : String(now())));
   const runKillTreeVerified = killTreeVerified || ((pid, startId, opts) => {
@@ -516,8 +526,12 @@ module.exports = function codeSession({
     clearInterval(stageTimer);
     for (const start of startups.values()) start.controller.abort();
     const procs = [];
+    for (const job of baseJobs.values()) job.ctrl.abort(Error('回环已关闭'));
+    idleStore.close();
+    bgQueue.close();
     for (const [, run] of [...runs.entries()]) {
       run.stopped = true;
+      run.gate?.abort('回环已关闭');
       if (beforeLocalSpawn(run)) run.abortStartup();
       if (run.remote) {
         run.stopRequested = true;
@@ -705,7 +719,7 @@ module.exports = function codeSession({
       }
       corruptFiles.delete(s.id);
       if (droppedTurnNums.length && !isNodeSession(s) && s.isGit && s.cwd) {
-        void codeView.cleanupTurnRefs(s.cwd, s.id, droppedTurnNums, { bin: gitBin }).catch(() => { /* 老轮次快照引用可能已清理 */ });
+        void codeView.cleanupTurnRefs(s.cwd, s.id, droppedTurnNums, { ...gitOf(s) }).catch(() => { /* 老轮次快照引用可能已清理 */ });
       }
       return s;
     });
@@ -794,7 +808,8 @@ module.exports = function codeSession({
       sessionEvents.delete(s.id);
       removeSessionImages(s.id);
       if (!isNodeSession(s)) {
-        void codeView.cleanupSessionRefs(s.cwd, s.id, { bin: gitBin }).catch(() => { /* 目录可能不存在 */ });
+        void codeView.cleanupSessionRefs(s.cwd, s.id, { ...gitOf(s) }).catch(() => { /* 目录可能不存在 */ });
+        releaseStore(s);
       } else if (s.baseCommit && nodeFlag(s, 'codeSnapshot')) {
         void nodeAct(s, 'refs-clean', {}, { where: { ...nodeWhere(s), forkId: undefined } }).catch(() => { /* 节点不在线就留着，不影响 */ });
       }
@@ -1446,6 +1461,11 @@ module.exports = function codeSession({
       ...(s.nodeTerm && { nodeTerm: { opened: Boolean(s.nodeTerm.opened), cmd: s.nodeTerm.cmd || '', at: s.nodeTerm.at || 0 } }),
       ...(s.pendingRewind && { pendingRewind: publicPendingRewind(s.pendingRewind) }),
       ...(s.forkOf && { forkOf: { id: s.forkOf.id, title: s.forkOf.title || '', turn: s.forkOf.turn, copy: Boolean(s.forkOf.commit), ...(s.forkOf.broughtAt && { broughtAt: s.forkOf.broughtAt }), ...(s.forkOf.cwd && { origin: s.forkOf.cwd }) } }),
+      // 存底不卡对话 C：这一轮还在存底时带进度（state/phase/done/total/startedAt/waiting）；文件夹设了不存底带 folderNoSnap
+      ...(!done && run?.gate?.pending && { snapProgress: run.gate.view() }),
+      ...(!isNode && s.cwd && folderNoSnap(s.cwd) && { folderNoSnap: true }),
+      // 存底不卡对话 G：会话信息里写存底在哪（外置 / 文件夹里的 .git）；还没定下来的不带
+      ...(snapStore.isExt(s.store) ? { snapWhere: 'ext' } : s.store?.kind === 'folder' ? { snapWhere: 'folder' } : {}),
       createdAt: s.createdAt,
       upd: s.upd,
     };
@@ -1496,12 +1516,16 @@ module.exports = function codeSession({
         changedFiles: t.changedFiles || [],
         stamp: t.stamp || null,
         plan: t.plan || null,
-        canRevert: Boolean((isNode ? nodeSnapReady(s) : s.isGit) && t.startCommit && t.endCommit),
+        // 整体存底没赶上、但改的文件都按文件记了原样（J4）：靠单文件备份也能撤销这一轮
+        canRevert: Boolean(((isNode ? nodeSnapReady(s) : s.isGit) && t.startCommit && t.endCommit) || (!isNode && t.fileBackups && t.bigDir && !t.noSnap && t.endedAt)),
         ...(t.endedAt && (!isNode || nodeFlag(s, 'codeSnapshot')) && { fork: forkHow(s, t), forkCopy: forkHasCopy(s, t) }),
         ...(t.contextLost && { contextLost: true }),
         ...(t.disconnectReason && { disconnectReason: t.disconnectReason }),
         ...(t.outputs && { outputs: t.outputs }), // N2 ④-4 视频文件夹这一轮的成品（输出/<会话-第几轮>/）
         ...(t.mediaChanged && { mediaChanged: t.mediaChanged }),
+        ...(t.mediaLost && { mediaLost: t.mediaLost }), // 被就地改写、恢复不了的原片（J3）
+        ...(t.noSnap && { noSnap: t.noSnap }), // 这一轮不能一键恢复：{ reason, text }
+        ...(!t.endedAt && runs.get(s.id)?.turn === t && runs.get(s.id)?.gate?.pending && { snapPending: true }),
       })),
       msgs,
       totalMsgs: s.msgs.length,
@@ -2000,10 +2024,13 @@ module.exports = function codeSession({
           .catch(() => { /* 引用复制不上：撤销按钮会置灰，不影响对话 */ });
       } else {
         const dest = codeFork.forkDir(FORKS_DIR, nid);
-        const wt = await codeFork.addWorktree({ cwd: s.cwd, commit: t.endCommit, dest, bin: gitBin });
+        // 外置存底也一样：worktree 登记在存底仓库里，副本目录照旧（带 .git 文件），新会话按副本里的 .git 用
+        const wt = await codeFork.addWorktree({ cwd: s.cwd, commit: t.endCommit, dest, ...gitOf(s) });
         ns.cwd = wt.cwd;
-        Object.assign(ns.forkOf, { commit: t.endCommit, cwd: origin, root: wt.root });
-        await codeFork.copyRefs({ cwd: s.cwd, from: s.id, to: nid, turns: keptTurns.map((x) => x.n), bin: gitBin })
+        const ost = originStore(s);
+        Object.assign(ns.forkOf, { commit: t.endCommit, cwd: origin, root: wt.root, ...(snapStore.isExt(ost) && { store: snapStore.brief(ost) }) });
+        delete ns.store;
+        await codeFork.copyRefs({ cwd: s.cwd, from: s.id, to: nid, turns: keptTurns.map((x) => x.n), ...gitOf(s) })
           .catch(() => { /* 同上 */ });
       }
       files = 'copy';
@@ -2050,7 +2077,7 @@ module.exports = function codeSession({
       try {
         const r = isNodeSession(s)
           ? await nodeAct(s, 'bring-back', { commit: s.forkOf.commit, dryRun }, { timeoutMs: 120000 })
-          : await codeFork.bringBack({ forkCwd: s.cwd, baseCommit: s.forkOf.commit, cwd: s.forkOf.cwd, dryRun, bin: gitBin });
+          : await codeFork.bringBack({ forkCwd: s.cwd, baseCommit: s.forkOf.commit, cwd: s.forkOf.cwd, dryRun, ...originGit(s) });
         const files = (r.files || []).slice(0, 200).map((f) => ({ path: f.path, add: f.add, del: f.del, ...(f.bin && { bin: true }) }));
         if (r.ok && !dryRun && !r.empty) {
           s.forkOf.broughtAt = now();
@@ -2068,7 +2095,7 @@ module.exports = function codeSession({
     if (isNodeSession(s)) {
       if (s.forkId && nodeFlag(s, 'codeSnapshot')) await nodeAct(s, 'worktree-remove', {}).catch(() => { /* 节点不在线就留着 */ });
     } else if (s.forkOf?.root) {
-      await codeFork.removeWorktree({ cwd: s.forkOf.cwd, dest: s.forkOf.root, bin: gitBin }).catch(() => { /* 原目录不在了也没关系 */ });
+      await codeFork.removeWorktree({ cwd: s.forkOf.cwd, dest: s.forkOf.root, ...originGit(s) }).catch(() => { /* 原目录不在了也没关系 */ });
     }
   }
 
@@ -2119,6 +2146,7 @@ module.exports = function codeSession({
         allowFreshOnMissing: false,
         run,
         startupSignal: run.startup.controller.signal,
+        gate: gateForDriver(s, run, turn),
         onPid(pid) {
           if (s.activity?.state === 'starting') setActivity(s, 'thinking', '思考中');
           s.runPid = pid;
@@ -2200,13 +2228,22 @@ module.exports = function codeSession({
       for (const [, w] of [...questionWaiters.entries()]) {
         if (w.sessionId === s.id) w.resolve({ cancelled: true, answers: {} });
       }
+      // 写闸门收尾：轮前快照快拍完了就等它；存底还在跑就不等，留给下一轮接着用（这一轮没写过文件就不提）
+      const gate = run.gate;
+      if (gate?.pending && !run.stopped) {
+        if (gate.phase === 'snapshot') await gate.settled;
+        else if (!gate.calls) gate.skip('这一轮没改文件', 'idle');
+        else gate.fail('这一轮结束时存底还没完成', 'unfinished');
+      }
+      if (gate) gateSettledAfterStart(s, run, turn);
+      const snapOk = !gate || (gate.state === 'open' && !turn.noSnap);
       let changedFromSnapshot = false;
-      if (!run.stoppedDuringStart && s.isGit && dirExists(s.cwd)) {
+      if (!run.stoppedDuringStart && snapOk && s.isGit && dirExists(s.cwd)) {
         try {
           const endSnap = await codeView.takeSnapshot(s.cwd, s.id, `t${turn.n}-end`, {
             parentCommit: turn.startCommit || s.baseCommit,
             message: `turn ${turn.n} end`,
-            bin: gitBin,
+            ...gitOf(s),
           });
           noteGitWarning(s, endSnap?.gitWarning);
           if (endSnap?.commit) {
@@ -2216,7 +2253,7 @@ module.exports = function codeSession({
               turn.changedFiles = [];
               changedFromSnapshot = true;
             } else if (turn.startCommit) {
-              const diff = await codeView.diffBetween(s.cwd, turn.startCommit, turn.endCommit, { bin: gitBin, redact }).catch(() => null);
+              const diff = await codeView.diffBetween(s.cwd, turn.startCommit, turn.endCommit, { ...gitOf(s), redact }).catch(() => null);
               if (diff) {
                 turn.changedFiles = diff.fileList;
                 changedFromSnapshot = true;
@@ -2320,6 +2357,8 @@ module.exports = function codeSession({
       const willDequeue = Boolean(
         s.queue?.length && (run.forceDequeue || run.steer || (!run.stopped && !s.queueHold))
       );
+      // 存底不卡对话 D：这一轮结束、会话空下来，过一会儿在后台把外置存底的索引刷到最新（下一轮的轮前快照只处理之后变了的文件）
+      if (!willDequeue && !closed) idleStore.schedule(s.store);
       if (!willDequeue && dMeta.protocol === 'claude-stream' && turn.status === 'completed' && s.sid && !run.stopped && !closed) {
         const expectedSid = s.sid;
         void driver.fetchClaudeContextBreakdown({
@@ -2466,6 +2505,14 @@ module.exports = function codeSession({
       if (body.snap.base && !s.baseCommit) s.baseCommit = body.snap.base;
       if (body.snap.start) turn.startCommit = body.snap.start;
       if (body.snap.end) turn.endCommit = body.snap.end;
+      // 写闸门那一轮没拍成轮前快照：这一轮不能一键恢复（跟本机会话同一套说法）；钩子没生效过就以后都先拍再开跑
+      if (body.snap.noHook && !s.gateNoHook) s.gateNoHook = true;
+      if (body.snap.noSnap && !turn.noSnap) {
+        const text = NOSNAP_TEXT[body.snap.noSnap] || body.snap.noSnapText || '存底没成功';
+        turn.noSnap = { reason: body.snap.noSnap, text: redact(String(text)).slice(0, 300) };
+        delete turn.startCommit;
+        pushMsg(s, 'sys', `这一轮的改动不能一键恢复：${turn.noSnap.text}`, { turnN: turn.n });
+      }
     }
     if (body.model) s.model = body.model;
     if (body.contextLost) turn.contextLost = true;
@@ -2869,7 +2916,8 @@ module.exports = function codeSession({
       await driver.ensurePermProbed(executor);
       const modes = driver.permModesFor(executor);
       ok = (m) => Boolean(modes[m]?.supported);
-      if ((perm === 'auto' || perm === 'auto-edit') && !await codeView.isGitRepo(pickDir(b.cwd), { bin: gitBin })) {
+      // 外置存底（F）的文件夹里没有 .git，但存过底、改动撤得回，照样能自动
+      if ((perm === 'auto' || perm === 'auto-edit') && !await codeView.isGitRepo(pickDir(b.cwd), { bin: gitBin }) && !snapStore.find(pickDir(b.cwd), snapStoreOpts)) {
         perm = 'ask'; permNote = '不是 git 仓库，改动撤不回，这次按「问我」跑';
       }
     }
@@ -2948,18 +2996,20 @@ module.exports = function codeSession({
     const origCwd = s?.forkOf?.cwd || s?.solo?.origin?.realCwdPath || '';
     if (!forkRoot) return { ok: true, removed: false };
     try {
-      await codeFork.removeWorktree({ cwd: origCwd || s.cwd, dest: forkRoot, bin: gitBin });
+      const ost = soloOriginStore(s, origCwd);
+      await codeFork.removeWorktree({ cwd: origCwd || s.cwd, dest: forkRoot, ...gitOf({ store: ost }) });
       if (fs.existsSync(forkRoot)) throw new Error('副本目录删除后仍然存在');
       if (sessions.get(s.id) === s && !s.running && !runs.has(s.id)) {
         if (origCwd && dirExists(origCwd)) {
           s.cwd = origCwd;
+          if (ost) s.store = ost; // 回到原目录：外置存底的文件夹按它的存底用
           if (s.sid) {
             s.sid = '';
             if (Array.isArray(s.msgs) && s.msgs.length > 0) s.rewindCarry = true;
           }
         }
         delete s.forkOf;
-        await saveSessionAsync(s, ['cwd', 'forkOf', 'sid', 'rewindCarry', 'upd'], { requireLive: s }).catch(() => { /* 副本已删，写盘失败不影响终态 */ });
+        await saveSessionAsync(s, ['cwd', 'store', 'forkOf', 'sid', 'rewindCarry', 'upd'], { requireLive: s }).catch(() => { /* 副本已删，写盘失败不影响终态 */ });
       }
       return { ok: true, removed: true };
     } catch (err) {
@@ -2991,7 +3041,10 @@ module.exports = function codeSession({
       bringingSessions.delete(id);
     },
     dropCopy: dropSoloCopy,
-    isGitRepo: (cwd) => codeView.isGitRepo(pickDir(cwd), { bin: gitBin }),
+    // 外置存底的文件夹（建好了存底）也算仓库：单跳的快照、副本都走它的存底
+    isGitRepo: async (cwd) => { const d = pickDir(cwd); return await codeView.isGitRepo(d, { bin: gitBin }) || Boolean(extStoreAt(d)); },
+    // flow-solo 核对原目录用：外置存底的文件夹给出它的 Git 环境（只给 Git，不进执行者环境）
+    storeEnv: (dir) => { const st = extStoreAt(dir); return st ? gitOf({ store: st }).env : undefined; },
     hasActiveInDir,
     onDelete: (fn) => {
       if (typeof fn !== 'function') return () => {};
@@ -3010,61 +3063,437 @@ module.exports = function codeSession({
   };
 
   // ---------------------------------------------------------------- 核心收发流程
-  async function takeBaseSnapshotStrict(cwd, id) {
+  // 存底不卡对话 F：会话用哪个存底记在 s.store（{ kind: 'folder' } 或外置 { kind: 'ext', id, gitDir, workTree }），
+  // 定下后不随文件夹变化而改。所有对存底的 Git 操作都带上它：外置存底走 GIT_DIR / GIT_WORK_TREE（只给 Git，不进执行者环境）
+  const snapStoreOpts = { dataDir: CONF_DIR, storeRoot: snapStoreRoot || undefined };
+  // 存底不卡对话 D：后台存底（预存、空闲刷新、整理）共用一条队，全局同时最多 1 个（USB 机械盘经不起几个任务一起读）
+  const bgQueue = snapIdle.createQueue({ max: 1 });
+  const storeBusy = (store) => [...runs.keys()].some((id) => sameStore(sessions.get(id)?.store, store));
+  const idleStore = snapIdle.createIdleRefresher({
+    queue: bgQueue, delayMs: snapIdleMs, busy: storeBusy, bin: gitBin,
+    log: (what, store, r) => { if (what === 'refresh-failed') console.error('[code] 空闲刷新存底失败', store?.id, r?.message); },
+  });
+  function gitOf(s, extra) {
+    // 要用这个外置存底了：正在跑的空闲刷新中止（只写临时索引，不留痕），没到点的往后推
+    if (snapStore.isExt(s?.store)) idleStore.touch(s.store);
+    const env = snapStore.isExt(s?.store) ? snapStore.gitOpts(s.store).env : undefined;
+    return { bin: gitBin, ...(env && { env }), ...extra };
+  }
+  // 分叉 / 单跳的独立副本带 .git 文件（按文件夹里的 .git 用），原目录的存底记在 forkOf.store（外置存底才有）。
+  // 原目录那一侧的 Git（带回、删副本、清引用）用它；没有独立副本就是会话自己的存底
+  const originStore = (s) => (s?.forkOf?.root ? s.forkOf.store : s?.store);
+  const originGit = (s) => gitOf({ store: originStore(s) });
+  // 文件夹自己没有 .git、有建好的外置存底：单跳认它（只查不建）
+  function extStoreAt(dir) {
+    if (!dir) return null;
+    const st = snapStore.find(dir, snapStoreOpts);
+    return st && !fs.existsSync(path.join(st.workTree, '.git')) ? snapStore.brief(st) : null;
+  }
+  // 单跳会话原目录的存底：记下的优先；老记录（副本已删、只剩 solo.origin）按原目录现查
+  const soloOriginStore = (s, origDir) => (s?.forkOf?.root ? (snapStore.isExt(s.forkOf.store) ? s.forkOf.store : null) : extStoreAt(origDir));
+  const sameStore =(a, b) => snapStore.isExt(a) && snapStore.isExt(b) && a.gitDir.toLowerCase() === b.gitDir.toLowerCase();
+  // 会话删了：没有别的会话再用这个外置存底，就停掉它的 fsmonitor 守护进程（E；它占着文件夹的目录句柄）
+  function releaseStore(s) {
+    if (!snapStore.isExt(s?.store)) return;
+    for (const o of sessions.values()) if (o?.id !== s.id && sameStore(o.store, s.store)) return;
+    void snapStore.stopDaemon(s.store, { bin: gitBin }).catch(() => { /* 本来就没在跑 */ });
+  }
+  async function takeBaseSnapshotStrict(cwd, id, store) {
     try {
-      const snap = await codeView.takeSnapshot(cwd, id, 'base', { message: 'session base', bin: gitBin });
+      const snap = await codeView.takeSnapshot(cwd, id, 'base', { message: 'session base', ...gitOf({ store }) });
       return { isGit: Boolean(snap?.isGit), commit: snap?.commit || null, gitWarning: snap?.gitWarning };
     } catch (err) {
       throw fault(err?.status || 500, '创建 Git 快照失败：' + (err?.message || '未知错误'));
     }
   }
 
-  // N2 ④-4 视频文件夹（混合存底）里的 Code 会话也走派单的规矩：每轮开跑前原片由系统设为只读（不只靠提示），
-  // 成品写到 输出/<会话号-第几轮>/；跑完解开、记下产出，原片被动过就在会话里说。锁的记录放在单独的 code-video/ 下，
-  // 回环中途退出时下次启动解开（和节点的 hybrid-locks 分开，互不误解）。只在回环版（autoBase）打开。
+  // N2 ④-4 视频文件夹（混合存底）里的 Code 会话：成品写到 输出/<会话号-第几轮>/，跑完记下产出。
+  // 存底不卡对话 J3：原片不再加只读锁（剪辑软件、游戏编辑器这些用户自己的程序也被挡），改成每轮开跑前在存底旁边建硬链接、
+  // 跑完比对：删掉 / 改名覆盖的能恢复，就地改写的报「不能恢复」。只读锁只留给派单（node-work / node-hybrid.protect）。
+  // 旧版本留下的锁（code-video/）启动时照旧解开。只在回环版（autoBase）打开。
   const VIDEO_LOCKS = path.join(CONF_DIR, 'code-video');
   if (autoBase) {
     try { require('../local/node-hybrid.js').recover(VIDEO_LOCKS); } catch (e) { console.error('[code] 解开上次没解的原片只读失败', e?.message); }
   }
+  // 这个会话的文件夹是不是视频文件夹（混合存底）：外置存底看 meta.hybrid（F2），文件夹里的旧存底看 .git/loop-hybrid
+  function videoStoreOf(s) {
+    if (!s?.cwd) return null;
+    if (snapStore.isExt(s.store)) {
+      return snapStore.readMeta(s.store)?.hybrid ? { gitDir: s.store.gitDir, bigDir: snapBig.dirFor(s.store.gitDir, true) } : null;
+    }
+    const dot = path.join(s.cwd, '.git');
+    return fs.existsSync(path.join(dot, require('../local/node-hybrid.js').MARK)) ? { gitDir: dot, bigDir: snapBig.dirFor(dot, false) } : null;
+  }
+  // 单文件备份 / 大文件记录放哪（同盘）：会话已有的存底旁边；首次存底还没建好时，按外置存底将要放的位置（J4）
+  async function bigDirFor(s) {
+    if (snapStore.isExt(s.store)) return snapBig.dirFor(s.store.gitDir, true);
+    const dot = path.join(s.cwd, '.git');
+    if (fs.existsSync(path.join(dot, 'HEAD'))) return snapBig.dirFor(dot, false);
+    const store = await snapStore.resolve(s.cwd, snapStoreOpts).catch(() => null);
+    return snapStore.isExt(store) ? snapBig.dirFor(store.gitDir, true) : '';
+  }
   async function videoTurn(s, turnN) {
     if (!autoBase || !s.cwd) return null;
     const hybrid = require('../local/node-hybrid.js');
-    if (!fs.existsSync(path.join(s.cwd, '.git', hybrid.MARK))) return null; // 只认回环建过混合存底的视频文件夹
+    const vs = videoStoreOf(s);
+    if (!vs) return null; // 只认回环建过混合存底的视频文件夹
     const id = `${String(s.id).replace(/^cs/, '').slice(0, 8)}-${turnN}`;
     const out = hybrid.outDir(s.cwd, id);
     await fs.promises.mkdir(out, { recursive: true });
-    const big = await hybrid.bigFiles(s.cwd);
-    let guard;
-    try { guard = await hybrid.protect({ dir: VIDEO_LOCKS, root: s.cwd, big, id: 'code-' + id }); } catch (e) {
+    // 原片 = 已写进 exclude 的 + 这一轮新出现的（新的补进 exclude）；不再每轮全量遍历（存底不卡对话 A）
+    let guard, big;
+    try {
+      big = await hybrid.refreshBig(s.cwd, { git: (dir, args) => codeView.makeGit(dir, gitOf(s))(args), gitDir: vs.gitDir });
+      guard = await snapBig.watch({ dir: vs.bigDir, root: s.cwd, files: big, session: s.id, turn: turnN, alive: (sid) => sid === s.id || fs.existsSync(sessionFile(sid)) });
+    } catch (e) {
       await fs.promises.rmdir(out).catch(() => { /* 不是空的就留着 */ });
-      throw Error('原片设不成只读，这一轮没开跑：' + e.message);
+      throw Error('记不下原片的样子，这一轮没开跑：' + e.message);
     }
+    if (!guard.linked && snapStore.isExt(s.store)) snapStore.note(s.store, { bigLinks: false, bigWhy: guard.why });
     const prev = [...s.turns].reverse().find((t) => t.n < turnN && t.outputs?.files?.length);
-    const note = `\n\n---\n（视频文件夹）音视频原片是只读的（改写、删除、改名都会失败），加特效、降噪、剪辑一律读原片、写新文件。` +
+    const note = `\n\n---\n（视频文件夹）音视频原片不进存底：删掉或改名覆盖的原片能恢复，直接在原文件上改写的恢复不了。加特效、降噪、剪辑一律读原片、写新文件，别直接改原片。` +
       `\n这一轮的输出文件写到：${out}（已建好；别写到别处）。` +
       (prev ? `\n上一轮的输出在：${path.join(s.cwd, ...prev.outputs.dir.split('/'))}` : '');
-    return { id, out, guard, note, count: big.length };
+    return { id, out, guard, note, count: big.length, bigDir: vs.bigDir };
   }
   async function finishVideoTurn(s, turn, video) {
     const changed = video.guard.release();
+    const rep = video.guard.report || { restorable: [], lost: changed };
+    if (video.bigDir) turn.bigDir = video.bigDir;
     const files = await require('../local/node-hybrid.js').outputs(video.out);
     if (files.length) turn.outputs = { dir: `${require('../local/node-hybrid.js').OUT_DIR}/${video.id}`, files };
     else await fs.promises.rmdir(video.out).catch(() => { /* 不是空的就留着 */ });
     if (files.length) pushMsg(s, 'sys', `这一轮的成品在 输出/${video.id}/：${files.slice(0, 5).map((f) => f.path).join('、')}${files.length > 5 ? ` 等 ${files.length} 个` : ''}`, { turnN: turn.n });
-    if (changed.length) {
-      turn.mediaChanged = changed;
-      pushMsg(s, 'sys', `注意：这一轮之后有 ${changed.length} 个原片和开始时不一样（${changed.slice(0, 3).join('、')}）。原片设了只读，可能是别的程序改的，请核对。`, { err: true, turnN: turn.n });
+    const few = (list) => list.slice(0, 3).join('、') + (list.length > 3 ? ` 等 ${list.length} 个` : '');
+    if (changed.length) turn.mediaChanged = changed;
+    if (rep.lost.length) {
+      turn.mediaLost = rep.lost;
+      pushMsg(s, 'sys', `注意：这一轮有 ${rep.lost.length} 个原片被直接改写了（${few(rep.lost)}），恢复不了，请核对。`, { err: true, turnN: turn.n });
+    }
+    if (rep.restorable.length) {
+      pushMsg(s, 'sys', `这一轮有 ${rep.restorable.length} 个原片被删掉或替换了（${few(rep.restorable)}），撤销这一轮能恢复。`, { turnN: turn.n });
     }
     await saveSessionAsync(s);
   }
 
+  // ---------------------------------------------------------------- 写闸门（存底不卡对话 B / C）
+  // 每一轮一个闸门：存底（还没有的话）+ 轮前快照在后台做，做完才开闸。开闸前读的操作照常放行，写的停在原地等；
+  // 执行者拦不住写（Codex / 反重力「自动」、旧版 Claude、钩子没生效过的会话）就退回先存底再开跑。
+  const DEFER_BASE = '\u0000defer-base';
+  const baseJobs = new Map(); // 文件夹 -> 正在跑的存底：同一个文件夹同时只跑一份，后开的轮接着等这一份
+  const NOSNAP_FILE = path.join(CONF_DIR, 'flow', 'code-nosnap.json');
+  let noSnapDirs = null; // 「这个文件夹不存底」（已定第 6 条），按文件夹记，可随时撤回
+  function folderNoSnap(cwd) {
+    if (!noSnapDirs) noSnapDirs = new Set((readJsonFile(NOSNAP_FILE, {})?.dirs || []).filter((x) => typeof x === 'string'));
+    return Boolean(cwd) && noSnapDirs.has(dirKeyOf(cwd));
+  }
+  async function setFolderNoSnap(cwd, on) {
+    folderNoSnap(cwd);
+    const next = new Set(noSnapDirs);
+    if (on) next.add(dirKeyOf(cwd)); else next.delete(dirKeyOf(cwd));
+    await fsp.mkdir(path.dirname(NOSNAP_FILE), { recursive: true });
+    if (!writeJsonFile(NOSNAP_FILE, { dirs: [...next].slice(-500) })) throw fault(500, '没能保存「这个文件夹不存底」');
+    noSnapDirs = next;
+  }
+
+  // 这个会话的文件夹还要不要存底：开聊时认过要存底（baseWanted），文件夹里还没有回环的仓库
+  function needsBase(s) {
+    // 存底途中 .git 已经建出来了：还在跑的那份没完，照样算「要存底」，接着等它
+    // 已经认了外置存底（F）的会话：文件夹里本来就没有 .git，不能拿它判断「还没存底」
+    return Boolean(autoBase && s.baseWanted && s.cwd && (baseJobs.has(dirKeyOf(s.cwd)) || (!snapStore.isExt(s.store) && !fs.existsSync(path.join(s.cwd, '.git')))));
+  }
+
+  // 同一个文件夹的存底只跑一份。progress 广播给所有在等的闸门；所有闸门都中止了才真的停下（后台的 Git 由 signal 杀掉）
+  function joinBase(dir, onProgress) {
+    const key = dirKeyOf(dir);
+    let job = baseJobs.get(key);
+    if (!job) {
+      const ctrl = new AbortController();
+      const listeners = new Set();
+      job = { ctrl, users: 0, listeners, last: null };
+      const report = (p) => {
+        if (!p || typeof p !== 'object') return;
+        job.last = { phase: String(p.phase || 'store'), done: Number(p.done) || 0, total: Number(p.total) || 0 };
+        for (const fn of listeners) { try { fn(job.last); } catch { /* 单个闸门出错不影响别的 */ } }
+      };
+      job.promise = Promise.resolve().then(() => (ensureBase
+        ? ensureBase(dir, { signal: ctrl.signal, onProgress: report })
+        : codeBase.ensureLocal(dir, CONF_DIR, ctrl.signal, { onProgress: report, ext: true, ...snapStoreOpts })));
+      job.promise.catch(() => { /* 各个闸门自己处理 */ }).finally(() => { if (baseJobs.get(key) === job) baseJobs.delete(key); });
+      baseJobs.set(key, job);
+    }
+    job.users++;
+    if (onProgress) { job.listeners.add(onProgress); if (job.last) onProgress(job.last); }
+    let left = false;
+    return {
+      promise: job.promise,
+      leave(abort = false) {
+        if (left) return;
+        left = true;
+        job.users--;
+        if (onProgress) job.listeners.delete(onProgress);
+        if (abort && job.users <= 0) job.ctrl.abort(Error('本轮已停止，存底中止'));
+      },
+    };
+  }
+
+  const BASE_OK_NOTE = '第一次在这个文件夹里干活：先存了一份底（只在这台电脑上），之后每轮改动不满意都能恢复原样';
+  const BASE_OK_HYBRID = '第一次在这个文件夹里干活：脚本、字幕这些小文件先存了一份底（音视频原片太大不存底），之后每轮改动不满意都能恢复原样。原片删掉或替换了能恢复，直接在原文件上改写的恢复不了，别让 AI 直接改原片，输出另存新文件';
+  const NOSNAP_TEXT = {
+    skipped: '这一轮先不存底',
+    folder: '这个文件夹设了「不存底」',
+    hook: '这台电脑的 Claude 设置关掉了钩子，改文件前等不了存底',
+  };
+
+  // 这一轮不能一键恢复：记下原因（turn.noSnap），会话里说一句。同一轮只记一次
+  function markNoSnap(s, run, turn, code, reason) {
+    if (!turn || turn.noSnap) return;
+    const text = NOSNAP_TEXT[code] || reason || '存底没成功';
+    turn.noSnap = { reason: code, text: redact(String(text)).slice(0, 300) };
+    pushMsg(s, 'sys', `这一轮的改动不能一键恢复：${turn.noSnap.text}`, { turnN: turn.n });
+    void queueTurnSave(s, run, ['msgs', 'n', 'turns', 'upd']);
+  }
+
+  // 闸门状态 / 进度推给页面（节流）；AI 卡在闸门上时活动显示「等存底完成才能改文件」
+  function gateChanged(s, run, g, why) {
+    if (why === 'first') writeGate.recordWait(GATE_WAIT_FILE, g, { exec: s.executor || '', where: 'control' });
+    if (runs.get(s.id) !== run) return;
+    if (why === 'wait' && g.pending && run.turn) {
+      setActivity(s, 'waiting_snap', '等存底完成才能改文件', g.total ? `已存 ${g.done} / 共 ${g.total}` : '');
+    } else if ((why === 'release' || why === 'state') && s.activity?.state === 'waiting_snap' && !(g.pending && g.waiting)) {
+      setActivity(s, 'thinking', '思考中');
+    }
+    if (why === 'progress' && g.pending && g.waiting && s.activity?.state === 'waiting_snap') {
+      s.activity.detail = g.total ? `已存 ${g.done} / 共 ${g.total}` : '';
+    }
+    // 还没开跑（先存底再开跑的那条路）：进度写进启动阶段的字
+    if (why === 'progress' && run.gateStep && g.total && (g.phase === 'scan' || g.phase === 'store')) {
+      run.gateStep(`给文件夹存底：已存 ${g.done} / 共 ${g.total}`);
+    }
+    const at = now();
+    if (why === 'progress' && at - (run.gateEmitAt || 0) < 300) return;
+    run.gateEmitAt = at;
+    emitEvent(s, 'snap-progress', { turnN: run.turn?.n || run.gateTurnN, snap: g.view() });
+  }
+
+  /**
+   * 开一轮的写闸门：后台跑「存底（base 不为空时）+ 轮前快照」。做完把结果交给 applyTurnSnap（轮已记下就直接补上）。
+   * 闸门的信号跟着发送的启动信号走：开跑前点停止，后台的 Git 一起中止。
+   */
+  function startTurnSnap(s, run, turnN, { base, signal, step }) {
+    const g = writeGate.createGate({ timeoutMs: gateTimeoutMs, now, onChange: (gg, why) => gateChanged(s, run, gg, why) });
+    run.gate = g;
+    run.gateTurnN = turnN;
+    run.gateStep = step; // 开跑前把进度写进启动阶段；开跑后置空
+    if (snapStore.isExt(s.store)) idleStore.touch(s.store, { cancel: true }); // 新的一轮开始：没到点的空闲刷新取消、在跑的中止
+    const onStart = () => g.abort('本轮已停止');
+    if (signal?.aborted) onStart(); else signal?.addEventListener('abort', onStart, { once: true });
+    if (folderNoSnap(s.cwd)) {
+      g.skip(NOSNAP_TEXT.folder, 'folder');
+      return g;
+    }
+    g.job = (async () => {
+      let joined = null;
+      try {
+        if (base) {
+          g.progress({ phase: 'scan', done: 0, total: 0 });
+          run.gateStep?.('给文件夹存底');
+          joined = joinBase(base, (p) => g.progress(p));
+          let r;
+          g.building = true; // 首次存底还没完成：看得到路径的写按文件记原样后直接放行（J4）
+          try {
+            r = await waitStartup(joined.promise, g.signal);
+          } catch (e) {
+            g.building = false;
+            // 本轮停了且后面没有接着发的：存底也停（别的轮还在等这一份就不停）
+            if (g.signal.aborted) { joined.leave(closed || (g.state === 'aborted' && !run.steer && !run.forceDequeue)); return; }
+            joined.leave();
+            g.baseError = true;
+            g.fail(codeBase.whyNot(e));
+            return;
+          }
+          g.building = false;
+          joined.leave();
+          // 存底在后台建成了外置存底（F）：从这一刻起会话认它，下面的轮前快照和以后的审阅 / 恢复都走它
+          if (snapStore.isExt(r?.store) && !fs.existsSync(path.join(s.cwd, '.git'))) {
+            s.store = r.store;
+            void queueTurnSave(s, run, ['store', 'upd']);
+          }
+          g.baseNote = r?.existing ? '' : r?.hybrid ? BASE_OK_HYBRID : BASE_OK_NOTE;
+          g.hybrid = Boolean(r?.hybrid);
+          if (!g.pending) return; // 跳过 / 轮已结束：存底留着给下一轮，这一轮不再拍轮前快照
+        }
+        g.progress({ phase: 'snapshot', done: 0, total: 0 });
+        // 视频文件夹第一次存完底：这一轮已经开跑的话，开闸前把原片设成只读（提示补不进这一轮的话里，下一轮起照常带）
+        if (g.hybrid && run.videoChecked && !run.video) {
+          const v = await videoTurn(s, turnN);
+          if (v && (!g.pending || runs.get(s.id) !== run)) v.guard.release(); else run.video = v;
+        }
+        const snap = await codeView.takeSnapshot(s.cwd, s.id, `t${turnN}-start`, {
+          withBase: !s.baseCommit,
+          parentCommit: s.turns.filter((t) => t.n < turnN).at(-1)?.endCommit || s.baseCommit,
+          message: `turn ${turnN} start`,
+          ...gitOf(s), signal: g.signal, step: (label) => run.gateStep?.(label),
+        });
+        if (!g.pending) return;
+        g.result = snap || {};
+        applyTurnSnap(s, run);
+        g.open();
+      } catch (e) {
+        if (g.signal.aborted) return;
+        g.snapError = e;
+        g.fail('拍轮前快照失败：' + (e?.message || '未知错误'));
+      }
+    })();
+    return g;
+  }
+
+  // 轮前快照拍好了且这一轮已记下：补上 turn.startCommit、s.baseCommit 并存盘。真补上了返回 true（已补过 / 还没拍好返回 false）
+  function applyTurnSnap(s, run) {
+    const g = run.gate, turn = run.turn;
+    if (!g?.result || !turn || g.applied) return false;
+    g.applied = true;
+    const snap = g.result;
+    if (snap.baseCommit) s.baseCommit = snap.baseCommit;
+    s.isGit = Boolean(snap.isGit);
+    if (!turn.noSnap) { // 钩子没拦住、AI 已经先写了：这个起点不可信，不挂上去
+      turn.startCommit = snap.commit || null;
+      run.startTree = snap.tree;
+    }
+    noteGitWarning(s, snap.gitWarning);
+    if (run.starting === false) void queueTurnSave(s, run, ['turns', 'isGit', 'baseCommit', 'msgs', 'n', 'gitWarningShown', 'upd']);
+    return true;
+  }
+
+  // 已开跑的轮里闸门有了结果：失败 / 跳过 / 超时记 noSnap，第一次存好底说一句
+  function gateSettledAfterStart(s, run, turn) {
+    const g = run.gate;
+    if (!g || runs.get(s.id) !== run) return;
+    // 只有真改了东西才存盘：存盘会刷新 upd，没写过文件就结束的轮（idle）白存一次，刚结束就撤销 / 分叉会被误报「会话已有新内容」
+    let dirty = false;
+    if ((g.baseNote || g.baseError) && s.baseWanted !== false) { s.baseWanted = false; dirty = true; } // 存过一次（成功或没法存）就不再每轮重试
+    if (g.baseNote && !g.baseNoted) { g.baseNoted = true; pushMsg(s, 'sys', g.baseNote, { turnN: turn.n }); dirty = true; }
+    if (g.state === 'open') { if (applyTurnSnap(s, run)) dirty = true; }
+    else if (g.code === 'idle' || g.state === 'aborted') { /* 没写过文件 / 停了：不提 */ }
+    else if (g.baseError && !turn.noSnap) {
+      // 存底失败：沿用原来那句「没能自动存底」，不再另说一遍
+      turn.noSnap = { reason: 'failed', text: redact(g.reason).slice(0, 300) };
+      pushMsg(s, 'sys', '这个文件夹没能自动存底，这次的改动不能一键恢复：' + g.reason, { turnN: turn.n });
+      dirty = true;
+    } else if (g.state === 'failed' || g.state === 'skipped') { markNoSnap(s, run, turn, g.code, g.reason); dirty = true; }
+    if (dirty) void queueTurnSave(s, run, ['msgs', 'n', 'turns', 'baseWanted', 'upd']);
+  }
+
+  // 闸门看得到路径的写（J3 / J4）：视频文件夹里改大文件，先完整复制一份；首次存底还没完成时，要改的文件先复制一份（按文件记原样）。
+  // 返回 { go }：go 为真 = 每个文件都记好了原样，不用再等整体存底。文件夹外面的、.git 里的、说不清的一律不记，照常等闸门。
+  const MAX_GUARD_PATHS = 50;
+  const sizeText = (n) => (n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + ' GB' : Math.max(1, Math.round(n / 1024 ** 2)) + ' MB');
+  async function guardPaths(s, run, turn, paths) {
+    const g = run.gate;
+    const building = Boolean(g?.pending && g.building);
+    const video = videoStoreOf(s);
+    if ((!building && !video) || !s.cwd) return null;
+    if (paths.length > MAX_GUARD_PATHS) return { go: false };
+    const hybrid = require('../local/node-hybrid.js');
+    const items = [];
+    for (const p of paths) {
+      const abs = path.resolve(s.cwd, p);
+      const rel = path.relative(s.cwd, abs);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return { go: false };
+      const parts = rel.split(path.sep);
+      if (['.git', snapStore.DIR_NAME, '.loop-building'].includes(parts[0])) return { go: false };
+      items.push({ abs, rel: parts.join('/') });
+    }
+    const dir = turn.bigDir || await bigDirFor(s);
+    if (!dir) return { go: false };
+    let all = true;
+    for (const { abs, rel } of items) {
+      if (video && rel.startsWith(hybrid.OUT_DIR + '/')) continue; // 这一轮自己的输出文件夹：本来就是新文件
+      let st = null;
+      try { st = await fsp.lstat(abs); } catch { /* 原来没有：记「原来没有」 */ }
+      if (st && !st.isFile()) { all = false; continue; }
+      const big = Boolean(st && video && hybrid.isMedia(path.basename(abs), st.size));
+      if (!building && !big) continue; // 存底已好的小文件：整体存底管
+      if (big) setActivity(s, 'waiting_snap', `正在备份 ${sizeText(st.size)} 的 ${path.basename(abs)}`, '改之前先完整复制一份，改坏了能恢复');
+      try {
+        await snapBig.backupFile({ dir, root: s.cwd, rel, session: s.id, turn: turn.n, big });
+      } catch (e) {
+        all = false;
+        console.error('[code] 备份要改的文件失败', rel, e?.message);
+      } finally {
+        if (big && s.activity?.state === 'waiting_snap' && !g?.waiting) setActivity(s, 'thinking', '思考中');
+      }
+    }
+    const fresh = turn.bigDir !== dir || (building && all && !turn.fileBackups);
+    turn.bigDir = dir;
+    if (building && all) turn.fileBackups = true; // 这一轮有按文件记的原样：整体存底没赶上也能靠它恢复
+    if (fresh) void queueTurnSave(s, run, ['turns', 'upd']);
+    return { go: building && all };
+  }
+
+  // 撤销一轮 / 一个文件：先用整体存底（Git），再用这一轮的单文件备份和大文件硬链接（J3 / J4）。
+  // 整体存底缺这一轮（存底没赶上、文件夹还不是仓库）而备份能恢复的，只用备份；有冲突照旧报错，什么都不改。
+  async function revertWithBackups(s, turnN, gitRevert, only = '') {
+    const t = (s.turns || []).find((x) => x.n === Number(turnN));
+    const dir = t ? (t.bigDir || (videoStoreOf(s)?.bigDir || '')) : '';
+    if (!dir || !snapBig.hasTurn({ dir, session: s.id, turn: t.n })) return gitRevert();
+    let res = null, gitErr = null;
+    try { res = await gitRevert(); } catch (e) {
+      if (e?.conflicts || ![400, 404, 409].includes(e?.status)) throw e;
+      gitErr = e;
+    }
+    const later = new Set();
+    for (const x of s.turns) {
+      if (x.n <= t.n) continue;
+      for (const f of x.changedFiles || []) { if (f?.path) later.add(f.path); if (f?.from) later.add(f.from); }
+    }
+    const rel = only ? String(only).replace(/\\/g, '/').replace(/^\.\//, '') : '';
+    const r = await snapBig.restore({ dir, root: s.cwd, session: s.id, turn: t.n, only: rel, keep: later });
+    if (gitErr && !r.restored.length && !r.lost.length) throw gitErr;
+    const few = (list) => list.slice(0, 5).join('、') + (list.length > 5 ? ` 等 ${list.length} 个` : '');
+    return {
+      ...(res || { ok: true, turn: t.n, files: [] }),
+      ...(r.restored.length && { fromBackup: r.restored }),
+      ...(r.skipped.length && { backupSkipped: r.skipped }),
+      ...(r.lost.length && { cannotRestore: r.lost, warning: `有 ${r.lost.length} 个原片被直接改写了，恢复不了：${few(r.lost)}` }),
+    };
+  }
+
+  // 给驱动用的闸门接口（Claude 钩子 / Codex、反重力批准处理函数里等它）
+  function gateForDriver(s, run, turn) {
+    const g = run.gate;
+    if (!g) return null;
+    return {
+      get pending() { return g.pending; },
+      // 视频文件夹：闸门开了也要看每次改文件的路径（改大文件之前先完整复制一份，J3）
+      get watchPaths() { return Boolean(videoStoreOf(s)); },
+      // paths：这次要写的文件（看得到路径的改动才有）。大文件先复制；首次存底没完成时按文件记原样后直接放行（J4）
+      async wait(info = {}) {
+        const paths = Array.isArray(info?.paths) ? info.paths.filter((p) => typeof p === 'string' && p) : [];
+        if (paths.length && turn) {
+          const t0 = now();
+          const r = await guardPaths(s, run, turn, paths).catch((e) => { console.error('[code] 按文件记原样失败', e?.message); return null; });
+          if (r?.go && g.pending) { g.noteFirst(now() - t0, 'backup'); return { go: true, state: g.state, backup: true }; }
+        }
+        return g.wait();
+      },
+      // Claude 钩子没生效：开闸前就写了的，这一轮不能一键恢复；这个会话以后都先存底再开跑
+      hookMissed(toolName, { beforeOpen = true } = {}) {
+        if (!s.gateNoHook) { s.gateNoHook = true; void queueTurnSave(s, run, ['gateNoHook', 'upd']); }
+        if (beforeOpen) markNoSnap(s, run, turn, 'hook');
+      },
+    };
+  }
+
   // 本机会话开聊前：大文件夹按第一句话认子项目，非 Git 文件夹自动存底（失败不拦，只记一句说明），再打基准快照
-  async function prepareBase(cwd, id, text, { deferBase, step, signal } = {}) {
+  async function prepareBase(cwd, id, text, opts = {}) {
+    const { deferBase, step, signal } = opts;
     // 发送时直接建的会话，等选好账号再和轮前快照一起拍。单独建会话仍在创建时存底。
-    const snapshot = (dir) => deferBase ? {} : takeBaseSnapshotStrict(dir, id);
+    const snapshot = (dir, store) => deferBase ? {} : takeBaseSnapshotStrict(dir, id, store);
+    const FOLDER = { kind: 'folder' };
     // .git 目录或 worktree 指针已经在这里，不用先起一次 Git 判断是否初始化。
     // 是否能拍快照仍由 takeSnapshot 实际检查；子目录照常探测上级仓库。
-    if (!autoBase || fs.existsSync(path.join(cwd, '.git'))) return { cwd, notes: [], snap: await snapshot(cwd) };
+    if (!autoBase || fs.existsSync(path.join(cwd, '.git'))) return { cwd, notes: [], snap: await snapshot(cwd), store: FOLDER };
     let projects = [];
     try { projects = nodes?.describe?.(getCfg().defaultNode || 'local-pc')?.projects || []; } catch { /* 没有节点信息就不认路 */ }
     const prep = await codeBase.prepare({
@@ -3072,15 +3501,110 @@ module.exports = function codeSession({
       isGit: async (dir) => {
         step?.('检查仓库');
         const ctx = await codeView.resolveGitRoot(dir, { bin: gitBin, signal, snapshot: true });
-        // 上级仓库被 Git 拒绝时也跳过自动初始化，避免在它里面再建一个仓库。
-        return ctx.isGit || Boolean(ctx.gitWarning);
+        // 上级仓库被 Git 拒绝时也跳过自动初始化，避免在它里面再建一个仓库。外置存底早就建好的也算「已存底」
+        return ctx.isGit || Boolean(ctx.gitWarning) || Boolean(snapStore.find(dir, snapStoreOpts));
       },
-      ensure: (dir) => { step?.('给文件夹存底'); return ensureBase ? ensureBase(dir) : codeBase.ensureLocal(dir, CONF_DIR, signal); },
-      scan: (dir) => { step?.('查找子项目'); return codeBase.scanLocal(dir); },
+      ensure: (dir) => {
+        // 发送时直接建的会话：存底交给这一轮的写闸门在后台做（sendInner 从 opts.baseDir 接走），这里不等（存底不卡对话 B1）
+        if (deferBase) { opts.baseDir = dir; return Promise.reject(Error(DEFER_BASE)); }
+        // 单独建会话 / 换文件夹：存底交给后台预存，建会话不等；第一轮的写闸门接着等这一份（存底不卡对话 D）
+        opts.baseDir = dir;
+        void prestore(dir, { direct: true }).catch(() => { /* 预存起不来：第一轮的闸门里照样存 */ });
+        return Promise.reject(Error(DEFER_BASE));
+      },
+      scan: (dir, scanSignal) => { step?.('查找子项目'); return codeBase.scanLocal(dir, scanSignal); },
+      signal,
     });
     signal?.throwIfAborted();
-    const snap = await snapshot(prep.cwd);
-    return { ...prep, snap };
+    let store = snapStore.isExt(prep.store) ? prep.store : FOLDER;
+    if (!snapStore.isExt(store) && !fs.existsSync(path.join(prep.cwd, '.git'))) {
+      const found = snapStore.find(prep.cwd, snapStoreOpts);
+      if (found) { store = snapStore.brief(found); snapStore.touch(found); }
+    }
+    const snap = await snapshot(prep.cwd, store);
+    return { ...prep, notes: prep.notes.filter((n) => !String(n).endsWith(DEFER_BASE)), snap, store };
+  }
+
+  // ---------------------------------------------------------------- 预存（存底不卡对话 D）
+  // Code 页选好文件夹（POST /flow/code/session { action: 'prestore', cwd }）、单独建会话、换文件夹时就在后台存底，和用户打字同时进行。
+  // 走后台队列（全局同时最多 1 个，Git 降优先级）；存底本身是 joinBase 那一份：开聊时还在存，这一轮的闸门接着等它。
+  // 换了文件夹，别的文件夹还在排 / 在跑的预存让位（有轮在等的那份不停；分批存底下次从断点接着存）。
+  const prestores = new Map(); // 文件夹 -> { state, phase, done, total, reason, at }
+  const PRESTORE_BUSY = ['queued', 'scanning', 'storing'];
+  function setPrestore(key, dir, patch) {
+    const next = { ...(prestores.get(key) || {}), ...patch, at: now() };
+    prestores.delete(key);
+    prestores.set(key, next);
+    if (prestores.size > 50) prestores.delete(prestores.keys().next().value);
+    try { emitter.emit('prestore', { dir, ...next }); } catch { /* 外部监听出错不影响预存 */ }
+    return next;
+  }
+  function prestoreView(dir) {
+    const key = dirKeyOf(dir);
+    const st = prestores.get(key);
+    const job = baseJobs.get(key);
+    // 存底在跑（预存的、或某一轮闸门里起的）：进度以它为准
+    if (job && !(st && (st.state === 'queued' || st.state === 'scanning'))) {
+      const p = job.last || {};
+      return { state: 'storing', phase: p.phase || 'scan', done: p.done || 0, total: p.total || 0 };
+    }
+    if (!st) return null;
+    const { at, ...view } = st;
+    return view;
+  }
+  /**
+   * 返回 { state, phase?, done?, total?, reason? }。state：off（没开自动存底）| skip（主目录不存）| nosnap（这个文件夹设了不存底）
+   *   | ready（已是 Git 仓库 / 已存好）| queued（排队）| scanning（认子项目）| storing（存底中，phase/done/total 是进度）
+   *   | later（套着几个子项目：等第一句话认出改哪个再存）| failed（reason 大白话）| stopped（让位给别的文件夹了，再选会接着存）
+   * direct：调用方已经认过路（建会话 / 换文件夹），直接存这个文件夹。
+   */
+  async function prestore(cwdRaw, { direct = false } = {}) {
+    if (!autoBase) return { state: 'off' };
+    const dir = direct ? cwdRaw : pickDir(cwdRaw);
+    const key = dirKeyOf(dir);
+    if (!key) return { state: 'skip' };
+    if (HOME && dirKeyOf(HOME) === key) return { state: 'skip' };
+    if (folderNoSnap(dir)) return { state: 'nosnap' };
+    const cur = prestoreView(dir);
+    if (cur && PRESTORE_BUSY.includes(cur.state)) return cur;
+    if (fs.existsSync(path.join(dir, '.git')) || snapStore.find(dir, snapStoreOpts)) return pickView(setPrestore(key, dir, { state: 'ready', phase: '', done: 0, total: 0, reason: '' }));
+    bgQueue.cancel((t) => t.kind === 'prestore' && t.key !== 'pre:' + key, '换了文件夹');
+    setPrestore(key, dir, { state: 'queued', phase: '', done: 0, total: 0, reason: '' });
+    const task = bgQueue.enqueue('pre:' + key, 'prestore', (signal) => runPrestore(dir, key, signal, direct));
+    task.promise.then((st) => setPrestore(key, dir, st), (e) => {
+      setPrestore(key, dir, task.signal.aborted ? { state: 'stopped' } : { state: 'failed', reason: codeBase.whyNot(e) });
+    });
+    return prestoreView(dir);
+  }
+  const pickView = ({ at, ...view }) => view;
+  async function runPrestore(dir, key, signal, direct) {
+    let joined = null, stored = null, failed = null, gitHit = false;
+    const ensure = async (d) => {
+      setPrestore(key, dir, { state: 'storing' });
+      joined = joinBase(d, (p) => setPrestore(key, dir, { state: 'storing', phase: p.phase, done: p.done, total: p.total }));
+      try { stored = await waitStartup(joined.promise, signal); return stored; } catch (e) { failed = e; throw e; } finally { joined.leave(signal.aborted); } // 让位时没有轮在等才真停
+    };
+    if (direct) {
+      await ensure(dir);
+    } else {
+      setPrestore(key, dir, { state: 'scanning' });
+      let projects = [];
+      try { projects = nodes?.describe?.(getCfg().defaultNode || 'local-pc')?.projects || []; } catch { /* 没有节点信息就不认路 */ }
+      await codeBase.prepare({
+        cwd: dir, text: '', home: HOME, projects, signal,
+        isGit: async (d) => {
+          const ctx = await codeView.resolveGitRoot(d, { bin: gitBin, signal, snapshot: true });
+          gitHit = ctx.isGit || Boolean(ctx.gitWarning) || Boolean(snapStore.find(d, snapStoreOpts));
+          return gitHit;
+        },
+        ensure,
+        scan: (d, scanSignal) => codeBase.scanLocal(d, scanSignal),
+      });
+      signal.throwIfAborted();
+      if (failed) throw failed;
+    }
+    if (stored || gitHit) return { state: 'ready', phase: '', done: 0, total: 0, reason: '', ...(stored?.hybrid && { hybrid: true }) };
+    return { state: 'later', phase: '', done: 0, total: 0, reason: '' };
   }
 
   function probeForSend(executor, step, signal) {
@@ -3168,13 +3692,17 @@ module.exports = function codeSession({
       await probeForSend(executor, internal?.step, internal?.signal);
       internal?.signal?.throwIfAborted();
       const { mode: permMode } = driver.validatePermMode(executor, b.permMode || 'ask');
-      let cwd, snap, notes, soloForkOf = null;
+      let cwd, snap, notes, store = { kind: 'folder' }, soloForkOf = null;
       if (internal?.lane === 'solo') {
         const origCwd = pickDir(b.cwd);
         if (hasActiveInDir(origCwd)) {
           throw fault(400, '同一个目录已经有会话正在回复，避免改动撞车，请等它结束或改用 dispatch 派单');
         }
-        const gitCtx = await codeView.resolveGitRoot(origCwd, { bin: gitBin }).catch(() => null);
+        let gitCtx = await codeView.resolveGitRoot(origCwd, { bin: gitBin }).catch(() => null);
+        // 外置存底的文件夹（文件夹里没有 .git）：起始快照、独立副本都走它的存底
+        const origStore = gitCtx?.isGit ? null : extStoreAt(origCwd);
+        const origGit = gitOf({ store: origStore });
+        if (origStore) gitCtx = await codeView.resolveGitRoot(origCwd, origGit).catch(() => null);
         if (!gitCtx?.isGit || !gitCtx.realRoot || !gitCtx.gitTop || !gitCtx.gitCommonDir) {
           throw fault(400, '目录不是 git 仓库，开不了独立副本，不能走单跳，请改用 dispatch 派单');
         }
@@ -3186,27 +3714,28 @@ module.exports = function codeSession({
           throw fault(409, flowSolo.DIR_CHANGED_REASON);
         }
         try {
-          snap = await takeBaseSnapshotStrict(origCwd, id);
+          snap = await takeBaseSnapshotStrict(origCwd, id, origStore);
         } catch (err) {
-          await codeView.cleanupSessionRefs(origCwd, id, { bin: gitBin }).catch(() => { /* 引用已清理 */ });
+          await codeView.cleanupSessionRefs(origCwd, id, origGit).catch(() => { /* 引用已清理 */ });
           throw fault(400, `开跑前拿不到起始快照（${err?.message || '未知错误'}），不能走单跳，请改用 dispatch 派单`);
         }
         if (!snap.isGit || !snap.commit || !/^[0-9a-f]{40}$/i.test(snap.commit)) {
-          await codeView.cleanupSessionRefs(origCwd, id, { bin: gitBin }).catch(() => { /* 引用已清理 */ });
+          await codeView.cleanupSessionRefs(origCwd, id, origGit).catch(() => { /* 引用已清理 */ });
           throw fault(400, '开跑前拿不到起始快照，不能走单跳，请改用 dispatch 派单');
         }
         const dest = codeFork.forkDir(path.dirname(FORKS_DIR), id);
         let wt;
         try {
-          wt = await codeFork.addWorktree({ cwd: origCwd, commit: snap.commit, dest, bin: gitBin });
+          wt = await codeFork.addWorktree({ cwd: origCwd, commit: snap.commit, dest, ...origGit });
         } catch (err) {
-          await codeFork.removeWorktree({ cwd: origCwd, dest, bin: gitBin }).catch(() => { /* 清理失败副本 */ });
-          await codeView.cleanupSessionRefs(origCwd, id, { bin: gitBin }).catch(() => { /* 引用已清理 */ });
+          await codeFork.removeWorktree({ cwd: origCwd, dest, ...origGit }).catch(() => { /* 清理失败副本 */ });
+          await codeView.cleanupSessionRefs(origCwd, id, origGit).catch(() => { /* 引用已清理 */ });
           throw fault(400, `开独立副本失败（${err?.message || '未知错误'}），不能走单跳，请改用 dispatch 派单`);
         }
         cwd = wt.cwd;
-        soloForkOf = { cwd: origCwd, root: wt.root, commit: snap.commit };
+        soloForkOf = { cwd: origCwd, root: wt.root, commit: snap.commit, ...(origStore && { store: origStore }) };
         soloOriginPatch = {
+          ...(origStore && { ext: true }),
           rawCwd: origHint?.rawCwd || b.cwd || origCwd,
           realCwdPath: gitCtx.realRoot,
           realCwd: dirKeyOf(gitCtx.realRoot),
@@ -3220,7 +3749,7 @@ module.exports = function codeSession({
         };
         notes = [];
       } else {
-        ({ cwd, snap, notes } = await prepareBase(phone ? phoneDir(b, phone, executor) : pickDir(b.cwd), id, b.text, internal || {}));
+        ({ cwd, snap, notes, store } = await prepareBase(phone ? phoneDir(b, phone, executor) : pickDir(b.cwd), id, b.text, internal || {}));
       }
       if (phone && (cwd !== phoneDir(b, phone, executor) || sessions.size >= MAX_SESSIONS)) pcOnly();
       baseNotes = notes;
@@ -3230,6 +3759,7 @@ module.exports = function codeSession({
         executor,
         env: 'local',
         cwd,
+        ...(snapStore.isExt(store) && { store }), // 没有 store = 文件夹里的 .git（旧会话也是这样）
         ...(soloForkOf && { forkOf: soloForkOf }),
         refDirs: [],
         slot,
@@ -3274,6 +3804,7 @@ module.exports = function codeSession({
         upd: ts,
       };
       noteGitWarning(s, snap.gitWarning);
+      if (internal?.baseDir) s.baseWanted = true; // 存底挪到第一轮的写闸门里做（存底不卡对话 B1）
     }
     for (const note of baseNotes) pushMsg(s, 'sys', note);
     if (b.sched) s.sched = String(b.sched).slice(0, 40); // 定时任务开的会话（2a）：记下是哪一个，会话列表带闹钟图标
@@ -3299,10 +3830,10 @@ module.exports = function codeSession({
         sessions.delete(id);
         await removeFile(sessionFile(id), { force: true }).catch(() => { /* 清理失败不掩盖原错误 */ });
         if (s.forkOf?.root) {
-          await codeFork.removeWorktree({ cwd: origDir, dest: s.forkOf.root, bin: gitBin }).catch(() => { /* 清理失败副本 */ });
+          await codeFork.removeWorktree({ cwd: origDir, dest: s.forkOf.root, ...originGit(s) }).catch(() => { /* 清理失败副本 */ });
         }
         if (!isNodeSession(s) && origDir) {
-          await codeView.cleanupSessionRefs(origDir, id, { bin: gitBin }).catch(() => { /* 引用已清理 */ });
+          await codeView.cleanupSessionRefs(origDir, id, originGit(s)).catch(() => { /* 引用已清理 */ });
         }
       }
       throw err;
@@ -3636,6 +4167,8 @@ module.exports = function codeSession({
         if (nodeInfo?.codeSnapshot) {
           const prev = s.turns.at(-1)?.endCommit || s.baseCommit || '';
           spec.snap = { ...(!s.baseCommit && { base: true }), ...(prev && { prev }) };
+          // 存底不卡对话 I：节点能把轮前快照挂到写闸门后面就让它先开跑；钩子没生效过的会话照旧先拍再开跑
+          if (nodeInfo.codeWriteGate && !s.gateNoHook) spec.snap.gate = true;
         }
         // 节点按协议严格校验：控制面这边先过一遍，不合格当场报错，免得节点拒收后会话一直等
         try { proto.checkCodeTurnSpec(spec); } catch (e) { throw fault(400, '这一轮发不到节点：' + e.message, { code: 'NODE_SPEC_INVALID' }); }
@@ -3693,13 +4226,14 @@ module.exports = function codeSession({
       if (!sess) return;
       const origDir = sess.forkOf?.cwd || sess.solo?.origin?.realCwdPath || sess.cwd;
       const forkRoot = sess.forkOf?.root || sess.solo?.origin?.forkRoot || '';
+      const origGit = gitOf({ store: soloOriginStore(sess, origDir) });
       sessions.delete(sess.id);
       await removeFile(sessionFile(sess.id), { force: true }).catch(() => { /* 清理未开跑的单跳会话 */ });
       if (forkRoot) {
-        await codeFork.removeWorktree({ cwd: origDir, dest: forkRoot, bin: gitBin }).catch(() => { /* 清理未开跑的单跳副本 */ });
+        await codeFork.removeWorktree({ cwd: origDir, dest: forkRoot, ...origGit }).catch(() => { /* 清理未开跑的单跳副本 */ });
       }
       if (origDir) {
-        await codeView.cleanupSessionRefs(origDir, sess.id, { bin: gitBin }).catch(() => { /* 清理快照引用 */ });
+        await codeView.cleanupSessionRefs(origDir, sess.id, origGit).catch(() => { /* 清理快照引用 */ });
       }
     };
 
@@ -3755,9 +4289,13 @@ module.exports = function codeSession({
       s.solo.result = { reply: '', files: [], fileCount: 0, verifyResult: null };
       if (s.forkOf?.root) {
         const origDir = s.forkOf.cwd || s.solo.origin?.realCwdPath || '';
-        await codeFork.removeWorktree({ cwd: origDir || s.cwd, dest: s.forkOf.root, bin: gitBin }).catch(() => { /* 副本清理失败不影响停止 */ });
+        const ost = soloOriginStore(s, origDir);
+        await codeFork.removeWorktree({ cwd: origDir || s.cwd, dest: s.forkOf.root, ...gitOf({ store: ost }) }).catch(() => { /* 副本清理失败不影响停止 */ });
         if (!fs.existsSync(s.forkOf.root)) {
-          if (origDir && dirExists(origDir)) s.cwd = origDir;
+          if (origDir && dirExists(origDir)) {
+            s.cwd = origDir;
+            if (ost) s.store = ost; // 回到原目录：外置存底的文件夹按它的存底用
+          }
           delete s.forkOf;
         }
       }
@@ -3779,7 +4317,8 @@ module.exports = function codeSession({
       if (!origDir || hasActiveInDir(origDir, s.id)) {
         throw fault(400, '同一个目录已经有会话正在回复，避免改动撞车，请等它结束或改用 dispatch 派单');
       }
-      const origCtx = await codeView.resolveGitRoot(origDir, { bin: gitBin }).catch(() => null);
+      const origGit = gitOf({ store: soloOriginStore(s, origDir) }); // 外置存底：git-common-dir 就是存底仓库，副本也指着它
+      const origCtx = await codeView.resolveGitRoot(origDir, origGit).catch(() => null);
       if (!origCtx?.isGit || !origCtx.realRoot || !origCtx.gitTop || !origCtx.gitCommonDir) {
         throw fault(409, flowSolo.DIR_CHANGED_REASON);
       }
@@ -3798,7 +4337,7 @@ module.exports = function codeSession({
       if (!baseSha || !/^[0-9a-f]{40,64}$/i.test(baseSha) || !startSha || !/^[0-9a-f]{40,64}$/i.test(startSha)) {
         throw fault(400, '开跑前拿不到这一轮的起始快照，不能走单跳，请改用 dispatch 派单');
       }
-      const git = codeView.makeGit(origCtx.gitTop, { bin: gitBin });
+      const git = codeView.makeGit(origCtx.gitTop, origGit);
       const hasBase = await git(['cat-file', '-e', baseSha + '^{commit}']).then(() => true, () => false);
       const hasStart = await git(['cat-file', '-e', startSha + '^{commit}']).then(() => true, () => false);
       if (!hasBase || !hasStart) {
@@ -3835,23 +4374,42 @@ module.exports = function codeSession({
       }
       const turnN = (s.turns.at(-1)?.n || 0) + 1;
       step('检查仓库');
-      let startSnap;
-      try {
-        startSnap = await codeView.takeSnapshot(s.cwd, s.id, `t${turnN}-start`, {
-          withBase: !s.baseCommit,
-          parentCommit: s.turns.at(-1)?.endCommit || s.baseCommit,
-          message: `turn ${turnN} start`,
-          bin: gitBin, step, signal,
-        });
-      } catch (snapErr) {
+      // 存底不卡对话 B：存底（还没有的话）+ 轮前快照交给这一轮的写闸门在后台做。
+      // 宽限时间内做完就照原样等它（跟原来一样）；超了且执行者拦得住写，就先开跑，AI 第一次要改文件时才等
+      const baseDir = needsBase(s) ? s.cwd : '';
+      const gate = startTurnSnap(s, run, turnN, { base: baseDir, signal, step });
+      const grace = Number.isFinite(gateGraceMs) ? gateGraceMs : (baseDir ? 1000 : 3000);
+      let graceTimer = null;
+      const inGrace = await Promise.race([
+        gate.settled.then(() => true),
+        new Promise((resolve) => { graceTimer = setTimeout(() => resolve(false), Math.max(0, grace)); }),
+      ]);
+      clearTimeout(graceTimer);
+      const parallel = !inGrace && gate.pending && !opts.soloMeta && !s.gateNoHook &&
+        driver.gateSupport(s.executor, s.permMode).ok;
+      if (!parallel) {
+        if (gate.pending) await gate.settled; // 拦不住写：退回先存底再开跑（已定第 3 条），进度照样写在启动阶段
+        await gate.job;
+      }
+      signal.throwIfAborted();
+      if (gate.state === 'aborted') throw Error(gate.reason || '本轮已停止');
+      if (!parallel && gate.snapError) {
+        const snapErr = gate.snapError;
         if (opts.soloMeta) throw fault(400, `开跑前拿不到这一轮的起始快照（${snapErr?.message || '未知错误'}），不能走单跳，请改用 dispatch 派单`);
         throw snapErr;
       }
-      signal.throwIfAborted();
+      if (baseDir && !gate.pending) {
+        if (gate.baseNote) { gate.baseNoted = true; pushMsg(s, 'sys', gate.baseNote); }
+        if (gate.baseNote || gate.baseError) s.baseWanted = false; // 存过一次（成功或没法存）就不再每轮重试
+      }
+      const startSnap = parallel ? null : (gate.result || null);
       const startCommit = startSnap?.commit || null;
-      run.startTree = startSnap?.tree;
-      if (startSnap?.baseCommit) s.baseCommit = startSnap.baseCommit;
-      s.isGit = Boolean(startSnap?.isGit);
+      if (startSnap) {
+        gate.applied = true;
+        run.startTree = startSnap.tree;
+        if (startSnap.baseCommit) s.baseCommit = startSnap.baseCommit;
+        s.isGit = Boolean(startSnap.isGit);
+      }
       if (opts.soloMeta) {
         if (startSnap?.isGit === false) throw fault(400, '独立副本不是 git 仓库，不能走单跳，请改用 dispatch 派单');
         await verifySoloBeforeStart(startCommit);
@@ -3863,12 +4421,14 @@ module.exports = function codeSession({
       const promptToSend = buildRewindContextPrompt(s, text);
       step('准备视频');
       video = await videoTurn(s, turnN); // 原片设不成只读就不开跑（下面的 catch 回滚）
+      run.video = video;
+      run.videoChecked = true;
       let imgRefs;
       try {
         step('准备附件');
         imgRefs = preRefs || await takeImages(s, imgIds, () => run.stopped);
         opts.phone?.check?.(); // 准备原片也会等，写入本轮之前再看一次配对。
-      } catch (e) { video?.guard.release(); video = null; throw e; }
+      } catch (e) { video?.guard.release(); video = null; run.video = null; throw e; }
 
       signal.throwIfAborted();
       run.images = imgRefs.map((r) => ({ path: imageFile(s, r), mime: r.mime, name: r.name }));
@@ -3900,6 +4460,8 @@ module.exports = function codeSession({
       delete s.draft;
       setActivity(s, 'thinking', '思考中');
       run.turn = turn;
+      // 闸门的结果（开跑后才出来的，或宽限内就出来的跳过 / 失败）落到这一轮上
+      void gate.settled.then(() => gateSettledAfterStart(s, run, turn));
       step('保存会话');
       await saveSessionAsync(s);
       signal.throwIfAborted();
@@ -3916,11 +4478,17 @@ module.exports = function codeSession({
       }
       signal.throwIfAborted();
       run.starting = false;
+      run.gateStep = null; // 开跑后存底进度改走 snapProgress，不再写启动阶段
       executorStarted = true;
       const turnDone = executeLocalTurn(s, turn, video ? promptToSend + video.note : promptToSend, run, permCap);
-      if (video) void turnDone.finally(() => finishVideoTurn(s, turn, video)).catch((e) => console.error('[code] 视频轮收尾失败', e?.message));
+      // 视频文件夹第一次存底在开跑后才认出来的，闸门那边补设只读（run.video）；收尾一样解开
+      void turnDone.finally(() => run.video && finishVideoTurn(s, turn, run.video)).catch((e) => console.error('[code] 视频轮收尾失败', e?.message));
       return sessionBrief(s);
     } catch (err) {
+      if (!executorStarted) {
+        run.gate?.abort('本轮没开跑'); // 后台的存底 / 快照一起停
+        if (run.video && run.video !== video) try { run.video.guard.release(); } catch { /* 已释放 */ }
+      }
       if (video && !executorStarted) {
         try { video.guard.release(); } catch { /* 已释放 */ }
       }
@@ -4001,6 +4569,7 @@ module.exports = function codeSession({
     run.steer = steer;
     run.forceDequeue = forceDequeue;
     run.phonePick = opts?.phonePick;
+    run.gate?.abort('本轮已停止'); // 卡在闸门上的写一律不放；存底接着要用的（插话、排队）不停
     if (!forceDequeue && s.queue?.length) {
       s.queueHold = true;
       s._queueHoldDirty = true;
@@ -4542,7 +5111,7 @@ module.exports = function codeSession({
       if (isNodeSession(s)) {
         await nodeAct(s, 'rewind-ref-promote', { tempTag, commit: commitSha }, { flag: 'codeSafeRewind2' });
       } else {
-        await codeView.promoteUndoRef(s.cwd, s.id, tempTag, commitSha, { bin: gitBin });
+        await codeView.promoteUndoRef(s.cwd, s.id, tempTag, commitSha, { ...gitOf(s) });
       }
       if (s.undo) {
         const prevRefTag = s.undo.refTag;
@@ -4603,7 +5172,7 @@ module.exports = function codeSession({
         conflicts: [],
       };
     }
-    const preview = await codeView.previewRewind(s.cwd, s, targetTurn.n, { bin: gitBin, redact, platformName });
+    const preview = await codeView.previewRewind(s.cwd, s, targetTurn.n, { ...gitOf(s), redact, platformName });
     return {
       turn: targetTurn.n,
       userMsgN: targetTurn.userMsgN,
@@ -4628,7 +5197,7 @@ module.exports = function codeSession({
         throw saveErr;
       }
       if (!isNode) {
-        await codeView.cleanupTurnRefs(s.cwd, s.id, removedTurnNumsPlanned, { bin: gitBin }).catch(() => { /* 引用可能已不存在 */ });
+        await codeView.cleanupTurnRefs(s.cwd, s.id, removedTurnNumsPlanned, { ...gitOf(s) }).catch(() => { /* 引用可能已不存在 */ });
       } else if (nodeFlag(s, 'codeSnapshot') && removedTurnNumsPlanned.length) {
         await nodeAct(s, 'refs-clean', { turns: removedTurnNumsPlanned }).catch(() => { /* 节点上的旧引用留着不影响 */ });
       }
@@ -4641,7 +5210,7 @@ module.exports = function codeSession({
     }
 
     if (!isNode) {
-      if (!await codeView.isGitRepo(s.cwd, { bin: gitBin })) {
+      if (!await codeView.isGitRepo(s.cwd, { ...gitOf(s) })) {
         throw fault(400, '不是 git 仓库，git init 后才能撤销');
       }
       let execRes;
@@ -4649,7 +5218,7 @@ module.exports = function codeSession({
         execRes = await codeView.executeRewind(s.cwd, s, targetTurn.n, {
           sessionId: s.id,
           overwrite: cleanOverwrite,
-          bin: gitBin,
+          ...gitOf(s),
           platformName,
         });
       } catch (err) {
@@ -4688,7 +5257,7 @@ module.exports = function codeSession({
           });
         }
         if (err?.tempTag) {
-          await codeView.discardTempRef(s.cwd, s.id, err.tempTag, err.undoCommit || '', { bin: gitBin }).catch(() => { /* 临时引用已清理 */ });
+          await codeView.discardTempRef(s.cwd, s.id, err.tempTag, err.undoCommit || '', { ...gitOf(s) }).catch(() => { /* 临时引用已清理 */ });
         }
         throw fault(err?.status || 500, err?.message || '撤回失败', {
           ...(err?.code && { code: err.code }),
@@ -4719,9 +5288,9 @@ module.exports = function codeSession({
       } catch (saveErr) {
         restoreSessionRewindFields(s, prevSnap);
         if (writtenFiles.length) {
-          const rb = await codeView.rollbackRewindFiles(s.cwd, execRes.undoCommit, writtenFiles, { bin: gitBin, platformName });
+          const rb = await codeView.rollbackRewindFiles(s.cwd, execRes.undoCommit, writtenFiles, { ...gitOf(s), platformName });
           if (rb.rollback.ok) {
-            if (execRes.tempTag) await codeView.discardTempRef(s.cwd, s.id, execRes.tempTag, execRes.undoCommit, { bin: gitBin });
+            if (execRes.tempTag) await codeView.discardTempRef(s.cwd, s.id, execRes.tempTag, execRes.undoCommit, { ...gitOf(s) });
             throw fault(saveErr?.status || 500, saveErr?.message || '保存会话失败，文件已回滚', { rollback: rb.rollback });
           }
           const after = Object.create(null);
@@ -4762,9 +5331,9 @@ module.exports = function codeSession({
       if (newUndo && execRes.tempTag) {
         refWarning = await promoteUndoRefSafely(s, execRes.tempTag, execRes.undoCommit);
       } else if (execRes.tempTag) {
-        await codeView.discardTempRef(s.cwd, s.id, execRes.tempTag, execRes.undoCommit, { bin: gitBin });
+        await codeView.discardTempRef(s.cwd, s.id, execRes.tempTag, execRes.undoCommit, { ...gitOf(s) });
       }
-      await codeView.cleanupTurnRefs(s.cwd, s.id, removedTurnNums, { bin: gitBin }).catch(() => { /* 引用可能已不存在 */ });
+      await codeView.cleanupTurnRefs(s.cwd, s.id, removedTurnNums, { ...gitOf(s) }).catch(() => { /* 引用可能已不存在 */ });
       return {
         restoredFiles: writtenFiles.map((f) => ({ path: f.path, action: f.action })),
         kept: execRes.kept || [],
@@ -5129,7 +5698,7 @@ module.exports = function codeSession({
           if (!valid) throw fault(502, '节点找回回包异常，保留存底以便重试');
           res = valid;
         } else {
-          res = await codeView.undoRewind(s.cwd, undoRecord, { sessionId: s.id, bin: gitBin, platformName });
+          res = await codeView.undoRewind(s.cwd, undoRecord, { sessionId: s.id, ...gitOf(s), platformName });
         }
         const tempTagToClean = undoRecord.refPending?.tempTag || undoRecord.refTag || '';
         const commitToClean = undoRecord.commit;
@@ -5152,9 +5721,9 @@ module.exports = function codeSession({
             await nodeAct(s, 'rewind-ref-discard', { tag: tempTagToClean, commit: commitToClean }, { flag: 'codeSafeRewind2' }).catch(() => { /* 临时引用已清理 */ });
           }
         } else {
-          await codeView.discardTempRef(s.cwd, s.id, 'undo', commitToClean, { bin: gitBin }).catch(() => { /* 存底引用已清理 */ });
+          await codeView.discardTempRef(s.cwd, s.id, 'undo', commitToClean, { ...gitOf(s) }).catch(() => { /* 存底引用已清理 */ });
           if (tempTagToClean && tempTagToClean !== 'undo') {
-            await codeView.discardTempRef(s.cwd, s.id, tempTagToClean, commitToClean, { bin: gitBin }).catch(() => { /* 临时引用已清理 */ });
+            await codeView.discardTempRef(s.cwd, s.id, tempTagToClean, commitToClean, { ...gitOf(s) }).catch(() => { /* 临时引用已清理 */ });
           }
         }
         return {
@@ -5643,6 +6212,23 @@ module.exports = function codeSession({
         await driver.ensureAllProbed();
         return [200, { executors: listCaps('local'), permModes: VALID_PERM_MODES }];
       }
+      // 设置页：外置存底列表（文件夹、大小、最后使用、几个会话在用）、手动删、改存放位置（F / J1；界面另做）
+      if (p === '/flow/code/snap-stores' && (M === 'GET' || M === 'POST')) {
+        if (phone) throw fault(403, '只能在电脑上管理存底');
+        const usedBy = (id) => [...sessions.values()].filter((x) => snapStore.isExt(x?.store) && x.store.id === id);
+        if (M === 'GET') {
+          const stores = await snapStore.list({ dataDir: CONF_DIR });
+          return [200, { root: snapStore.getRoot(CONF_DIR), defaultRoot: '<盘>:\\' + snapStore.DIR_NAME, stores: stores.map((x) => ({ ...x, sessions: usedBy(x.id).length })) }];
+        }
+        const b = await body0();
+        if (b?.action === 'remove') {
+          if (usedBy(String(b.id)).some((x) => x.running || runs.has(x.id))) throw fault(409, '有会话正在用这个存底回复，等它结束再删');
+          await snapStore.remove(String(b.id || ''), { dataDir: CONF_DIR, bin: gitBin });
+          return [200, { ok: true }];
+        }
+        if (b?.action === 'set-root') return [200, { root: snapStore.setRoot(CONF_DIR, String(b.root || '')) }];
+        throw fault(400, '不支持的操作');
+      }
       if (p === '/flow/code/envs' && M === 'GET') {
         return [200, listEnvs()];
       }
@@ -5751,7 +6337,7 @@ module.exports = function codeSession({
             commits: [],
           }];
         }
-        return [200, await codeView.readSessionView(s.cwd, s, { scope, turn, bin: gitBin, redact })];
+        return [200, await codeView.readSessionView(s.cwd, s, { scope, turn, ...gitOf(s), redact })];
       }
       if (p === '/flow/code/files' && M === 'GET') {
         const s = await loadSessionByIdAsync(q.get('id'));
@@ -5772,7 +6358,7 @@ module.exports = function codeSession({
           q: q.get('q') || '',
           limit: q.get('limit'),
           tree: q.get('tree') === '1' || q.get('tree') === 'true',
-          bin: gitBin,
+          ...gitOf(s),
         });
         return [200, res];
       }
@@ -5826,7 +6412,7 @@ module.exports = function codeSession({
             runs.set(s.id, lock);
             try {
               if (isNodeSession(s)) return await nodeAct(s, 'revert-turn', { session: nodeSessionState(s), turn: Number(b.turn) });
-              return await codeView.revertTurn(s.cwd, s, b.turn, { bin: gitBin });
+              return await revertWithBackups(s, b.turn, () => codeView.revertTurn(s.cwd, s, b.turn, { ...gitOf(s) }));
             } finally {
               if (runs.get(s.id) === lock) runs.delete(s.id);
             }
@@ -5856,7 +6442,9 @@ module.exports = function codeSession({
                 const t = hasTurn ? (s.turns || []).find((x) => x.n === Number(b.turn)) : null;
                 if (t && Array.isArray(res?.revertedFiles)) t.revertedFiles = res.revertedFiles.filter((p) => typeof p === 'string');
                 if (res) delete res.revertedFiles;
-              } else res = await codeView.revertFile(s.cwd, s, b.path, { turn: b.turn, bin: gitBin });
+              } else if (b.turn !== undefined && b.turn !== null && b.turn !== '') {
+                res = await revertWithBackups(s, b.turn, () => codeView.revertFile(s.cwd, s, b.path, { turn: b.turn, ...gitOf(s) }), String(b.path || ''));
+              } else res = await codeView.revertFile(s.cwd, s, b.path, { turn: b.turn, ...gitOf(s) });
               await saveSessionAsync(s, ['turns', 'upd']).catch(() => { /* 已撤销状态落盘失败不影响回包 */ });
               return res;
             } finally {
@@ -5896,6 +6484,11 @@ module.exports = function codeSession({
         if (b.action === 'send') {
           return [200, await send(b, null, { phone, grant })];
         }
+        // 存底不卡对话 D：选好文件夹就在后台预存（还没有会话）。重复调用不重开，回当前进度，页面可以轮询。只在电脑上点
+        if (b.action === 'prestore') {
+          if (phone) pcOnly();
+          return [200, await prestore(b.cwd)];
+        }
         if (b.action === 'stop' && !phone && b.startKey) {
           // 首次发送还没收到 id，或发送应答与点击停止交错：只停该编号的请求，不能误停下一轮。
           const start = startups.get(b.startKey) || [...runs.values()].find(r => r.startup?.key === b.startKey)?.startup;
@@ -5924,6 +6517,27 @@ module.exports = function codeSession({
           stopSession(s, false);
           if (pending.length) await stopBeforeRun(s, pending);
           if (s._queueHoldDirty) await saveSessionAsync(s, ['queueHold', 'upd']);
+          return [200, sessionBrief(s, phone)];
+        }
+        // 存底不卡对话 C：「这一轮先不存底」——放开这一轮卡在存底上的写，这一轮标「不能一键恢复」。只在电脑上点
+        if (b.action === 'skip-snap') {
+          if (phone) pcOnly();
+          const run = runs.get(s.id);
+          if (!run?.gate?.pending || (b.turn != null && Number(b.turn) !== run.gateTurnN)) throw fault(409, '这一轮已经不在存底了，请刷新');
+          run.gate.skip(NOSNAP_TEXT.skipped, 'skipped');
+          return [200, sessionBrief(s, phone)];
+        }
+        // 已定第 6 条：「这个文件夹不存底」，可撤回；开着时每一轮都标「不能一键恢复」
+        if (b.action === 'folder-nosnap') {
+          if (phone) pcOnly();
+          if (isNodeSession(s) || !s.cwd) throw fault(400, '只有本机会话能设');
+          const on = b.on !== false;
+          await setFolderNoSnap(s.cwd, on);
+          if (on) {
+            const run = runs.get(s.id);
+            if (run?.gate?.pending) run.gate.skip(NOSNAP_TEXT.folder, 'folder');
+            baseJobs.get(dirKeyOf(s.cwd))?.ctrl.abort(Error('这个文件夹设了不存底'));
+          }
           return [200, sessionBrief(s, phone)];
         }
         const matchesQueueExpect = (item, expect) => {
@@ -6126,14 +6740,19 @@ module.exports = function codeSession({
             runs.set(s.id, lock);
             try {
               const oldCwd = s.cwd;
-              const oldGit = oldCwd ? await codeView.resolveGitRoot(oldCwd, { bin: gitBin }).catch(() => ({ isGit: false, gitTop: '', gitCommonDir: '' })) : { isGit: false, gitTop: '', gitCommonDir: '' };
-              const newGit = await codeView.resolveGitRoot(dir, { bin: gitBin }).catch(() => ({ isGit: false, gitTop: '', gitCommonDir: '' }));
-              const { snap, notes } = await prepareBase(dir, s.id, ''); // 自己选的文件夹不再认路，只补存底
+              const oldOpts = gitOf(s); // 旧文件夹按旧存底清引用
+              const oldGit = oldCwd ? await codeView.resolveGitRoot(oldCwd, oldOpts).catch(() => ({ isGit: false, gitTop: '', gitCommonDir: '' })) : { isGit: false, gitTop: '', gitCommonDir: '' };
+              const baseOpts = {};
+              const { snap, notes, store } = await prepareBase(dir, s.id, '', baseOpts); // 自己选的文件夹不再认路，只补存底（后台预存，第一轮闸门接着等）
+              const newGit = await codeView.resolveGitRoot(dir, gitOf({ store })).catch(() => ({ isGit: false, gitTop: '', gitCommonDir: '' }));
+              const oldStore = s.store;
+              if (snapStore.isExt(store)) s.store = store; else delete s.store;
               for (const note of notes) pushMsg(s, 'sys', note);
               noteGitWarning(s, snap.gitWarning);
               s.cwd = dir;
               s.isGit = Boolean(snap.isGit);
               s.baseCommit = snap.commit || null;
+              if (baseOpts.baseDir) s.baseWanted = true; else delete s.baseWanted;
               delete s.undo;
               await saveSessionAsync(s);
               const sameRepo = oldGit.isGit && newGit.isGit && (
@@ -6142,8 +6761,9 @@ module.exports = function codeSession({
                   : platform.canonical(oldGit.gitTop) === platform.canonical(newGit.gitTop)
               );
               if (oldCwd && oldCwd !== dir && oldGit.isGit && !sameRepo) {
-                await codeView.cleanupSessionRefs(oldCwd, s.id, { bin: gitBin }).catch(() => { /* 旧目录可能已不可访问 */ });
+                await codeView.cleanupSessionRefs(oldCwd, s.id, oldOpts).catch(() => { /* 旧目录可能已不可访问 */ });
               }
+              if (snapStore.isExt(oldStore) && !sameStore(oldStore, s.store)) releaseStore({ id: s.id, store: oldStore });
             } finally {
               if (runs.get(s.id) === lock) runs.delete(s.id);
             }
@@ -6355,7 +6975,8 @@ module.exports = function codeSession({
             }
             removeSessionImages(s.id);
             if (!isNodeSession(s)) {
-              await codeView.cleanupSessionRefs(s.forkOf?.cwd || s.cwd, s.id, { bin: gitBin }).catch(() => { /* 目录可能不存在 */ });
+              await codeView.cleanupSessionRefs(s.forkOf?.cwd || s.cwd, s.id, { ...originGit(s) }).catch(() => { /* 目录可能不存在 */ });
+              releaseStore(s);
             } else if (s.baseCommit && nodeFlag(s, 'codeSnapshot')) {
               await nodeAct(s, 'refs-clean', {}, { where: { ...nodeWhere(s), forkId: undefined } }).catch(() => { /* 节点不在线就留着，不影响 */ });
             }

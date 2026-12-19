@@ -20,6 +20,8 @@ const { writeJson } = require('../remote/jsonfile.js');
 const { redactStyle } = require('../remote/flow-private-output.js');
 const codeView = require('../remote/code-view.js');
 const codeFork = require('../remote/code-fork.js');
+const writeGate = require('../remote/code-write-gate.js'); // 存底不卡对话 I：轮前快照挂到写闸门后面
+const GATE_TIMEOUT_MS = 10 * 60 * 1000; // 轮前快照到点还没拍好，这一轮按「不能一键恢复」放行
 const {
   createCodeDriver,
   waitStartup,
@@ -60,6 +62,7 @@ function createNodeCodeSessions({
   now = Date.now,
 } = {}) {
   const dedupFile = path.join(dir, 'code-dedup.json');
+  const gateWaitFile = path.join(dir, 'gate-waits.jsonl'); // 每轮 AI 第一次写时闸门让它等了多久（tools/gate-waits.js 汇总）
   const active = new Map(); // sessionId -> entry
   const pendingApprovals = new Map(); // aid -> { sessionId, turnN, seq, resolve }
   const pendingQuestions = new Map(); // qid -> { sessionId, turnN, seq, resolve }
@@ -580,7 +583,38 @@ function createNodeCodeSessions({
     const warnGit = text => {
       if (text) pushEvent(entry, 'sys', { text: cleanText(text), gitWarning: true });
     };
-    if (gitBin) {
+    // 写闸门（存底不卡对话 I）：控制面要了（spec.snap.gate，节点 hello 报了 codeWriteGate 才带）、执行者拦得住写，
+    // 轮前快照就在后台拍，执行者先开跑，AI 第一次要改文件时才停下等；拦不住的（沙箱、旧版 Claude、Codex「自动」档）照旧先拍再开跑
+    let gate = null;
+    if (gitBin && spec.snap?.gate && turnDriver.gateSupport?.(spec.executor, spec.permMode)?.ok) {
+      gate = writeGate.createGate({
+        timeoutMs: GATE_TIMEOUT_MS,
+        onChange(g, why) {
+          if (why === 'first') writeGate.recordWait(gateWaitFile, g, { exec: spec.executor || '', where: 'node' });
+          if (why === 'wait' && g.pending) pushEvent(entry, 'activity', { state: 'waiting_snap', label: '等存底完成才能改文件' });
+          else if ((why === 'release' || why === 'state') && g.waitedOnce && !(g.pending && g.waiting)) pushEvent(entry, 'activity', { state: 'thinking', label: '思考中' });
+          if (why === 'wait') g.waitedOnce = true;
+        },
+      });
+      const onStop = () => gate.abort('本轮已停止');
+      if (signal.aborted) onStop(); else signal.addEventListener('abort', onStop, { once: true });
+      gate.progress({ phase: 'snapshot', done: 0, total: 0 });
+      gate.job = (async () => {
+        try {
+          const st = await codeView.takeSnapshot(cwd, spec.sessionId, `t${spec.turnN}-start`, {
+            bin: gitBin, env: gitEnv, sessionId: spec.sessionId, signal: gate.signal,
+            withBase: spec.snap.base, parentCommit: spec.snap.prev, message: `turn ${spec.turnN} start`,
+          });
+          if (!gate.pending) return;
+          gate.result = st;
+          gate.open();
+        } catch (e) {
+          if (gate.signal.aborted) return;
+          gate.fail('拍轮前快照失败：' + cleanText(e?.message || '未知错误').slice(0, 200));
+        }
+      })();
+    }
+    if (gitBin && !gate) {
       try {
         step('检查仓库');
         const opts = { bin: gitBin, env: gitEnv, sessionId: spec.sessionId, signal, step };
@@ -602,7 +636,7 @@ function createNodeCodeSessions({
         if (spec.snap) throw err;
         // 旧控制面只要改动清单，取不到临时树仍可用步骤汇总。
       }
-    } else if (spec.snap) {
+    } else if (!gitBin && spec.snap) {
       snap = { isGit: false };
       warnGit('执行机找不到 Git。可以继续聊天，但没有快照，无法一键撤销改动。');
     }
@@ -634,6 +668,14 @@ function createNodeCodeSessions({
       allowFreshOnMissing: Boolean(spec.expectResume && spec.sid),
       run: entry.run,
       startupSignal: signal,
+      ...(gate && {
+        gate: {
+          get pending() { return gate.pending; },
+          wait: () => gate.wait(),
+          // Claude 钩子没生效：开闸前就写了的，这一轮不能一键恢复（控制面收到 noSnap: 'hook' 后这个会话以后都先拍再开跑）
+          hookMissed(toolName, { beforeOpen = true } = {}) { if (beforeOpen) gate.hookMissedBeforeOpen = true; gate.hookMissedOnce = true; },
+        },
+      }),
       onPid() {
         pushEvent(entry, 'activity', { state: 'thinking', label: '思考中' });
       },
@@ -779,6 +821,28 @@ function createNodeCodeSessions({
         });
       },
     });
+
+    // 写闸门收尾：轮前快照还在拍就等它拍完（只差这一步）；停了就中止。没拍成 / 钩子没拦住的，这一轮报 noSnap（不能一键恢复）
+    if (gate) {
+      if (gate.pending && !entry.run.stopped) await gate.settled;
+      else if (gate.pending) gate.abort('本轮已停止');
+      const st = gate.result;
+      if (gate.state === 'open' && st) {
+        snap = { isGit: Boolean(st.isGit) };
+        warnGit(st.gitWarning);
+        if (st.baseCommit) snap.base = st.baseCommit;
+        if (st.commit && !gate.hookMissedBeforeOpen) { snap.start = st.commit; startTree = st.tree; }
+      } else if (gate.state !== 'aborted') snap = { isGit: true };
+      if (snap && gate.state !== 'aborted') {
+        const code = gate.hookMissedBeforeOpen ? 'hook' : gate.state === 'open' ? '' : (gate.code || 'failed');
+        if (code) {
+          snap.noSnap = code;
+          const text = code === 'hook' ? '' : cleanText(gate.reason || '').slice(0, 300);
+          if (text) snap.noSnapText = text;
+        }
+        if (gate.hookMissedOnce) snap.noHook = true;
+      }
+    }
 
     // 计算本轮改动文件清单（git 用临时树 diff，不创建隐藏 ref、不碰 HEAD 与索引；非 git 用步骤汇总）
     let changedFiles = [...stepFiles.values()];

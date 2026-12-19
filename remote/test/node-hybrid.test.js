@@ -182,3 +182,59 @@ test('N1 ③ 下游单的输入：只认 输出/<上游单号>/ 里真实存在�
   assert.equal(got[0].abs, path.join(root, '输出', 'up-1', '镜头1.mp4'));
   assert.deepEqual(hybrid.inputFiles(root, undefined), []);
 });
+
+
+// ---- 存底不卡对话 A ----
+test('存底不卡对话 A：第一次给视频文件夹存底，提交关掉 Git 自动整理，新仓库配置里也写上', async t => {
+  const { root, dir } = videoFolder(t);
+  const calls = [];
+  const rec = async (cwd, args) => { calls.push(args); return git(cwd, args); };
+  await hybrid.prepare({ path: root }, dir, { git: rec, gitBinary });
+  const commit = calls.find(a => a.includes('commit'));
+  assert.deepEqual(commit.slice(0, 4), ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false']);
+  assert.equal((await git(root, ['config', '--get', 'gc.auto'])).trim(), '0');
+  assert.equal((await git(root, ['config', '--get', 'maintenance.auto'])).trim(), 'false');
+});
+
+test('存底不卡对话 A：已有混合存底时开聊不再全量遍历，只 stat 新出现的未跟踪文件；新加的 .mp4 补进 exclude', async t => {
+  const { root, dir } = videoFolder(t);
+  await hybrid.prepare({ path: root }, dir, { git, gitBinary });
+  const pm = require('../../local/project-map.js');
+  let walks = 0;
+  const walk = pm.walkFolder;
+  t.mock.method(pm, 'walkFolder', (...a) => { walks++; return walk(...a); });
+  const statted = [];
+  const stat = fs.promises.stat;
+  t.mock.method(fs.promises, 'stat', (p, ...a) => { statted.push(path.relative(root, String(p)).split(path.sep).join('/')); return stat(p, ...a); });
+  put(root, '第5集/新镜头.mp4', 'mp4');
+  put(root, '第5集/新字幕.srt', 'srt');
+  const r = await hybrid.prepare({ path: root }, dir, { git, gitBinary });
+  assert.equal(walks, 0, '不调全量遍历');
+  assert.deepEqual(statted, ['第5集/新字幕.srt'], '只 stat 新出现的未跟踪文件（音视频看名字就知道，不用 stat）');
+  assert.deepEqual(r.big.sort(), ['第3集/原片.mp4', '第3集/镜头2.mov', '素材包.zip', '第5集/新镜头.mp4'].sort());
+  const exclude = fs.readFileSync(path.join(root, '.git/info/exclude'), 'utf8');
+  assert.match(exclude, /\/第5集\/新镜头\.mp4/);
+  assert.equal((await git(root, ['status', '--porcelain', '--', '第5集/新镜头.mp4'])).trim(), '', '新原片不会进存底');
+  // 原片被移走了：要锁的清单里不再有它（锁不存在的文件会失败）
+  fs.rmSync(path.join(root, '素材包.zip'));
+  assert.ok(!(await hybrid.refreshBig(root, { git })).includes('素材包.zip'));
+  assert.equal(walks, 0);
+});
+
+test('存底不卡对话 A：没存过底的文件夹只遍历一趟，结果交给后面接着用；中止立刻停', async t => {
+  const { root, dir } = videoFolder(t);
+  const docs = path.join(path.dirname(root), '文档'); put(docs, 'a.md', '# a'); put(docs, 'sub/b.md', '# b');
+  const share = {};
+  assert.equal(await hybrid.prepare({ path: docs }, dir, { git, gitBinary, share }), null);
+  assert.equal(share.walk.scan.files, 2, '存底前数文件的结论一起出了');
+  assert.deepEqual(share.walk.scan.nested, []);
+  const ac = new AbortController(); ac.abort();
+  await assert.rejects(hybrid.prepare({ path: root }, dir, { git, gitBinary, signal: ac.signal }), { name: 'AbortError' });
+  assert.ok(!fs.existsSync(path.join(root, '.git')), '中止了不留半截 .git');
+  // 30 秒没数完：按「文件太多」处理，大文件没数全不存底
+  const pm = require('../../local/project-map.js');
+  const real = await pm.walkFolder(root, { scan: true, big: { test: () => true, skipDirs: new Set(), outDir: '输出' } });
+  t.mock.method(pm, 'walkFolder', async () => ({ ...real, timedOut: true }));
+  await assert.rejects(hybrid.prepare({ path: root }, dir, { git, gitBinary }), /文件太多/);
+  assert.ok(!fs.existsSync(path.join(root, '.git')));
+});

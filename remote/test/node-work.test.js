@@ -437,3 +437,70 @@ test('验收输出超过收集上限，等进程退出再按退出码判', async
     {limit:100,truncate:true});
   assert.equal(r.code,7); assert.equal(r.truncated,true); assert.ok(r.stdout.length <= 100);
 });
+
+// ---- 存底不卡对话 A：自动存底关掉 Git 自动整理；存底前遍历异步、可中止、有超时 ----
+function snapFolder(t, dirs, per) {
+  const os = require('os');
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.VPSC_TEST_TMP || (process.platform === 'win32' ? os.homedir() : os.tmpdir()), 'snap-a-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  const root = path.join(base, '文件夹'), state = path.join(base, 'state');
+  fs.mkdirSync(state, { recursive: true });
+  for (let d = 0; d < dirs; d++) {
+    fs.mkdirSync(path.join(root, 'd' + d), { recursive: true });
+    for (let i = 0; i < per; i++) fs.writeFileSync(path.join(root, 'd' + d, i + '.txt'), String(i));
+  }
+  return { root, state };
+}
+
+test('存底不卡对话 A：自动存底的提交带上关掉自动整理的参数，新仓库配置里写 gc.auto=0', async t => {
+  const { ensureRepo, git } = require('../../local/node-work.js');
+  const { root, state } = snapFolder(t, 2, 3);
+  const calls = [];
+  await ensureRepo({ path: root }, state, undefined, undefined, { run: (cwd, args, o) => { calls.push(args); return git(cwd, args, o); } });
+  const commit = calls.find(a => a.includes('commit'));
+  assert.deepEqual(commit.slice(0, 4), ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false']);
+  assert.equal((await git(root, ['config', '--get', 'gc.auto'])).toString().trim(), '0');
+  assert.equal((await git(root, ['config', '--get', 'maintenance.auto'])).toString().trim(), 'false');
+  assert.equal((await git(root, ['ls-files'])).toString().trim().split('\n').length, 6);
+});
+
+test('存底不卡对话 A：scanFolder 遍历期间事件循环照常转（延迟 < 100 毫秒），数得对', async t => {
+  const { scanFolder } = require('../../local/node-work.js');
+  const { root } = snapFolder(t, 30, 100);
+  let last = Date.now(), worst = 0;
+  const timer = setInterval(() => { const now = Date.now(); worst = Math.max(worst, now - last - 10); last = now; }, 10);
+  t.after(() => clearInterval(timer));
+  const r = await scanFolder(root);
+  clearInterval(timer);
+  assert.equal(r.files, 3000);
+  assert.equal(r.timedOut, false);
+  assert.ok(worst < 100, '事件循环最长卡了 ' + worst + ' 毫秒');
+});
+
+test('存底不卡对话 A：存底前遍历中止后 200 毫秒内返回，不留半截 .git；别处带时限没数完的那一趟不算「文件太多」，存底时不设时限重数（J2）', async t => {
+  const { ensureRepo, scanFolder } = require('../../local/node-work.js');
+  const { root, state } = snapFolder(t, 40, 2);
+  // 每读一个目录慢 20 毫秒，模拟 USB 机械盘：保证中止时还在遍历
+  let reads = 0;
+  const delay = ms => new Promise(r => setTimeout(r, ms));
+  const LAG = 20;
+  const opendir = fs.promises.opendir;
+  t.mock.method(fs.promises, 'opendir', async (...a) => { reads++; await delay(LAG); return opendir(...a); });
+  const ac = new AbortController();
+  const p = ensureRepo({ path: root }, state, undefined, ac.signal);
+  for (const end = Date.now() + 5000; reads < 3 && Date.now() < end;) await delay(5);
+  const at = Date.now();
+  ac.abort();
+  await assert.rejects(p, { name: 'AbortError' });
+  assert.ok(Date.now() - at < 200, '中止后 ' + (Date.now() - at) + ' 毫秒才返回');
+  assert.ok(!fs.existsSync(path.join(root, '.git')), '不留半截 .git');
+  const slow = await scanFolder(root, { deadline: Date.now() + 60 });
+  assert.equal(slow.timedOut, true);
+  assert.ok(slow.files < 80);
+  const pm = require('../../local/project-map.js');
+  const walk = await pm.walkFolder(root, { describe: false, scan: true, deadline: Date.now() + 60 });
+  assert.equal(walk.timedOut, true);
+  assert.equal((await scanFolder(root)).timedOut, false, '默认不设时限');
+  await ensureRepo({ path: root }, state, undefined, undefined, { walk });
+  assert.ok(fs.existsSync(path.join(root, '.git')), '重数一遍后照样存好');
+});

@@ -18,6 +18,7 @@ const flowView = require('./flow-view.js');
 const flowFile = require('./flow-file.js');
 const actions = require('./actions.js');
 const sandbox = require('./sandbox.js');
+const snapStore = require('./snap-store.js');
 const { redactStyle } = require('./flow-private-output.js');
 
 const CODE_REF_PREFIX = 'refs/vpsc/code/';
@@ -256,6 +257,17 @@ function gitEnvOf(env) {
   };
 }
 
+function withoutStore(env) {
+  if (!env?.GIT_DIR && !env?.GIT_WORK_TREE) return env;
+  const { GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...rest } = env;
+  return rest;
+}
+// env 里带着外置存底（snap-store.gitOpts）：还原出存底描述
+function storeOfEnv(env) {
+  if (!env?.GIT_DIR || !env?.GIT_WORK_TREE) return null;
+  return { kind: 'ext', id: path.basename(path.dirname(env.GIT_DIR)), gitDir: env.GIT_DIR, workTree: env.GIT_WORK_TREE };
+}
+
 function resolveGitCmd(bin, args) {
   if (bin && typeof bin === 'object' && typeof bin.cmd === 'string') {
     return [bin.cmd, [...(Array.isArray(bin.args) ? bin.args.map(String) : []), ...args]];
@@ -266,10 +278,11 @@ function resolveGitCmd(bin, args) {
 function makeGit(root, { bin = 'git', env, indexFile, timeout = 25000, onGitSpawn = null, signal } = {}) {
   const baseEnv = gitEnvOf(env);
   if (indexFile) baseEnv.GIT_INDEX_FILE = indexFile;
+  // 外置存底（env 带 GIT_DIR，见 snap-store.gitOpts）是回环自己的仓库：fsmonitor 按存底配置走；用户自己的仓库一律关掉
   const flags = [
     '--no-optional-locks',
     '-c', 'core.quotepath=false',
-    '-c', 'core.fsmonitor=false',
+    ...(baseEnv.GIT_DIR ? [] : ['-c', 'core.fsmonitor=false']),
     '-c', 'core.autocrlf=false',
     '-c', 'core.safecrlf=false',
     '-c', 'diff.autoRefreshIndex=false',
@@ -413,6 +426,7 @@ async function resolveGitRoot(root, opts = {}) {
     try { gitCommonDir = realNativeSync(absCommon); } catch { gitCommonDir = path.resolve(absCommon); }
   }
   const ctx = { isGit: true, realRoot, gitTop, gitCommonDir, prefix };
+  if (storeOfEnv(opts.env)) ctx.ext = true; // 外置存底：索引是存底自己的，快照直接 add -A（E）
   if (opts.snapshot) {
     if (!revLines[2] || (revLines[3] && !SHA_RE.test(revLines[3]))) throw fault(500, 'Git 仓库信息不完整');
     ctx.realIndex = path.resolve(realRoot, revLines[2]);
@@ -590,6 +604,7 @@ async function snapshotTree(root, opts = {}) {
 
 // 在独立临时索引里把当前工作目录写成 Git tree，保留真实索引的 stat 缓存，绝不改用户索引。
 async function writeSnapshotTree(ctx, opts, startedAt) {
+  if (ctx.ext) return writeStoreTree(ctx, opts);
   const { realRoot, gitTop, prefix, head, realIndex } = ctx;
   const cacheKey = JSON.stringify([gitTop, prefix, opts.sessionId || '']);
   const cached = snapshotCache.get(cacheKey);
@@ -690,6 +705,20 @@ async function writeSnapshotTree(ctx, opts, startedAt) {
   } finally {
     await fsp.rm(tmpIndex, { force: true }).catch(() => { /* 临时索引已清理 */ });
   }
+}
+
+// 外置存底的快照（E）：索引是存底自己的，不复制临时索引、不从头列文件。add -A 只给变了的文件算哈希
+// （存底配置开了 untrackedCache，文件多的再开 fsmonitor），然后 write-tree。原样存字节靠存底的 info/attributes。
+async function writeStoreTree(ctx, opts) {
+  const { gitTop, prefix, head } = ctx;
+  const git = makeGit(gitTop, opts);
+  await git(['add', '-A']);
+  opts.signal?.throwIfAborted();
+  const tree = (await git(['write-tree'])).toString('utf8').trim();
+  if (!SHA_RE.test(tree)) throw fault(500, 'Git 写入快照树失败');
+  const store = storeOfEnv(opts.env);
+  try { snapStore.touch(store); snapStore.used(store, { bin: opts.bin }); } catch { /* 只是记使用时间 */ }
+  return { tree, head, gitTop, prefix };
 }
 
 // 电脑一时很忙（内存紧、杀毒在扫）时 git 会偶尔过 25 秒上限：超时就放宽到 90 秒再拍一次，不让用户的消息白白发不出去（12-16）
@@ -1123,7 +1152,8 @@ async function applyPatchIsolated(ctx, patch, relPaths, { reverse = true, checkO
         }
       }
     }
-    const isoGit = makeGit(tmpDir, { bin, env });
+    // 隔离目录不是仓库：外置存底的 GIT_DIR / GIT_WORK_TREE 不能带进来，否则 apply 会打到用户文件夹上
+    const isoGit = makeGit(tmpDir, { bin, env: withoutStore(env) });
     const args = ['apply'];
     if (reverse) args.push('--reverse');
     if (checkOnly) args.push('--check');

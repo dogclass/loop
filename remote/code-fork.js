@@ -84,6 +84,17 @@ async function forkClaudeLog({ home, slot, cwd, sid, texts, keep, newCwd, newSid
 
 // ---- 工作副本（git worktree） ----
 // dest 由调用方定（本机 CONF_DIR/flow/code-forks/<id>，节点 <节点数据目录>/code-forks/<id>）
+// env：原目录用的 Git 环境。外置存底（snap-store.gitOpts，带 GIT_DIR / GIT_WORK_TREE）也照收：
+// worktree 登记在存底仓库里，副本目录照旧带 .git 文件指回存底，副本自己用 Git 时不带这两个变量。
+const STORE_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'];
+const hasStore = (env) => Boolean(env && (env.GIT_DIR || env.GIT_WORK_TREE));
+// 副本一侧的环境：去掉外置存底的变量（不然会去读原目录）
+function copyEnv(env) {
+  if (!hasStore(env)) return env;
+  const out = { ...env };
+  for (const k of STORE_VARS) delete out[k];
+  return out;
+}
 async function addWorktree({ cwd, commit, dest, bin = 'git', env }) {
   if (!/^[0-9a-f]{40}$/.test(commit || '')) throw fault(409, '那一轮没有完整快照，开不了独立副本');
   const ctx = await codeView.resolveGitRoot(cwd, { bin, env });
@@ -91,10 +102,15 @@ async function addWorktree({ cwd, commit, dest, bin = 'git', env }) {
   if (fs.existsSync(dest)) throw fault(409, '副本目录已存在');
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const git = codeView.makeGit(ctx.gitTop, { bin, env, timeout: 120000 });
-  await git(['worktree', 'add', '--detach', dest, commit]);
+  // 外置存底的配置里可能开着 fsmonitor：检出副本时别给副本目录拉起守护进程（会占住目录删不掉）
+  await git(['-c', 'core.fsmonitor=false', 'worktree', 'add', '--detach', dest, commit]);
   return { root: dest, cwd: ctx.prefix ? path.join(dest, ...ctx.prefix.split('/')) : dest };
 }
 async function removeWorktree({ cwd, dest, bin = 'git', env }) {
+  if (hasStore(env) && fs.existsSync(path.join(dest, '.git'))) {
+    // 外置存底的副本：AI 在副本里跑 git 可能按存底配置拉起了 fsmonitor 守护进程，先停掉再删
+    await codeView.makeGit(dest, { bin, env: copyEnv(env), timeout: 15000 })(['fsmonitor--daemon', 'stop'], undefined, { okCodes: [0, 1, 128, 129] }).catch(() => {});
+  }
   const ctx = await codeView.resolveGitRoot(cwd, { bin, env });
   if (ctx.isGit) {
     const git = codeView.makeGit(ctx.gitTop, { bin, env, timeout: 60000 });
@@ -105,7 +121,8 @@ async function removeWorktree({ cwd, dest, bin = 'git', env }) {
   return { ok: true };
 }
 // 副本从分叉点到现在的改动（含没提交、没跟踪的），打成补丁
-async function forkPatch({ forkCwd, baseCommit, bin = 'git', env }) {
+async function forkPatch({ forkCwd, baseCommit, bin = 'git', env: env0 }) {
+  const env = copyEnv(env0);
   const ctx = await codeView.resolveGitRoot(forkCwd, { bin, env });
   if (!ctx.isGit) throw fault(400, '副本不是 git 仓库');
   const { tree } = await codeView.snapshotTree(forkCwd, { bin, env });

@@ -402,8 +402,10 @@ test('D2.2 / D2.6：Code / 设置 / 任务详情整块读取用骨架条，下�
   pages.P.pick = { failed: '读不到挑号' };
   pages.P.cloud = { failed: '云端超时' };
   pages.P.relay = { failed: '接力失败' };
+  pages.P.snap = { failed: '存底读不到' };
   pages.setPaint();
   assert.doesNotMatch(setEl.innerHTML, /lp-skel/);
+  assert.match(setEl.innerHTML, /读取失败：存底读不到[\s\S]*data-lps="snap-load"/);
   assert.match(setEl.innerHTML, /读取失败：本机无响应[\s\S]*重新读取/);
   assert.match(setEl.innerHTML, /读取失败：云端超时[\s\S]*重新读取/);
   assert.match(setEl.innerHTML, /读取失败：接力失败[\s\S]*重新读取/);

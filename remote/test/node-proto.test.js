@@ -85,6 +85,16 @@ test('UX-C ①a 协议：hello 新能力只认布尔；轮次的快照 / 副本�
   assert.doesNotThrow(() => p.checkCodeResult({ ...res, snap: { isGit: false } }));
   assert.throws(() => p.checkCodeResult({ ...res, snap: { start: 'b'.repeat(40) } }));
   assert.throws(() => p.checkCodeResult({ ...res, turnId: 'a b' }));
+  // 存底不卡对话 I：写闸门能力、轮次的 snap.gate、结果里存底没成功 / 钩子没挂上的标记
+  assert.doesNotThrow(() => p.checkHello({ ...hello, codeWriteGate: true }));
+  assert.throws(() => p.checkHello({ ...hello, codeWriteGate: 'yes' }));
+  assert.doesNotThrow(() => p.checkCodeTurnSpec({ ...turn, snap: { base: true, gate: true } }));
+  assert.doesNotThrow(() => p.checkCodeTurnSpec({ ...turn, snap: { prev: 'a'.repeat(40), gate: true } }));
+  assert.throws(() => p.checkCodeTurnSpec({ ...turn, snap: { base: true, gate: 1 } }));
+  assert.doesNotThrow(() => p.checkCodeResult({ ...res, snap: { isGit: true, end: 'c'.repeat(40), noSnap: 'failed', noSnapText: '磁盘满了', noHook: true } }));
+  assert.throws(() => p.checkCodeResult({ ...res, snap: { isGit: true, noSnap: 'Bad Code' } }));
+  assert.throws(() => p.checkCodeResult({ ...res, snap: { isGit: true, noSnapText: 'x'.repeat(301) } }));
+  assert.throws(() => p.checkCodeResult({ ...res, snap: { isGit: true, noHook: 'yes' } }));
   const rv = { job: 'job-1', attempt: 1, project: 'demo', sha256: 'a'.repeat(64), commit: 'b'.repeat(40), msg: 'Revert' };
   assert.doesNotThrow(() => p.checkRevertSpec({ ...rv, files: ['src/a.js', '中文/b.txt'] }));
   for (const bad of ['../x', '/etc/passwd', 'C:\\x', 'a\\..\\b', '']) assert.throws(() => p.checkRevertSpec({ ...rv, files: [bad] }), undefined, bad);

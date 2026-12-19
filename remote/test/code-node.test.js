@@ -1588,3 +1588,96 @@ test('UX-C ①b 节点会话从此处分叉：节点建独立副本、复制引�
   assert.equal(oc, 501);
   assert.equal(ob.code, 'NODE_SNAPSHOT_UNSUPPORTED');
 });
+
+test('存底不卡对话 I：节点报了写闸门就让轮前快照走闸门；存底没成功这轮不给恢复并提示；没挂上钩子下一轮退回老办法，老节点不带', async (t) => {
+  const h = setupControlPlane(t);
+  t.after(() => h.cleanup());
+  await h.registerNode('worker', { extra: { codeSnapshot: true, codeSafeRewind2: true, codeWriteGate: true } });
+  await h.registerNode('old', { extra: { codeSnapshot: true, codeSafeRewind2: true } });
+  const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40);
+  const [, b] = await h.post('/flow/code/session', { action: 'send', env: 'node:worker', project: 'demo', executor: 'codex', text: '改文件' });
+  const p1 = await h.nodePost('worker', 'poll', { running: [] });
+  assert.deepEqual(p1.codeTurns[0].snap, { base: true, gate: true });
+  await h.nodePost('worker', 'result', {
+    kind: 'code', sessionId: b.id, turnN: 1, seq: p1.codeTurns[0].seq, status: 'completed', sid: 'thr-1', turnId: 'turn-1',
+    snap: { isGit: true, base: A, end: C, noSnap: 'failed', noSnapText: '磁盘满了' },
+    changedFiles: [{ st: 'M', path: 'src/a.js', add: 1, del: 0, bin: false }],
+  });
+  const [, d1] = await h.get('/flow/code/session', { id: b.id });
+  assert.equal(d1.turns[0].canRevert, false, '没有轮前快照的这一轮不能一键恢复');
+  assert.ok(d1.msgs.some(m => m.role === 'sys' && m.text.includes('这一轮的改动不能一键恢复') && m.text.includes('磁盘满了')));
+
+  await h.post('/flow/code/session', { action: 'send', id: b.id, text: '再改' });
+  const p2 = await h.nodePost('worker', 'poll', { running: [] });
+  assert.equal(p2.codeTurns[0].snap.gate, true);
+  await h.nodePost('worker', 'result', {
+    kind: 'code', sessionId: b.id, turnN: 2, seq: p2.codeTurns[0].seq, status: 'completed', sid: 'thr-1', turnId: 'turn-2',
+    snap: { isGit: true, start: B, end: C, noHook: true }, changedFiles: [],
+  });
+  await h.post('/flow/code/session', { action: 'send', id: b.id, text: '第三轮' });
+  const p3 = await h.nodePost('worker', 'poll', { running: [] });
+  assert.equal(p3.codeTurns[0].snap.gate, undefined, '钩子没挂上过：后面的轮先拍快照再跑');
+
+  const [, o] = await h.post('/flow/code/session', { action: 'send', env: 'node:old', project: 'demo', executor: 'codex', text: '改文件' });
+  const po = await h.nodePost('old', 'poll', { running: [] });
+  assert.equal(po.codeTurns[0].sessionId, o.id);
+  assert.deepEqual(po.codeTurns[0].snap, { base: true }, '老节点不带闸门，照旧先拍快照再跑');
+});
+
+test('存底不卡对话 I：节点端轮前快照挂在写闸门后面，执行者先开跑、改文件前等快照；钩子没挂上就不记起点并报回控制面', async (t) => {
+  const h = setupControlPlane(t, { local: { dirs: () => [] } });
+  const node = 'local-pc', p = '/flow/code/session', projects = [{ id: 'demo', label: '项目', path: h.proj }];
+  const { execFileSync } = require('node:child_process');
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: h.proj, stdio: 'pipe' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(h.proj, 'a.txt'), 'a0\n');
+  git('add', '-A'); git('commit', '-qm', 'init');
+  await h.registerNode(node, { projects, extra: { codeSnapshot: true, codeSafeRewind2: true, codeWriteGate: true } });
+  const dir = path.join(h.home, 'worker');
+  fs.mkdirSync(dir);
+  const runner = require('./fixtures/window.js').approvedCodeRunner({
+    dir, owner: h.home, gitBin: 'git', post: (route, payload) => h.nodePost(node, route, payload),
+  });
+  t.after(async () => { await runner.stop(); await h.cleanup(); });
+  const d = runner._t.driver;
+  t.mock.method(d, 'ensurePermProbed', async () => {});
+  t.mock.method(d, 'validatePermMode', () => ({ cap: {} }));
+  t.mock.method(d, 'gateSupport', () => ({ ok: true }));
+  const seen = [];
+  let missHook = false;
+  t.mock.method(d, 'runTurn', async ctx => {
+    seen.push(Boolean(ctx.gate));
+    if (missHook) { ctx.gate.hookMissed('Bash'); return {}; }
+    const r = await ctx.gate.wait();
+    assert.equal(r.go, true);
+    fs.writeFileSync(path.join(h.proj, 'a.txt'), 'a1\n');
+    return {};
+  });
+  const settle = async (id) => {
+    const end = Date.now() + 6000;
+    let s = (await h.get(p, { id }))[1];
+    while (s.running && Date.now() < end) { await delay(10); s = (await h.get(p, { id }))[1]; }
+    assert.equal(s.running, false, '这一轮没收尾');
+    return s;
+  };
+  const [, { id }] = await h.post(p, { action: 'send', env: 'node:' + node, project: 'demo', executor: 'codex', text: '改文件' });
+  const { codeTurns: [s1] } = await h.nodePost(node, 'poll', { running: [] });
+  assert.deepEqual(s1.snap, { base: true, gate: true });
+  runner.startTurn(s1, { projects });
+  const d1 = await settle(id);
+  assert.equal(d1.turns[0].canRevert, true, '闸门放行前拍好的轮前快照照样能恢复');
+  assert.match(String(git('for-each-ref', '--format=%(refname)', 'refs/vpsc/code/')), /t1-start/);
+  assert.equal(fs.readFileSync(path.join(h.proj, 'a.txt'), 'utf8'), 'a1\n');
+
+  missHook = true;
+  await h.post(p, { action: 'send', id, text: '再改' });
+  const { codeTurns: [s2] } = await h.nodePost(node, 'poll', { running: [] });
+  assert.equal(s2.snap.gate, true);
+  runner.startTurn(s2, { projects });
+  const d2 = await settle(id);
+  assert.deepEqual(seen, [true, true]);
+  assert.equal(d2.turns[1].canRevert, false, '钩子没挂上：起点快照可能晚于改动，不当作可恢复的起点');
+  await h.post(p, { action: 'send', id, text: '第三轮' });
+  const { codeTurns: [s3] } = await h.nodePost(node, 'poll', { running: [] });
+  assert.equal(s3.snap.gate, undefined, '之后的轮退回先拍快照再跑');
+});

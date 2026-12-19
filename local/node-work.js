@@ -303,57 +303,79 @@ async function initCopy(work, g) {
   await fsp.mkdir(path.join(work, '.git', 'info'), { recursive: true });
   await fsp.writeFile(path.join(work, '.git', 'info', 'attributes'), '* -text -filter -ident -working-tree-encoding\n'); // guard:ok 新副本 Git 属性
   await g('add', '-f', '.');
-  await g('-c', 'user.name=vpsc-flow', '-c', 'user.email=flow' + '@' + 'vpsc.local', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'flow base', '--allow-empty');
+  await g(...hybridMod.NO_GC, '-c', 'user.name=vpsc-flow', '-c', 'user.email=flow' + '@' + 'vpsc.local', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'flow base', '--allow-empty');
 }
 // 第一次派任务到还不是 git 仓库的文件夹：自动 git init + 存一份快照（只在本机，不上传）。
 // 副本、审阅、撤销都靠这份快照，所以必须在 AI 动手之前建（12-11 用户定：加文件夹时不强制，派任务时自动）。
 // 不自动建的三种情况，各说清楚怎么办：本机没装 Git；里面套着别的项目（外层工作区）；文件太多。
-const HEAVY = ['node_modules', '.venv', 'venv', '__pycache__', '.next', '.nuxt', '.cache', '.gradle', '.idea', '.vs'];
-const SNAP_FILES = 20000, SNAP_BYTES = 2 * 1024 ** 3;
-function scanFolder(root) {
-  const nested = []; let files = 0, bytes = 0;
-  // 超了上限就不再数文件，但浅两层还接着找套着的项目：工作区（几个项目放一起）要说「派给具体项目」，不能误报成「文件太多」（12-12 实测 demo1）
-  const walk = (d, depth) => {
-    let list; try { list = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-    for (const e of list) {
-      const over = files > SNAP_FILES || bytes > SNAP_BYTES;
-      if (over && depth >= 2) return;
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) {
-        if (HEAVY.includes(e.name)) continue;
-        if (fs.existsSync(path.join(p, '.git'))) { nested.push(p); continue; }
-        walk(p, depth + 1);
-      } else if (e.isFile() && !over) { files++; try { bytes += fs.statSync(p).size; } catch { /* 读不到的跳过 */ } }
-    }
-  };
-  walk(root, 0);
-  return { nested, files, bytes };
+const { SNAP_SKIP: HEAVY, SNAP_FILES, SNAP_BYTES } = require('./project-map.js');
+const snapBuild = require('./snap-build.js');
+// 存底前数一遍：异步分批（不卡服务）、signal 中止立刻停；超了上限（排除依赖和引擎缓存后 30 万个 / 10 GB）按「文件太多」处理。
+// 存底都在后台（派单、Code 页闸门里、预存），遍历不设时限、数完为止（存底不卡对话 J2：大文件夹不再被 30 秒卡成「文件太多」）
+// 超了上限就不再数文件，但浅两层还接着找套着的项目：工作区（几个项目放一起）要说「派给具体项目」，不能误报成「文件太多」（12-12 实测 demo1）
+async function scanFolder(root, { signal, deadline = Infinity } = {}) {
+  return scanOf(await require('./project-map.js').walkFolder(root, { signal, deadline, cap: SNAP_FILES * 2, describe: false, scan: true }));
 }
-async function ensureRepo(project, dir, log = () => {}, signal) {
+const scanOf = w => ({ nested: w.scan.nested, files: w.scan.files, bytes: w.scan.bytes, timedOut: w.timedOut, full: w.full });
+// walk：同一次开聊里 node-hybrid 已经走过的那一趟（walkFolder 的结果），给了就不再遍历；run 是跑 Git 的函数（测试打桩记参数）
+// 存底分批（local/snap-build.js）：先建在 .loop-building/.git，每 5000 个文件写一次索引；中止、关机后再调用从断点接着存，建完才改名成 .git。
+// 同一个文件夹同时只建一份，后来的等前一个（预存和开聊撞上时，开聊接着等这一份）。onProgress({ done, total, phase })
+async function ensureRepo(project, dir, log = () => {}, signal, { walk, run: runGit = git, onProgress } = {}) {
   const root = require('./node-config.js').folderRoot(project.path, dir);
+  return snapBuild.once(root, () => buildRepo(root, log, signal, { walk, runGit, onProgress }), { signal });
+}
+async function buildRepo(root, log, signal, { walk, runGit, onProgress }) {
   if (fs.existsSync(path.join(root, '.git'))) return root;
   try { gitBinary(); } catch { throw Error('派任务需要本机装 Git：回环先用它给文件夹存一份快照，改动你批准了才合进去。装好 Git（git-scm.com）后再派；主控对话和 Code 会话不受影响'); }
-  const { nested, files, bytes } = scanFolder(root);
-  if (nested.length) {
-    const names = nested.slice(0, 3).map(p => path.relative(root, p)).join('、') + (nested.length > 3 ? ' 等' : '');
-    // 正常不会走到这里：VPS 按项目地图把单子分到子项目（N1 ①）。走到了说明地图还没整理好（刚加的文件夹、或节点是旧版）
-    throw Error(`「${path.basename(root)}」里面有 ${nested.length} 个项目（${names}），回环正在认这个文件夹里有什么：过一两分钟再派，会自动分到具体的那一个。主控对话和 Code 会话照样能看整个文件夹`);
+  const resume = snapBuild.isBuilding(root);
+  if (!resume) {
+    // 别处那一趟带了时限、没数完：重数一遍（不设时限）
+    const { nested, files, bytes, full } = walk && !walk.timedOut ? scanOf(walk) : await scanFolder(root, { signal });
+    if (nested.length) {
+      const names = nested.slice(0, 3).map(p => path.relative(root, p)).join('、') + (nested.length > 3 ? ' 等' : '');
+      // 正常不会走到这里：VPS 按项目地图把单子分到子项目（N1 ①）。走到了说明地图还没整理好（刚加的文件夹、或节点是旧版）
+      throw Error(`「${path.basename(root)}」里面有 ${nested.length} 个项目（${names}），回环正在认这个文件夹里有什么：过一两分钟再派，会自动分到具体的那一个。主控对话和 Code 会话照样能看整个文件夹`);
+    }
+    if (files > SNAP_FILES || bytes > SNAP_BYTES || full) throw Error(`「${path.basename(root)}」文件太多（依赖和引擎缓存之外超过 ${SNAP_FILES / 10000} 万个或 ${SNAP_BYTES / 1024 ** 3} GB），自动存快照会很慢：请在这个文件夹里自己 git init、配好 .gitignore 并提交一次，再派`);
   }
-  if (files > SNAP_FILES || bytes > SNAP_BYTES) throw Error(`「${path.basename(root)}」文件太多（超过 ${SNAP_FILES} 个或 2 GB），自动存快照会很慢：请在这个文件夹里自己 git init、配好 .gitignore 并提交一次，再派`);
-  log('第一次给这个文件夹派任务：先存一份快照（git，只在本机），之后的改动都能审阅、撤销');
-  const g = args => git(root, args, { signal });
+  signal?.throwIfAborted();
+  log(resume ? '上次给这个文件夹存的快照没存完：接着往下存' : '第一次给这个文件夹派任务：先存一份快照（git，只在本机），之后的改动都能审阅、撤销');
+  const inside = snapBuild.inBuilding(root, (cwd, args) => runGit(cwd, args, { signal, timeout: 600000 })); // 一批 5000 个文件在冷的机械盘上可能超过两分钟
   try {
-    await g(['init', '-q']);
-    // 依赖、缓存目录不进快照：写在 .git/info/exclude 里，不动你文件夹里的文件
-    fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\n# 回环自动建快照时排除\n' + HEAVY.map(n => n + '/').join('\n') + '\n*.log\nThumbs.db\n.DS_Store\n');
-    await g(['add', '-A']);
-    await g(['-c', 'user.name=回环', '-c', 'user.email=loop@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '--no-verify', '-m', '回环：第一次派任务前的快照']);
+    if (!resume) {
+      const gitDir = await snapBuild.initFolder(root, (cwd, args) => runGit(cwd, args, { signal })); // 已关掉 Git 自动整理
+      // 依赖、缓存目录不进快照：写在 .git/info/exclude 里，不动你文件夹里的文件（引擎缓存由 buildFirst 按工程类型补）
+      fs.appendFileSync(path.join(gitDir, 'info', 'exclude'), '\n# 回环自动建快照时排除\n' + HEAVY.map(n => n + '/').join('\n') + '\n*.log\nThumbs.db\n.DS_Store\n');
+    }
+    await snapBuild.buildFirst({ root, run: args => inside(root, args), signal, onProgress, message: '回环：第一次派任务前的快照' });
+    await snapBuild.finishFolder(root);
   } catch (e) {
-    // 建到一半失败：把刚建的 .git 删掉，文件夹恢复原样，下次再试
-    try { fs.rmSync(path.join(root, '.git'), { recursive: true, force: true }); } catch { /* 删不掉就留着，下次 projectRoot 会认出来 */ }
+    // 中止（关回环、点跳过）或已经存进去一部分（比如某一批超时）：留着 .loop-building，下次从断点接着存；
+    // 一批都没存进去的失败：删掉重来，文件夹恢复原样
+    if (signal?.aborted || snapBuild.hasProgress(root)) throw Object.assign(Error('给文件夹存快照中途停了，下次接着存：' + e.message), { detail: e.detail });
+    snapBuild.dropFolder(root);
     throw Object.assign(Error('给文件夹存快照失败，文件夹没被改动：' + e.message), { detail: e.detail });
   }
   return root;
+}
+/**
+ * 预存（存底不卡对话 D）：选好文件夹就在后台存底，和用户打字同时进行。跟开聊时的 code-base.ensureLocal 走同一套：
+ * 视频文件夹只存小文件（node-hybrid），其余整个存（ensureRepo）。同一个文件夹同时只跑一份，开聊时如果正在存就接着等这一份。
+ * 已经是 Git 仓库（用户自己的或已存好的）直接返回，不碰它。
+ */
+async function prestore(project, dir, { signal, onProgress, log = () => {} } = {}) {
+  const root = require('./node-config.js').folderRoot(project.path, dir);
+  return snapBuild.once(root, async () => {
+    const gitDir = path.join(root, '.git');
+    if (fs.existsSync(gitDir) && !fs.existsSync(path.join(gitDir, hybridMod.MARK))) return { root, hybrid: false };
+    const share = {};
+    // 后台预存：遍历不设时限，Git 降低优先级（Windows BELOW_NORMAL），不跟前台抢盘
+    const low = (cwd, args, o = {}) => git(cwd, args, { ...o, lowerPriority: true });
+    const h = await hybridMod.prepare(project, dir, { log, git: (cwd, args) => low(cwd, args, { signal }), gitBinary, signal, share, onProgress, deadline: Infinity });
+    if (h) return { root, hybrid: true };
+    await ensureRepo(project, dir, log, signal, { walk: share.walk, onProgress, run: low });
+    return { root, hybrid: false };
+  }, { signal });
 }
 async function withJobPower(config, power, job) {
   const monitor = await power(config.preventIdleSleep !== false);
@@ -452,8 +474,9 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
     // 普通仓库不需要两次调用 folderRoot 判定是否要初始化。下面仍对所有项目做严格的根目录和元数据校验。
     const gitDir = path.join(project.path, '.git');
     if (!fs.existsSync(gitDir) || fs.existsSync(path.join(gitDir, hybridMod.MARK))) {
-      hybrid = await hybridMod.prepare(project, dir, { log, git: (cwd, args) => git(cwd, args, { signal }), gitBinary });
-      if (!hybrid) await ensureRepo(project, dir, log, signal);
+      const share = {}; // 同一单只遍历一次：判断视频文件夹那一趟的结果交给 ensureRepo 接着用
+      hybrid = await hybridMod.prepare(project, dir, { log, git: (cwd, args) => git(cwd, args, { signal }), gitBinary, signal, share });
+      if (!hybrid) await ensureRepo(project, dir, log, signal, { walk: share.walk });
     }
     const { root, head } = await projectInfo(project.path, dir, {
       profiles: Boolean(spec.accountSlot) || process.env.VPSC_EDITION === 'loop', signal,
@@ -979,4 +1002,4 @@ async function verifyProject({ dir, project, request, signal, accountMode, bwrap
     await fsp.rm(tmp, { recursive: true, force: true, maxRetries: 3 });
   }
 }
-module.exports = { ensureRepo, previewArchive, workRoot, diskSpace, sweepIdle, withJobPower, verifyProject, git, missingLock, contained, digest, patchBytes, runJob, sweep, sweepKept, keepCopy, zeroList, redactDeep };
+module.exports = { ensureRepo, prestore, scanFolder, previewArchive, workRoot, diskSpace, sweepIdle, withJobPower, verifyProject, git, missingLock, contained, digest, patchBytes, runJob, sweep, sweepKept, keepCopy, zeroList, redactDeep };

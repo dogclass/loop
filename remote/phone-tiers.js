@@ -82,6 +82,9 @@ module.exports = Object.freeze({
   'GET /flow/code/caps': 'view',
   'GET /flow/code/envs': 'view',
   'GET /flow/code/commands': 'pc',
+  // 外置存底（存底不卡对话 F）：列表、删除、改位置只在电脑设置页
+  'GET /flow/code/snap-stores': 'pc',
+  'POST /flow/code/snap-stores': 'pc',
   'GET /flow/code/sessions': 'view',
   'GET /flow/code/session': 'view',
   'GET /flow/code/events': 'view',
@@ -109,6 +112,9 @@ module.exports = Object.freeze({
   'POST /flow/code/session#plan-revise': 'act',
   'POST /flow/code/session#plan-discard': 'act',
   'POST /flow/code/session#add-dir': 'pc',
+  'POST /flow/code/session#skip-snap': 'pc', // 存底不卡对话 C：这一轮先不存底
+  'POST /flow/code/session#folder-nosnap': 'pc', // 已定第 6 条：这个文件夹不存底
+  'POST /flow/code/session#prestore': 'pc', // 存底不卡对话 D：选好文件夹就后台预存
   'POST /flow/code/session#clear-phone-allows': 'pc',
   'POST /flow/code/session#terminal': 'pc',
   'POST /flow/code/session#terminal-import': 'pc',

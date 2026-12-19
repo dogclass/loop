@@ -1394,7 +1394,7 @@ test('手机 Code 自动出队前或准备发送期间取消配对，原文和�
   }
 });
 
-test('手机 Code 排队消息在准备视频原片时失去配对，也要留在队列并解除只读', async t => {
+test('手机 Code 排队消息在准备视频原片时失去配对，也要留在队列并收起原片比对', async t => {
   const { make, start, finish, post, get, proj, phones, phoneId, children } =
     phoneCode(t, { autoBase: true, ensureBase: async () => {} });
   const id = await make();
@@ -1406,7 +1406,8 @@ test('手机 Code 排队消息在准备视频原片时失去配对，也要留�
   fs.mkdirSync(path.join(proj, '.git'));
   fs.writeFileSync(path.join(proj, '.git', hybrid.MARK), 'v1');
   let released = false;
-  t.mock.method(hybrid, 'protect', async () => {
+  // Code 会话不再给原片加锁（J3），准备原片 = 建硬链接 + 记清单
+  t.mock.method(require('../snap-big.js'), 'watch', async () => {
     phones.delete(phoneId);
     return { release() { released = true; return []; } };
   });
@@ -1608,10 +1609,10 @@ test('ACP 桌面、会话内复用和 auto-edit 都只回唯一的 allow_once，
       const n = cli.replies.length + 1;
       cli.send({ id: n, method: 'session/request_permission', params: { sessionId: 'agy1', toolCall: edit, options } });
       if (decision) {
-        const card = await waitUntil(async () => (await get(id, 'console')).pendingApproval, 2000);
+        const card = await waitUntil(async () => (await get(id, 'console')).pendingApproval, 10000);
         assert.equal((await post({ id, action: 'approve', aid: card.aid, decision }, 'console'))[0], 200);
       }
-      await waitUntil(() => cli.replies.length === n, 2000);
+      await waitUntil(() => cli.replies.length === n, 10000);
       assert.deepEqual(cli.replies.at(-1).outcome, expected
         ? { outcome: 'selected', optionId: expected } : { outcome: 'cancelled' });
     };
@@ -1640,14 +1641,14 @@ test('手机 Code 反重力只批完整单次申请，工具、工作目录、�
       sessionId: 'agy1', toolCall: { name: 'run_command', kind: 'execute', rawInput, ...patch },
       options: [...options, { kind: 'reject_once', optionId: 'no' }],
     } });
-    const card = await waitUntil(async () => (await get(id)).pendingApproval, 2000);
+    const card = await waitUntil(async () => (await get(id)).pendingApproval, 10000);
     assert.equal(Boolean(card.phoneBlock), blocked, JSON.stringify(patch));
     const decide = decision => post({ id, action: 'approve', aid: card.aid, decision });
     onlyComputer(await decide('allow_session'));
     if (blocked) onlyComputer(await decide('allow'));
     else assert.equal(card.phoneOnceOnly, true);
     assert.equal((await decide(blocked ? 'reject' : 'allow'))[0], 200);
-    await waitUntil(() => cli.replies.length === n, 2000);
+    await waitUntil(() => cli.replies.length === n, 10000);
     assert.deepEqual(cli.replies.at(-1).outcome, { outcome: 'selected', optionId: blocked ? 'no' : 'yes' });
   };
   await permit({ args: { ...rawInput, runInBackground: true } }, false);

@@ -340,6 +340,8 @@ test('节点收到取消就中止快照，不等同批的仓库清理，也不�
   });
   t.mock.method(require('../../local/node-apply.js'), 'pruneJobs', async () => { stoppedBeforePrune = signal.aborted; });
   const run = t.mock.method(w.codeSessions._t.driver, 'runTurn', async () => ({}));
+  // 这里测「先拍再开跑」那条路（执行者拦不住写时）；写闸门那条路（先开跑、快照后台拍）见 remote/test/code-node.test.js
+  t.mock.method(w.codeSessions._t.driver, 'gateSupport', () => ({ ok: false }));
   const [code, start] = await e.post('/flow/code/session', {
     action: 'send', env: 'node:worker-e2e', project: 'demo', executor: 'codex', text: '只等快照',
   });

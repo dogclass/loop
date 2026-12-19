@@ -3893,3 +3893,85 @@ test('修补10 第二次存盘后执行程序不见了：open 报错，会话和
   assert.equal(fs.existsSync(forksDir) ? fs.readdirSync(forksDir).length : 0, 0);
   assert.equal(b.f._t.jobs().length, 0, '没开跑不得改派');
 });
+
+test('外置存底的文件夹（没有 .git）也能单跳：开副本、核对原目录、带回、删副本，和文件夹里 .git 的结果一样；执行者环境没有 GIT_DIR', async (t) => {
+  const codeBase = require('../code-base.js');
+  const snapStore = require('../snap-store.js');
+  // 外置存底不能放系统临时目录（AppData 里，受保护）：放 VPSC_TEST_TMP，没设就放主目录
+  const extBase = process.env.VPSC_TEST_TMP || (process.platform === 'win32' ? os.homedir() : os.tmpdir());
+  const run = async (ext) => {
+    const top = fs.realpathSync(fs.mkdtempSync(path.join(extBase, 'solo-ext-')));
+    t.after(() => fs.promises.rm(top, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }));
+    const projDir = path.join(top, 'repo'), stores = path.join(top, 'stores');
+    fs.mkdirSync(projDir, { recursive: true });
+    const a = await setupLoopFlow(t, { projectPath: projDir, verify: null });
+    let store = null;
+    if (ext) {
+      fs.writeFileSync(path.join(projDir, 'app.js'), 'const v = 1;\n');
+      fs.writeFileSync(path.join(projDir, 'old.js'), 'remove me\n');
+      ({ store } = await codeBase.ensureLocal(projDir, a.conf, undefined, { ext: true, storeRoot: stores }));
+      assert.equal(store.kind, 'ext');
+      assert.equal(fs.existsSync(path.join(projDir, '.git')), false);
+    } else {
+      gitRepo(projDir, { 'app.js': 'const v = 1;\n', 'old.js': 'remove me\n' }, { localAuthor: true, autocrlf: false });
+    }
+    const probe = path.join(top, 'probe.json');
+    const fakeCli = makeFakeClaudeCli(top, 'fake-claude-ext', [
+      'const fs = require("fs"); const path = require("path"); const args = process.argv.slice(2);',
+      'if (args.includes("--help")) { console.log("--permission-prompt-tool --permission-mode acceptEdits auto plan default"); process.exit(0); }',
+      `fs.writeFileSync(${JSON.stringify(probe)}, JSON.stringify({ cwd: process.cwd(), gitDir: process.env.GIT_DIR || null, workTree: process.env.GIT_WORK_TREE || null }));`,
+      'fs.writeFileSync(path.join(process.cwd(), "app.js"), "const v = 2;\\n");',
+      'fs.writeFileSync(path.join(process.cwd(), "new.js"), "export const n = 1;\\n");',
+      'fs.unlinkSync(path.join(process.cwd(), "old.js"));',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sid-ext", model: "claude-sonnet-4-6" }));',
+      'console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "改好了" }] } }));',
+      'console.log(JSON.stringify({ type: "result", session_id: "sid-ext", total_cost_usd: 0.01 }));',
+    ]);
+    const cs = makeCodeSession({
+      HOME: a.root, CONF_DIR: a.conf, NAME_RE: /^[\w-]+$/, usage: a.f.usage, getCfg: a.f.cfg,
+      local: { env: { VPSC_LOCAL_CONTROL: '1' }, dirs: () => [projDir] }, bins: { claude: fakeCli }, autoBase: false,
+      ...(ext && { snapStoreRoot: stores }),
+    });
+    t.after(() => cs.close());
+    a.f.setCodeSolo(cs.soloApi);
+    cs.events.on('solo_turn', (ev) => a.f.soloTurnEnded(ev));
+    const mcp = loadBridge(a.conf, a.f.handle, { chat: 'chat1', env: { VPSC_LOCAL_CONTROL: '1' } });
+    const openMsg = await mcp.call('solo', { action: 'open', executor: 'claude', prompt: '改 app、加 new、删 old', cwd: projDir });
+    const sid = openMsg.match(/已开单跳会话 (cs[\w-]+)/)[1];
+    const s = cs._t.sessions.get(sid);
+    const forkRoot = s.solo.origin.forkRoot;
+    if (ext) {
+      assert.equal(s.forkOf.store?.gitDir, store.gitDir, '副本记下原目录的外置存底');
+      assert.equal(s.solo.origin.ext, true);
+      assert.equal(flowSolo.normDirKey(s.solo.origin.gitCommonDir), flowSolo.normDirKey(store.gitDir), 'git-common-dir 认的是外置存底');
+    }
+    await waitUntil(() => !['running', 'checking'].includes(s.solo.state));
+    await a.f._t.soloMod.whenIdle(sid);
+    const seen = JSON.parse(fs.readFileSync(probe, 'utf8'));
+    assert.equal(flowSolo.normDirKey(seen.cwd).startsWith(flowSolo.normDirKey(path.join(a.conf, 'flow'))), true, '执行者在副本里跑');
+    assert.deepEqual([seen.gitDir, seen.workTree], [null, null], '执行者环境里没有 GIT_DIR / GIT_WORK_TREE');
+    assert.equal(fs.existsSync(path.join(projDir, '.git')), !ext, '外置存底的文件夹仍然没有 .git');
+    if (ext) {
+      const wts = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: projDir, env: snapStore.gitOpts(store).env, encoding: 'utf8', windowsHide: true });
+      assert.equal(wts.split(/\r?\n/).filter((l) => l.startsWith('worktree ')).length, 1, '副本从存底的 worktree 登记里删掉');
+      assert.equal(s.store?.gitDir, store.gitDir, '回到原目录后按外置存底用');
+    } else {
+      assert.equal(s.store, undefined);
+    }
+    return {
+      state: s.solo.state,
+      reasonCode: s.solo.reasonCode || '',
+      files: (s.solo.result?.files || []).map((f) => f.path).sort(),
+      app: fs.readFileSync(path.join(projDir, 'app.js'), 'utf8'),
+      added: fs.readFileSync(path.join(projDir, 'new.js'), 'utf8'),
+      oldGone: !fs.existsSync(path.join(projDir, 'old.js')),
+      forkGone: !fs.existsSync(forkRoot),
+      cwdBack: flowSolo.normDirKey(s.cwd) === flowSolo.normDirKey(projDir),
+      jobs: a.f._t.jobs().length,
+    };
+  };
+  const folderRes = await run(false);
+  const extRes = await run(true);
+  assert.equal(folderRes.state, 'done');
+  assert.deepEqual(extRes, folderRes);
+});

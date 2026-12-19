@@ -302,6 +302,7 @@ function checkHello(x) {
   if (x.codeImages !== undefined) bool(x.codeImages, 'codeImages');
   // UX-C ①a：节点会话按轮快照 / 撤销 / 分叉 / 独立副本；终端互切；工作流单按文件撤销（②）
   if (x.codeSnapshot !== undefined) bool(x.codeSnapshot, 'codeSnapshot');
+  if (x.codeWriteGate !== undefined) bool(x.codeWriteGate, 'codeWriteGate'); // 存底不卡对话 I：轮前快照能挂到写闸门后面（认 spec.snap.gate）
   if (x.codeSafeRewind !== undefined) bool(x.codeSafeRewind, 'codeSafeRewind');
   if (x.codeSafeRewind2 !== undefined) bool(x.codeSafeRewind2, 'codeSafeRewind2');
   if (x.codeTerminal !== undefined) bool(x.codeTerminal, 'codeTerminal');
@@ -1181,8 +1182,9 @@ function checkCodeTurnSpec(x) {
   // 分叉会话跑在节点的独立副本里：只给副本编号，路径节点自己拼
   if (x.forkId !== undefined) need(typeof x.forkId === 'string' && /^cs[\w-]{8,80}$/.test(x.forkId), 'forkId');
   if (x.snap !== undefined) {
-    fields(x.snap, ['base', 'prev'], 'snap');
+    fields(x.snap, ['base', 'prev', 'gate'], 'snap');
     if (x.snap.base !== undefined) bool(x.snap.base, 'snap.base');
+    if (x.snap.gate !== undefined) bool(x.snap.gate, 'snap.gate');
     if (x.snap.prev !== undefined) need(typeof x.snap.prev === 'string' && SNAP_SHA.test(x.snap.prev), 'snap.prev');
   }
   fields(x, ['sessionId', 'turnN', 'seq', 'project', 'subdir', 'refProjects', 'executor', 'model', 'effort', 'slot', 'permMode', 'prompt', 'sid', 'expectResume', 'sessionAllows', 'todos', 'images', 'snap', 'forkId', 'windowProof'], 'codeTurn');
@@ -1403,7 +1405,11 @@ function checkCodeResult(x) {
   }
   if (x.context !== undefined && x.context !== null) checkCodeContextPatch(x.context, 'context');
   if (x.snap !== undefined) {
-    fields(x.snap, ['isGit', 'base', 'start', 'end'], 'snap');
+    fields(x.snap, ['isGit', 'base', 'start', 'end', 'noSnap', 'noSnapText', 'noHook'], 'snap');
+    // 写闸门那一轮没拍成轮前快照（不能一键恢复）：原因编号 + 大白话；noHook = Claude 钩子没生效过
+    if (x.snap.noSnap !== undefined) need(typeof x.snap.noSnap === 'string' && /^[a-z]{1,20}$/.test(x.snap.noSnap), 'snap.noSnap');
+    if (x.snap.noSnapText !== undefined) str(x.snap.noSnapText, 'snap.noSnapText', 300);
+    if (x.snap.noHook !== undefined) bool(x.snap.noHook, 'snap.noHook');
     bool(x.snap.isGit, 'snap.isGit');
     for (const k of ['base', 'start', 'end']) if (x.snap[k] !== undefined) need(typeof x.snap[k] === 'string' && SNAP_SHA.test(x.snap[k]), 'snap.' + k);
   }

@@ -80,3 +80,45 @@ test('同步成子项目：编号稳定、合规，路径对上的沿用原设�
   assert.ok(map.sameChildren(again, map.syncChildren(again, parent, { ...m, places: m.places.filter(p => p.rel !== 'tool') })));
   assert.deepEqual(map.syncChildren(again, parent, null).map(p => p.id), ['demo1', 'zzz'], '不再是大文件夹 → 子项目全撤');
 });
+
+// ---- 存底不卡对话 A：一趟遍历出全部结论；收 signal 和截止时间 ----
+test('walkFolder 一趟出全部结论：项目地图统计、套着的项目、大文件清单各按原规矩算', async (t) => {
+  const { root, put } = tree(t);
+  put('大压缩包.zip', 'z');
+  const w = await map.walkFolder(root, { scan: true, big: { test: (name) => /\.(mp4|mov|zip)$/.test(name), skipDirs: new Set(['node_modules', '.git']), outDir: '输出' } });
+  assert.equal(w.timedOut, false);
+  assert.equal(w.mediaFiles, 3, '输出/ 里的成片也算进统计（和原来的 describe 一样）');
+  assert.equal(w.files, 12, '.git、node_modules、.cache 不算');
+  assert.deepEqual(w.scan.nested, [path.join(root, 'app')], '套着的 Git 项目记下来、不往里数');
+  assert.equal(w.scan.files, 10, '存底前数文件：跳过依赖缓存和套着的项目');
+  assert.deepEqual(w.big.sort(), ['宣传视频/第3集/镜头1.mp4', '宣传视频/第4集/镜头1.mov', '大压缩包.zip'].sort(), '输出文件夹不算');
+  assert.equal(map.kindOf(w), 'video', '音视频占大头');
+});
+
+test('describe 收 signal 和截止时间：中止就抛出，到点按已数到的估', async (t) => {
+  const { root } = tree(t);
+  const ac = new AbortController(); ac.abort();
+  await assert.rejects(map.describe(root, false, { signal: ac.signal }), { name: 'AbortError' });
+  const d = await map.describe(root, false, { deadline: Date.now() - 1 });
+  assert.equal(d.capped, true);
+  assert.equal(d.files, 0);
+  assert.match(d.summary, /^0\+ 个文件/);
+});
+
+test('遍历被中止后真的停下：读目录的次数不再涨', async (t) => {
+  const { root, put } = tree(t);
+  for (let i = 0; i < 40; i++) put(`多/d${i}/a.txt`);
+  let reads = 0;
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+  const LAG = 15; // 每读一个目录慢一点，模拟 USB 机械盘
+  const opendir = fs.promises.opendir;
+  t.mock.method(fs.promises, 'opendir', async (...a) => { reads++; await delay(LAG); return opendir(...a); });
+  const ac = new AbortController();
+  const p = map.walkFolder(root, { signal: ac.signal });
+  for (const end = Date.now() + 5000; reads < 3 && Date.now() < end;) await delay(5);
+  ac.abort();
+  await assert.rejects(p, { name: 'AbortError' });
+  const at = reads;
+  for (const end = Date.now() + 200; Date.now() < end; await delay(10)) assert.equal(reads, at, '中止后没有再读目录');
+  assert.ok(at < 40);
+});

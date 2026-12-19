@@ -34,7 +34,8 @@ test('分级表覆盖读写、每个动作，路径、方法和动作必须完�
     const [verb, route] = key.split(' '), [p, action] = route.split('#');
     assert.equal(level(verb, p, action), value);
     if (p.startsWith('/flow/code/') && !action) {
-      const desktop = ['/flow/code/file', '/flow/code/files', '/flow/code/commands'].includes(p);
+      // 外置存底列表（设置页，含本机文件夹路径）只在电脑上看
+      const desktop = ['/flow/code/file', '/flow/code/files', '/flow/code/commands', '/flow/code/snap-stores'].includes(p);
       assert.equal(value, verb === 'GET' && !desktop ? 'view' : 'pc');
     }
   }

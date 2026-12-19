@@ -2843,11 +2843,16 @@ test('电脑启动气泡跟随真实阶段累计已等秒数，新会话没拿�
   now += 2000;
   for (const tick of intervals) tick();
   await pause();
-  assert.match(pad.innerHTML, /选账号.*已等 2 秒/);
+  // 秒数不写进 HTML（写进去每秒都会整块重画、屏幕闪），由每秒的 clocks() 填；这里核计时起点 = 已等 2 秒
+  assert.match(pad.innerHTML, new RegExp('选账号.*class="cm-clock" data-t0="' + (now - 2000) + '"'));
   phase = '拍基线和轮前快照'; now += 3000;
   for (const tick of intervals) tick();
   await pause();
-  assert.match(pad.innerHTML, /拍基线和轮前快照.*已等 5 秒/);
+  assert.match(pad.innerHTML, new RegExp('拍基线和轮前快照.*class="cm-clock" data-t0="' + (now - 5000) + '"'));
+  const html1 = pad.innerHTML; now += 1000;
+  for (const tick of intervals) tick();
+  await pause();
+  assert.equal(pad.innerHTML, html1, '只过了一秒、阶段没变：不整块重画');
   t.value = '下一句'; t.dispatchEvent();
   const stop = h.stop();
   assert.match(pad.innerHTML, /正在停止/);
@@ -2942,7 +2947,7 @@ test('已有会话重发后，迟到的上轮停止应答不覆盖执行机启�
   ack.resolve(stopped);
   await stopping;
   assert.equal(h.CM.sess.running, true);
-  assert.match(h.streamHtml(h.CM.sess), /拍轮前快照.*已等 10 秒/);
+  assert.match(h.streamHtml(h.CM.sess), /拍轮前快照.*class="cm-clock" data-t0="90000"/);
 });
 
 test('电脑等待模型清单时按中止，清单回来也不会发消息', async () => {
@@ -5143,4 +5148,21 @@ test('额度共享缓存：Code 会话一轮结束刷新一次这家这个号（
   assert.deepEqual(calls.at(-1), ['claude', 'a', false]);
   Q.stale('claude', 'a'); await pause();
   assert.deepEqual(calls.at(-1), ['claude', 'a', true], '在前台：马上强制查');
+});
+
+test('存底不卡对话 C：存底进度、跳过、文件夹不存底和没存上底的轮次都有说明，进度行不写走着的秒数', () => {
+  const h = code(() => undefined);
+  const prog = { state: 'running', phase: 'store', done: 1200, total: 10000, startedAt: 5000, waiting: true };
+  const html = h.streamHtml(detail(s1, { running: true, isGit: true, snapProgress: prog }));
+  assert.match(html, /AI 要改文件了，等存底完成/);
+  assert.match(html, /已存 1,200 \/ 共 10,000 个文件/);
+  assert.match(html, /<progress class="cm-snap-bar" max="10000" value="1200"/);
+  assert.match(html, /data-cm="skip-snap"/);
+  assert.match(html, /data-cm="folder-nosnap" data-v="1"/);
+  assert.match(html, /class="cm-clock" data-t0="5000"><\/span>/, '用时交给 cm-clock，HTML 里不写秒数');
+  assert.doesNotMatch(h.streamHtml(detail(s1, { running: false, isGit: true, snapProgress: prog })), /cm-snap/, '不在跑就不显示进度');
+  const off = h.streamHtml(detail(s1, { isGit: true, folderNoSnap: true }));
+  assert.match(off, /设了「不存底」/); assert.match(off, /data-cm="folder-nosnap" data-v="0"/);
+  const t = { n: 1, status: 'completed', changedFiles: [{ path: 'a.txt', add: 1 }], noSnap: { reason: 'skipped', text: '' }, canRevert: false };
+  assert.match(h.streamHtml(detail(s1, { isGit: true, canRevert: true, turns: [t] })), /这一轮没存上底[^<]*你点了「这一轮先不存底」/);
 });

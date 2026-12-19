@@ -589,7 +589,7 @@
   };
 
   // =================================================================== 设置
-  const P = { st: null, ver: '', busy: false, note: '', loadSeq: 0, nodeSeq: 0, relaySeq: 0, cloudSeq: 0 };
+  const P = { st: null, ver: '', busy: false, note: '', loadSeq: 0, nodeSeq: 0, relaySeq: 0, cloudSeq: 0, snap: null, snapSeq: 0 };
   const NODE_EX = ['codex', 'claude', 'agy', 'opencode'];
   function setPaint() {
     const page = document.getElementById('page-settings');
@@ -638,12 +638,13 @@
       ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>选模型建议</h2><p>用自家考题比一比模型。只有点同意才会改选模型表。</p></div>
         <div class="lps-panel" id="lps-exam"></div></section>`}
       <details id="lps-adv" class="lps-adv"${advOpen ? ' open' : ''}>
-        <summary class="lps-adv-sum"><span class="lps-grp-h">高级</span><span class="muted">挑号、按量 API、工作流、插件、${window.LoopPhone ? '' : '飞书私聊、'}云端账号与手机接力</span></summary>
+        <summary class="lps-adv-sum"><span class="lps-grp-h">高级</span><span class="muted">挑号、按量 API、工作流、${window.LoopPhone ? '' : '存底、'}插件、${window.LoopPhone ? '' : '飞书私聊、'}云端账号与手机接力</span></summary>
         <div class="lps-adv-body">
           <section class="lps-sec"><div class="lps-l"><h2>挑号</h2><p>同一家有好几个号时，派单怎么挑。</p></div>${pick}</section>
           ${typeof gwLoopPanel === 'function' ? `<section class="lps-sec"><div class="lps-l"><h2>按量 API</h2><p>用自己的按量账号，请先去「AI 账号」登录。这里管理另外配置的套餐和每单上限。</p></div>${gwLoopPanel()}</section>` : ''}
           <section class="lps-sec"><div class="lps-l"><h2>工作流</h2><p>自动选模型、接入 Claude / 反重力、派单记录和用量。</p></div>
             <div class="lps-panel">${textRow()}<div class="lps-field lps-row"><button class="btn sm" data-lp-view="set">工作流设置</button><button class="btn sm" data-lp-view="log">记录与用量</button>${window.LoopPhone ? '' : '<button class="btn sm" data-lp-view="log" data-lp-products="1">产品</button>'}<button class="btn sm" data-lp-view="jobs">全部派单记录</button></div></div></section>
+          ${window.LoopPhone ? '' : snapSec()}
           ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>产品归组</h2><p>选择账本里一起统计的仓库。</p></div>
             <div class="lps-panel" id="lps-products"></div></section>`}
           ${window.LoopPhone ? '' : `<section class="lps-sec"><div class="lps-l"><h2>闭环数据</h2><p>默认关闭，随时可以导出或清除记录。</p></div>
@@ -773,6 +774,28 @@
     if (!pol) return '';
     return `<div class="lps-field"><p class="lpa-note bad" role="status">需同意新版政策：隐私政策和用户协议有重要更新，同意前业务信号、额度和手机接力都先停用，本机功能照常。</p>
       <div class="lps-row"><button class="btn primary sm" data-lps="cloud-policy">查看并同意</button></div></div>`;
+  }
+  // 存底（存底不卡对话 F / J1）：Code 页给不是 Git 仓库的文件夹存的底放在文件夹外面，这里看占用、手动删
+  async function snapLoad() {
+    const seq = ++P.snapSeq;
+    const r = await vps('/flow/code/snap-stores').catch(e => ({ failed: err(e) }));
+    if (seq === P.snapSeq) { P.snap = r || { failed: '没读到' }; setPaint(); }
+  }
+  function snapSec() {
+    const s = P.snap;
+    let body;
+    if (!s) body = skel('panel', '读取中…');
+    else if (s.failed) body = `<p class="lpa-note bad">读取失败：${esc(s.failed)}</p><button class="btn sm" data-lps="snap-load">重新读取</button>`;
+    else {
+      const rows = (s.stores || []).map(x => `<div class="lps-li"><span class="mono" title="${esc(x.path)}">${esc(x.path)}</span>
+        <span class="muted">${esc([x.bytes == null ? '' : fmtBytes(x.bytes), x.files ? x.files + ' 个文件' : '', x.lastUsed ? agoText(x.lastUsed) + '用过' : '', x.sessions ? x.sessions + ' 个会话在用' : ''].filter(Boolean).join(' · '))}</span>
+        ${x.missing ? '<span class="lp-pill warn">文件夹不在了</span>' : ''}
+        <button class="btn sm ghost" data-lps="snap-del" data-id="${esc(x.id)}" aria-label="删除 ${esc(x.path)} 的存底">删除</button></div>`).join('');
+      body = `<div class="lps-field"><span class="lps-lab">各文件夹的存底</span><div class="lps-list">${rows || '<div class="lps-li muted">还没有：在 Code 页对不是 Git 仓库的文件夹开聊，就会在这里多一份。</div>'}</div></div>
+        <p class="muted">存放位置：${s.root ? `<span class="mono">${esc(s.root)}</span>` : `默认在各文件夹所在那块盘的 <span class="mono">${esc(s.defaultRoot || '.loop-store')}</span>`}</p>`;
+    }
+    return `<section class="lps-sec"><div class="lps-l"><h2>存底</h2><p>Code 页给不是 Git 仓库的文件夹存一份底，改坏了能一键恢复；存在文件夹外面，不往文件夹里放 .git。文件夹不在了 30 天后、90 天没用过会自动删。</p></div>
+      <div class="lps-panel">${body}</div></section>`;
   }
   function cloudSec() {
     const cl = P.cloud;
@@ -969,6 +992,7 @@
     if (!window.LoopPhone) window.loopDataSettings?.();
     if (!window.LoopPhone) window.flowProducts?.settings();
     if (!window.LoopPhone) window.examSettings?.();
+    if (!window.LoopPhone) snapLoad();
     if (S.features?.plugins) window.pluginSettings?.load();
     if (typeof GW === 'object') GW.paint = setPaint;
     // 各卡片各自更新。云端或检查更新慢时也能操作本机设置。
@@ -1113,6 +1137,14 @@
       document.getElementById('local-node')?.scrollIntoView({ block: 'start' });
     },
     uncool: async (b) => { await vps('/flow/cool', { method: 'POST', body: { action: 'clear', key: b.dataset.k } }); toast('已取消标记', 'ok'); settings(); },
+    'snap-load': () => { P.snap = null; setPaint(); return snapLoad(); },
+    'snap-del': async (b) => {
+      const x = (P.snap?.stores || []).find(s => s.id === b.dataset.id);
+      if (!x || !await ask('删除这份存底？', { html: `<span class="mono">${esc(x.path)}</span><br>删掉后，用到它的会话将不能再一键恢复${x.sessions ? `（现在有 ${esc(x.sessions)} 个会话在用）` : ''}。文件夹本身不动；下次在这个文件夹开聊会重新存一份。`, ok: '删除' })) return;
+      b.disabled = true;
+      await vps('/flow/code/snap-stores', { method: 'POST', body: { action: 'remove', id: x.id } });
+      toast('已删除这份存底', 'ok'); await snapLoad();
+    },
     'go-accounts': () => go('claude'),
     'ob-reset': () => { window.lpObReset(); toast('新任务页会重新显示上手清单', 'ok'); },
     keys: () => window.lpKeys?.sheet(),

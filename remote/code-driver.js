@@ -26,6 +26,7 @@ const { open: openCodex } = require('./code-codex.js');
 const picker = require('./flow-chat-pick.js');
 const { redactStyle } = require('./flow-private-output.js');
 const { readJson, writeJson } = require('./jsonfile.js');
+const writeGate = require('./code-write-gate.js');
 
 const NON_CLAUDE_BREAKDOWN_REASON = '这家 CLI 不提供按来源的分项';
 const CLAUDE_TASK_TOOLS = ['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'];
@@ -562,6 +563,7 @@ function createCodeDriver({
   const ctxProcs = new Map();
   const activeProbeProcs = new Set();
   const permHandlers = new Map(); // token -> { sessionId, fn }
+  const gateHandlers = new Map(); // 写闸门钩子令牌（只能等闸门，不能批准任何操作）-> { sessionId, fn }
   let closed = false;
 
   // 慢探测（Claude 默认工具、反重力 ACP 模式，各要 5 秒上下）结果落盘：重启后先用盘上的，后台再探一次刷新。
@@ -641,11 +643,11 @@ function createCodeDriver({
   let permUrl = '';
   let permStarting = null;
 
-  function findPermEntry(tok) {
+  function findPermEntry(tok, map = permHandlers) {
     if (!/^[0-9a-f]{48}$/.test(tok)) return null;
     const tokBuf = Buffer.from(tok);
     let matched = null;
-    for (const [k, entry] of permHandlers.entries()) {
+    for (const [k, entry] of map.entries()) {
       const keyBuf = Buffer.from(k);
       if (keyBuf.length === tokBuf.length && crypto.timingSafeEqual(tokBuf, keyBuf)) {
         matched = { token: k, ...entry };
@@ -659,6 +661,7 @@ function createCodeDriver({
     if (permStarting) return permStarting;
     permStarting = new Promise((resolve, reject) => {
       const srv = http.createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/gate') return serveGate(req, res);
         if (req.method !== 'POST' || req.url !== '/code-perm') {
           res.writeHead(404, { 'content-type': 'application/json' });
           return res.end(JSON.stringify({ error: 'not found' }));
@@ -754,6 +757,50 @@ function createCodeDriver({
     for (const [tok, entry] of [...permHandlers.entries()]) {
       if (entry.sessionId === k && (!fn || entry.fn === fn)) permHandlers.delete(tok);
     }
+  }
+
+  // 写闸门（存底不卡对话 B2）：Claude 的 PreToolUse 钩子长等待到这里，闸门开了（或跳过 / 失败）回 {go:true}。
+  // 令牌和批准用的分开：钩子令牌只能「等」，拿到了也批不了任何操作。
+  function serveGate(req, res) {
+    const reply = (code, body) => { if (!res.destroyed) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); } };
+    const matched = findPermEntry(String(req.headers['x-code-gate-token'] || ''), gateHandlers);
+    if (!matched) { req.resume(); return reply(403, { go: false, reason: '令牌不对或本轮已结束' }); }
+    const chunks = [];
+    let bytes = 0;
+    req.on('data', (c) => { bytes += c.length; if (bytes <= 16 * 1024) chunks.push(c); });
+    req.on('end', async () => {
+      if (bytes > 16 * 1024) return reply(413, { go: false, reason: '请求过大' });
+      let payload = {};
+      try { payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) || {}; } catch { return reply(400, { go: false, reason: '请求格式错误' }); }
+      const current = gateHandlers.get(matched.token);
+      if (!current) return reply(403, { go: false, reason: '本轮已结束' });
+      try {
+        const file = typeof payload.path === 'string' && payload.path.length <= 4096 ? payload.path : '';
+        const r = await current.fn({ toolName: String(payload.tool_name || '').slice(0, 200), toolUseId: String(payload.tool_use_id || '').slice(0, 200), ...(file && { path: file }) });
+        reply(200, r?.go ? { go: true } : { go: false, reason: r?.reason || '本轮已停止' });
+      } catch (e) { reply(200, { go: false, reason: e?.message || '闸门出错' }); }
+    });
+  }
+
+  function registerGateHandler(sessionId, fn) {
+    const token = crypto.randomBytes(24).toString('hex');
+    gateHandlers.set(token, { sessionId: String(sessionId), fn });
+    return token;
+  }
+
+  // 这个执行者 + 权限档能不能「先开聊、写之前再等存底」（不能的退回先存底再开跑，已定第 3 条）
+  function gateSupport(executor, permMode) {
+    const d = DRIVERS[executor];
+    if (!d) return { ok: false, why: '不支持的执行者' };
+    if (permMode === 'plan') return { ok: true }; // 计划档只读
+    if (d.protocol === 'claude-stream') {
+      if (permSocket) return { ok: false, why: '沙箱模式还没接钩子' };
+      const probed = probeExecutorCli(executor, resolveBin(executor)) || {};
+      return probed.supportsSettings ? { ok: true } : { ok: false, why: '这个 Claude 版本不认 --settings，装不了钩子' };
+    }
+    // Codex「自动」档改工作区不发批准请求；反重力没有能拦的「自动」档：都先存底再开跑
+    if (permMode === 'auto') return { ok: false, why: '「自动」档拦不住改文件' };
+    return { ok: true };
   }
 
   // ---------------------------------------------------------------- 执行者二进制与四档权限探测
@@ -892,6 +939,7 @@ function createCodeDriver({
         const hasPermMode = /--permission-mode/i.test(out);
         const supportsAuto = hasPermMode ? /\bauto\b/i.test(permSection) : true;
         const supportsPromptTool = /--permission-prompt-tool/i.test(out);
+        const supportsSettings = /--settings\b/i.test(out); // 写闸门的 PreToolUse 钩子靠它带进去
         let version = /\b(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(out)?.[1] || '';
         if (!version) {
           try {
@@ -900,7 +948,7 @@ function createCodeDriver({
             version = /\b(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(vOut)?.[1] || '';
           } catch { /* --version 不可用时忽略 */ }
         }
-        info = { supportsAuto, supportsPromptTool, ...(version && { version }), probed: true };
+        info = { supportsAuto, supportsPromptTool, supportsSettings, ...(version && { version }), probed: true };
       } else if (driver.protocol === 'codex-app-server') {
         info = { appServer: true, probed: true };
       } else if (driver.protocol === 'acp') {
@@ -1371,6 +1419,34 @@ function createCodeDriver({
     let permCfgDir = '';
     let mcpConfigArg = '';
 
+    // 写闸门（存底不卡对话 B2）：开跑时存底还没好，就用 --settings 带一个 PreToolUse 钩子。不管哪个权限档、子代理里的调用也算，
+    // 每次要写之前先到 /gate 等存底完成；闸门已开的轮不加钩子，平时没有额外开销。
+    const gate = ctx.gate || null;
+    let hook = null;
+    // 视频文件夹（watchPaths）闸门开了也挂钩子：改大文件之前先完整复制一份（J3）
+    if ((gate?.pending || gate?.watchPaths) && permMode !== 'plan') {
+      if (!permSocket && (probeExecutorCli(executor, bin) || {}).supportsSettings) {
+        const calls = [];
+        const token = registerGateHandler(sessionId, async ({ toolName, toolUseId, path: file }) => {
+          if (run.stopped) return { go: false, reason: '本轮已停止' };
+          calls.push({ toolName, toolUseId });
+          return gate.wait({ tool: toolName, paths: file ? [file] : [] });
+        });
+        hook = { token, calls, expect: new Map(), settingsFile: '' };
+      } else if (gate.pending) gate.hookMissed?.('', { beforeOpen: true, why: '装不了钩子' });
+    }
+    // 钩子没生效的判定：一个要等闸门的 tool_use 到它的 tool_result 出来，/gate 都没收到这次调用
+    const checkHook = (block) => {
+      const want = hook.expect.get(block.tool_use_id);
+      hook.expect.delete(block.tool_use_id);
+      let i = hook.calls.findIndex((c) => c.toolUseId && c.toolUseId === block.tool_use_id);
+      if (i < 0) i = hook.calls.findIndex((c) => !c.toolUseId && c.toolName === want.name);
+      if (i >= 0) { hook.calls.splice(i, 1); return; }
+      // 出错的结果不下结论：参数校验没过、被钩子自己拦下（连不上回环）都不会真的写
+      if (block.is_error) return;
+      gate.hookMissed?.(want.name, { beforeOpen: want.pending });
+    };
+
     const permBridgeConfig = {
       mcpServers: {
         vpsc_perm: {
@@ -1404,6 +1480,7 @@ function createCodeDriver({
         '--permission-prompt-tool', 'mcp__vpsc_perm__approve',
       ];
       if (turnImages.length) cliArgs.push('--input-format', 'stream-json');
+      if (hook?.settingsFile) cliArgs.push('--settings', hook.settingsFile);
       if (toolsProbe?.ok && Array.isArray(toolsProbe.tools) && toolsProbe.tools.length) {
         cliArgs.push('--tools', toolsProbe.tools.join(','));
       }
@@ -1510,6 +1587,9 @@ function createCodeDriver({
                 gotText = true;
               } else if (block.type === 'tool_use') {
                 stepCount++;
+                if (hook && block.id && writeGate.needsGate(block.name, block.input)) {
+                  hook.expect.set(block.id, { name: String(block.name || ''), pending: gate.pending });
+                }
                 onStepStart?.({
                   id: block.id,
                   toolName: block.name,
@@ -1559,6 +1639,7 @@ function createCodeDriver({
           if (e.type === 'user' && e.message && Array.isArray(e.message.content)) {
             for (const block of e.message.content) {
               if (block.type === 'tool_result' && block.tool_use_id) {
+                if (hook?.expect.has(block.tool_use_id)) checkHook(block);
                 onStepEnd?.(block.tool_use_id, block.is_error ? 'error' : 'done', { output: toolOutputText(block.content) });
                 if (pendingTaskCreates.has(block.tool_use_id)) {
                   const meta = pendingTaskCreates.get(block.tool_use_id);
@@ -1675,6 +1756,13 @@ function createCodeDriver({
           const cfgFile = path.join(permCfgDir, 'mcp.json');
           fs.writeFileSync(cfgFile, JSON.stringify(permBridgeConfig), { flag: 'wx', mode: 0o600 }); // guard:ok 本轮私有临时目录里的一次性 MCP 配置，轮末删除
           mcpConfigArg = cfgFile;
+          if (hook) {
+            // 钩子令牌只能等闸门；地址和令牌放本轮私有文件，命令行只带路径
+            const gateCfg = path.join(permCfgDir, 'gate.json');
+            fs.writeFileSync(gateCfg, JSON.stringify({ url: cbUrl.replace(/\/code-perm$/, '/gate'), token: hook.token }), { flag: 'wx', mode: 0o600 }); // guard:ok 本轮私有临时目录里的一次性钩子配置，轮末删除
+            hook.settingsFile = path.join(permCfgDir, 'settings.json');
+            fs.writeFileSync(hook.settingsFile, JSON.stringify(writeGate.hookSettings({ cfgFile: gateCfg })), { flag: 'wx', mode: 0o600 }); // guard:ok 同上
+          }
         } catch {
           const msg = '无法准备本轮批准桥（临时目录不可写）';
           onSys?.(msg, { err: true });
@@ -1691,6 +1779,7 @@ function createCodeDriver({
       return res;
     } finally {
       unregisterPermHandler(permToken, permHandler);
+      if (hook) gateHandlers.delete(hook.token);
       if (permCfgDir) try { fs.rmSync(permCfgDir, { recursive: true, force: true }); } catch { /* 临时目录清理失败不影响本轮结果 */ }
     }
   }
@@ -1948,6 +2037,9 @@ function createCodeDriver({
           throw fault(400, `反重力${verNote}不支持权限模式「${targetMode}」（可用：${availModes.join(' / ')}）`);
         }
       }
+      // 写闸门（B4 定案）：「自动改文件」开跑时存底还没好，反重力改跑 default（改文件也发批准请求），
+      // 改文件的批准由回环代答：等存底完成、只放会话文件夹里的 edit；跑命令照原来的规矩出卡片。用户看到的跟原来一样
+      if (permMode === 'auto-edit' && ctx.gate?.pending && (!availModes || availModes.includes('default'))) targetMode = 'default';
       if (sess?.modes?.currentModeId !== targetMode) {
         try {
           await client.setMode(sid, targetMode);
@@ -2058,17 +2150,23 @@ function createCodeDriver({
           const editPaths = locPaths.length ? locPaths : rawPaths;
           const file = editPaths[0] || '';
           const execCwd = call?.rawInput?.Cwd || call?.rawInput?.cwd || call?.args?.Cwd || call?.args?.cwd || cwd;
+          // 写闸门：放行之前先等存底完成（读、搜不等）；本轮停了就不放
+          const gated = async (yes) => {
+            if (!ctx.gate || !yes || !writeGate.acpNeedsGate(kind)) return yes;
+            const g = await ctx.gate.wait({ tool: call?.name || kind, paths: kind === 'edit' || kind === 'delete' || kind === 'move' ? allEditPaths.map((p) => path.resolve(execCwd, p)) : [] });
+            return g.go ? yes : (denyOpt?.optionId ?? null);
+          };
           if (permMode === 'auto-edit' && kind === 'edit') {
             if (!(call?.locations != null && !Array.isArray(call.locations)) &&
                 allEditPaths.length > 0 &&
                 ![call, call?.args, call?.rawInput].some((x) => autoEditMismatch(x, cwd)) &&
                 allEditPaths.every((p) => isPathInsideCwd(p, cwd, execCwd))) {
-              return onceId;
+              return gated(onceId);
             }
           }
           const allowKey = 'acp:' + (call?.name || kind);
           if (hasAllowKey?.(allowKey)) {
-            return onceId;
+            return gated(onceId);
           }
           flushText(); // 权限卡之前说的话不是拒绝后的回复
           const outcome = await requestApproval({
@@ -2089,7 +2187,7 @@ function createCodeDriver({
           });
           if (outcome.decision === 'allow_session' || outcome.decision === 'allow') {
             if (outcome.decision === 'allow_session' && onceId) await onAllowSession?.(allowKey);
-            return onceId;
+            return gated(onceId);
           }
           return denyOpt?.optionId ?? null;
         },
@@ -2308,18 +2406,24 @@ function createCodeDriver({
             if (Array.isArray(bucket)) changeEntries.push(...bucket);
             else if (bucket && typeof bucket === 'object') changeEntries.push(...Object.values(bucket));
           }
+          // 写闸门（B3）：决定放行之前先等存底完成；本轮停了就不放
+          const gated = async (yes) => {
+            if (!ctx.gate) return yes;
+            const g = await ctx.gate.wait({ tool: isCmd ? 'commandExecution' : isFile ? 'fileChange' : method, paths: isFile ? files.map((f) => path.resolve(params?.cwd || cwd, f)) : [] });
+            return g.go ? yes : { decision: 'decline' };
+          };
           if (permMode === 'auto-edit' && isFile && !hasGrantRoot) {
             if (files.length > 0 &&
                 !(params?.changes && typeof params.changes !== 'object') &&
                 !(params?.fileChanges && typeof params.fileChanges !== 'object') &&
                 ![params, ...changeEntries].some((input) => autoEditMismatch(input, cwd)) &&
                 files.every((f) => isPathInsideCwd(f, cwd, params?.cwd || cwd))) {
-              return { decision: 'accept' };
+              return gated({ decision: 'accept' });
             }
           }
           const allowKey = 'codex:' + (isCmd ? 'command' : isFile ? 'file' : method);
           if (!hasGrantRoot && hasAllowKey?.(allowKey)) {
-            return { decision: 'accept' };
+            return gated({ decision: 'accept' });
           }
           // 变更可以是数组，也可以用文件名作键。两种表示都要核对键里的目标和附加要求。
           const change = changes && typeof changes === 'object' && Object.values(changes)[0];
@@ -2339,9 +2443,9 @@ function createCodeDriver({
           });
           if (outcome.decision === 'allow_session') {
             await onAllowSession?.(allowKey);
-            return { decision: 'acceptForSession' };
+            return gated({ decision: 'acceptForSession' });
           }
-          if (outcome.decision === 'allow') return { decision: 'accept' };
+          if (outcome.decision === 'allow') return gated({ decision: 'accept' });
           return { decision: 'decline' };
         },
         async onQuestion(_method, params) {
@@ -2444,6 +2548,7 @@ function createCodeDriver({
     }
     activeProbeProcs.clear();
     permHandlers.clear();
+    gateHandlers.clear();
     if (permServer) {
       try { permServer.close(); } catch { /* 已关闭 */ }
       permServer = null;
@@ -2496,6 +2601,7 @@ function createCodeDriver({
     acpCommandOf,
     buildExecutorEnv,
     probeExecutorCli,
+    gateSupport,
     probeAcpAvailableModes,
     getCachedClaudeToolsProbe,
     probeClaudeDefaultTools,

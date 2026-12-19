@@ -130,3 +130,44 @@ test('没登记过的大文件夹（刚用「选别的文件夹」挑的）：�
   const plain = tmp(t); fs.writeFileSync(path.join(plain, 'a.txt'), 'x');
   assert.deepEqual(await codeBase.scanLocal(plain), []);
 });
+
+// ---- 存底不卡对话 A ----
+test('找子项目到 15 秒（这里缩短）不只是不等了：底下的遍历真的停下，读目录次数不再涨', async (t) => {
+  const root = tmp(t);
+  fs.mkdirSync(path.join(root, 'app', '.git'), { recursive: true });
+  for (let i = 0; i < 30; i++) { fs.mkdirSync(path.join(root, 'app', 'd' + i)); fs.writeFileSync(path.join(root, 'app', 'd' + i, 'a.js'), '1'); }
+  let reads = 0;
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+  const LAG = 20; // 每读一个目录慢一点，模拟 USB 机械盘
+  const slow = (orig) => async (...a) => { reads++; await delay(LAG); return orig(...a); };
+  t.mock.method(fs.promises, 'opendir', slow(fs.promises.opendir));
+  t.mock.method(fs.promises, 'readdir', slow(fs.promises.readdir));
+  const at = Date.now();
+  const r = await codeBase.prepare({ cwd: root, text: '改 app', isGit: async () => false, ensure: async () => ({}), scan: codeBase.scanLocal, scanMs: 100 });
+  assert.equal(r.cwd, root, '超时当没有子项目');
+  assert.ok(Date.now() - at < 1000, '到点就往下走');
+  const seen = reads;
+  for (const end = Date.now() + 300; Date.now() < end; await delay(10)) assert.equal(reads, seen, '超时之后遍历计数不再涨');
+  assert.ok(seen < 30);
+  // 会话被取消：同样中止底下的遍历
+  const ac = new AbortController();
+  const p = codeBase.prepare({ cwd: root, text: 'x', isGit: async () => false, ensure: async () => ({}), scan: codeBase.scanLocal, signal: ac.signal });
+  const before = reads;
+  for (const end = Date.now() + 5000; reads < before + 2 && Date.now() < end;) await delay(5);
+  ac.abort();
+  await p;
+  const after = reads;
+  for (const end = Date.now() + 200; Date.now() < end; await delay(10)) assert.equal(reads, after, '取消之后遍历计数不再涨');
+});
+
+test('同一次开聊只遍历一遍：判断视频文件夹那一趟的结论直接给存底用', async (t) => {
+  const dir = tmp(t), state = tmp(t);
+  for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(dir, i + '.txt'), String(i));
+  const pm = require('../../local/project-map.js');
+  let walks = 0;
+  const walk = pm.walkFolder;
+  t.mock.method(pm, 'walkFolder', (...a) => { walks++; return walk(...a); });
+  assert.deepEqual(await codeBase.ensureLocal(dir, state), { hybrid: false });
+  assert.equal(walks, 1);
+  assert.equal(cp.execFileSync('git', ['ls-files'], { cwd: dir, encoding: 'utf8' }).trim().split('\n').length, 5);
+});

@@ -264,6 +264,38 @@ test('本机设置先显示，云端读完不抹掉源名称和光标；更改�
   assert.equal(patches[1].action, 'trust'); assert.equal(patches[1].on, false); assert.equal(patches[1].project, '资料');
   assert.doesNotMatch(el.innerHTML, /data-lps="untrust"/);
 });
+test('存底不卡对话 G：设置页高级里列外置存底，删前确认、取消不删，删完重读；手机上不显示', async () => {
+  const calls = [];
+  let stores = [{ id: 'a1', path: 'G:\\视频<1>', bytes: 2048, files: 30, lastUsed: 1, sessions: 2, missing: true }];
+  const h = page({
+    nodeApi: async () => local, api: async () => ({ version: '1' }), agoText: () => '3 天前',
+    vps: async (url, o) => { calls.push([url, o?.body]); return url === '/flow/code/snap-stores' ? { root: '', defaultRoot: '<盘>:\\.loop-store', stores } : {}; },
+  });
+  h.ctx.S.page = 'settings';
+  const el = h.add('page-settings');
+  await h.settings(); await tick();
+  assert.match(el.innerHTML, /<h2>存底<\/h2>/);
+  assert.ok(el.innerHTML.includes('G:\\视频&lt;1&gt;'), '路径转义');
+  assert.match(el.innerHTML, /30 个文件 · 3 天前用过 · 2 个会话在用/);
+  assert.match(el.innerHTML, /文件夹不在了/);
+  assert.match(el.innerHTML, /&lt;盘&gt;:\\.loop-store/);
+  const asked = [];
+  h.ctx.ask = async (title, o) => { asked.push([title, o.html]); return null; };
+  await h.SET['snap-del']({ dataset: { id: 'a1' } });
+  assert.match(asked[0][1], /不能再一键恢复（现在有 2 个会话在用）/);
+  assert.ok(!calls.some(([, b]) => b?.action === 'remove'), '取消就不删');
+  h.ctx.ask = async () => true;
+  await h.SET['snap-del']({ dataset: { id: 'a1' } });
+  assert.equal(JSON.stringify(calls.find(([, b]) => b?.action === 'remove')), JSON.stringify(['/flow/code/snap-stores', { action: 'remove', id: 'a1' }]));
+  stores = []; await h.SET['snap-load']();
+  assert.match(el.innerHTML, /还没有：在 Code 页/);
+  // 手机：不读也不画
+  const ph = page({ nodeApi: async () => local, api: async () => ({}), vps: async (url) => { calls.push([url]); return {}; }, LoopPhone: {} });
+  ph.ctx.S.page = 'settings'; const pel = ph.add('page-settings'); calls.length = 0;
+  await ph.settings(); await tick();
+  assert.doesNotMatch(pel.innerHTML, /<h2>存底<\/h2>/);
+  assert.ok(!calls.some(([u]) => u === '/flow/code/snap-stores'));
+});
 test('改回每单都问只作用于显示的原文件夹，路径变了、返回时仍记住均不提示成功', async () => {
   const calls = [], h = page({ nodeApi: async b => { if (b) calls.push(b); return local; } });
   h.P.st = local;

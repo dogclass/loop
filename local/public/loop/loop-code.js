@@ -155,6 +155,7 @@
     const snap = keep && typeof flSnap === 'function' ? flSnap(el) : null;
     el.dataset.h = h; el.innerHTML = h;
     if (snap) flRestore(el, snap);
+    if (h.includes('cm-clock')) clocks(); // 用时标签是空的，画完马上填上，不等下一秒
   };
   // 跳到收在折叠块里的消息（置顶、章节）：先把外面那几层折叠块打开
   const openAround = (el) => { for (let d = el.closest?.('details:not([open])'); d; d = d.parentElement?.closest?.('details:not([open])')) { d.open = true; d.dataset.user = '1'; } };
@@ -883,7 +884,8 @@
     return opt?.startKey ? opt : null;
   }
   function startupHtml(label, startedAt, stopped = false) {
-    const elapsed = startedAt && !stopped ? `<span class="cm-clock" data-t0="${Number(startedAt)}">已等 ${Math.max(0, Math.floor((Date.now() - startedAt) / 1000))} 秒</span>` : '';
+    // 秒数别写进 HTML：setH 按整段字符串比较，秒数一变就整块重画（对话流重放进场动画、圆点重新起圈 → 屏幕一闪）；数字由 clocks() 每秒填
+    const elapsed = startedAt && !stopped ? `<span class="cm-clock" data-t0="${Number(startedAt)}"></span>` : '';
     return `<div class="lp-status cm-sending-run" role="status" aria-live="polite">${stopped ? '' : '<span class="lp-spin" aria-hidden="true"></span>'}<span class="t">${esc(label)}</span>${elapsed}</div>`;
   }
   async function readStartup() {
@@ -1151,7 +1153,24 @@
       ...body, { k: 'opt', h: tailOptHtml },
       { k: 'starting', h: running && !showOptSend && !s.pendingApproval && !s.pendingQuestion && !(lastTurn && !lastTurn.endedAt)
         ? startupHtml(s.activity?.label || '正在启动…', s.activity?.startedAt) : '' },
+      { k: 'snap', h: snapHtml(s) },
       { k: 'empty', h: !blocks.length && !running && !showOptSend && !confList.length ? '<p class="lp-empty">还没有消息：在下面说要做什么。</p>' : '' }];
+  }
+  // 存底不卡对话 C：这一轮还在给文件夹存底时，一行进度 +「这一轮先不存底」；文件夹设了不存底时常驻一行，能撤回。
+  // 只放数字和进度条，不放走着的秒数（setH 整串比较，秒数一变会整块重画 → 闪）；用时交给 cm-clock
+  const SNAP_PHASE = { scan: '正在数文件', store: '正在存文件', snapshot: '正在记下这一轮的起点' };
+  function snapHtml(s) {
+    const canSkip = pCan('POST', '/flow/code/session', 'skip-snap'), canFolder = pCan('POST', '/flow/code/session', 'folder-nosnap');
+    if (s.folderNoSnap) {
+      return `<p class="cm-snap off" role="note">这个文件夹设了「不存底」：每一轮的改动都不能一键恢复原样。${canFolder ? '<button type="button" class="btn sm ghost" data-cm="folder-nosnap" data-v="0">恢复存底</button>' : ''}</p>`;
+    }
+    const p = s.snapProgress; if (!p || !s.running) return '';
+    const total = Number(p.total) || 0, done = Math.min(Number(p.done) || 0, total || Infinity);
+    const nums = total ? `已存 ${done.toLocaleString()} / 共 ${total.toLocaleString()} 个文件` : '';
+    const what = p.waiting ? 'AI 要改文件了，等存底完成' : '正在给文件夹存底，AI 可以先看文件';
+    return `<div class="cm-snap${p.waiting ? ' wait' : ''}" role="status"><div class="cm-snap-t"><span>${esc(what)}</span><span class="muted">${esc(SNAP_PHASE[p.phase] || '')}${nums ? ' · ' + esc(nums) : ''}</span>${p.startedAt ? `<span class="cm-clock" data-t0="${Number(p.startedAt)}"></span>` : ''}</div>
+      ${total ? `<progress class="cm-snap-bar" max="${total}" value="${done}" aria-label="存底进度"></progress>` : '<progress class="cm-snap-bar" aria-label="存底进度"></progress>'}
+      <div class="cm-snap-a">${canSkip ? '<button type="button" class="btn sm" data-cm="skip-snap" title="AI 马上能改文件；这一轮的改动不能一键恢复，下一轮还会照常存底">这一轮先不存底</button>' : ''}${canFolder ? '<button type="button" class="btn sm ghost" data-cm="folder-nosnap" data-v="1" title="以后在这个文件夹里聊都不存底，随时能改回来">这个文件夹以后都不存底</button>' : ''}</div></div>`;
   }
   // 会话开头一行「已初始化会话 ›」：这次加载了哪些工具、MCP、Skills、工作目录（会话启动事件）
   function initHtml(s) {
@@ -1159,6 +1178,7 @@
     const list = (a, f) => (a && a.length ? a.map(f).join('') : '<span class="muted">没有</span>');
     return `<details class="cm-init" data-k="init"><summary>${I.right}<span>已初始化会话</span></summary><dl class="lp-kv">
       <dt>工作目录</dt><dd class="mono">${esc(it.cwd || s.cwd)}</dd>
+      ${s.snapWhere ? `<dt>存底</dt><dd>${s.snapWhere === 'ext' ? '存在文件夹外面，文件夹里不放 .git（设置 › 高级 › 存底 能看占用）' : '用文件夹里的 .git'}</dd>` : ''}
       ${it.model ? `<dt>模型</dt><dd>${esc(UX.modelName(it.model))}</dd>` : ''}
       <dt>工具</dt><dd class="cm-tags">${list(it.tools, (x) => `<span class="cm-tag mono">${esc(x)}</span>`)}</dd>
       <dt>MCP</dt><dd class="cm-tags">${list(it.mcpServers, (x) => `<span class="cm-tag${x.ok === false ? ' bad' : ''}" title="${esc(x.status || '')}">${esc(x.name)}${x.ok === false ? ' · 连不上' : ''}</span>`)}</dd>
@@ -1283,11 +1303,13 @@
     }
     return `<details class="cm-plan" data-k="plan-${t.n}"${ready ? ' data-ready="1" open' : ''}><summary>${I.list}<span class="t">计划</span>${ST[pp.status] ? `<span class="muted">${ST[pp.status]}</span>` : ''}</summary><div class="lp-md">${md(pp.text)}</div>${planActs}</details>`;
   }
+  const NOSNAP_WHY = { skipped: '你点了「这一轮先不存底」', failed: '存底失败', timeout: '存底太久没完成', hook: 'AI 改文件时没经过回环的拦截', folder: '这个文件夹设了不存底', unfinished: '这一轮结束时存底还没完成' };
   // 一轮结束后的改动条（截图 7）：文件、+增行，右边「撤销」撤这一轮这个文件；不是 git 目录不显示撤销
   function changesHtml(s, t) {
     const L = t.changedFiles || []; if (!L.length) return '';
     const can = !CM.err && s.canRevert && t.canRevert !== false && !s.running && !s.dirMissing && pCan('POST', '/flow/code/revert', 'revert-file');
     return `<div class="cm-chg" role="group" aria-label="这一轮改的文件">${L.map((f) => `<div class="cm-chg-r">${extBadge(f.path)}<button type="button" class="cm-chg-f mono" data-cm="chg-open" data-v="${esc(f.path)}" data-turn="${t.n}" title="${esc((f.from ? f.from + ' → ' : '') + f.path)}：在右栏「更改」里看">${esc(f.path.split('/').pop())}</button>${f.bin ? '<span class="muted">二进制</span>' : `<span class="lp-add">+${f.add || 0}</span>${f.del ? `<span class="lp-del">−${f.del}</span>` : ''}`}<span class="lp-grow"></span>${can ? `<button type="button" class="btn sm ghost" data-cm="revert-file" data-v="${esc(f.path)}" data-turn="${t.n}" ${restoreAttrs(s)} aria-label="撤销第 ${t.n} 轮对 ${esc(f.path)} 的改动" title="把这个文件退回这一轮开始前">撤销</button>` : ''}</div>`).join('')}
+      ${s.isGit && t.noSnap ? `<p class="cm-none">这一轮没存上底，改动不能一键恢复：${esc(t.noSnap.text || NOSNAP_WHY[t.noSnap.reason] || '原因没记下')}</p>` : ''}
       ${!s.isGit ? '<p class="cm-none">这个文件夹没存底：能看到改了哪些文件，但不能一键恢复原样。原因写在对话最上面那一行；照那里说的新开一个会话，回环会自动存底，之后就能恢复。</p>' : ''}</div>`;
   }
   // 改动文件前的类型小标（截图 58）：CSS / JS / MD…；没扩展名用文件图标
@@ -4273,6 +4295,8 @@
     if (k === 'chg-open') return jumpDiff(b.dataset.v, b.dataset.turn);
     if (k === 'revert-file') return revertFile(b.dataset.v, b.dataset.turn || '', b);
     if (k === 'revert-turn') return revertTurn(b.dataset.v, b);
+    if (k === 'skip-snap') { b.disabled = true; return act({ action: 'skip-snap' }, '这一轮先不存底：AI 可以直接改文件，这一轮的改动不能一键恢复'); }
+    if (k === 'folder-nosnap') { b.disabled = true; const on = b.dataset.v === '1'; return act({ action: 'folder-nosnap', on }, on ? '这个文件夹以后都不存底；想改回来，点会话里的「恢复存底」' : '已恢复存底：下一轮开始照常存底'); }
     if (k === 'add-repo') return addRepo();
     if (k === 'add-gh') { // 活动面板「从 GitHub 克隆…」：克隆完照「添加存储库」加进当前会话（会话换了就只留在项目里）
       const s = S0(); if (!s) return;

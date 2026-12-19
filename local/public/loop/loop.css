@@ -1780,6 +1780,13 @@ html.lp-narrow .cm-qbar { display: none !important; }
 .cm-chg-f { border: 0; background: none; padding: 0; color: var(--text); font: inherit; cursor: pointer; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cm-chg-f:hover { text-decoration: underline; text-underline-offset: 2px; }
 .cm-chg .cm-none { margin: 6px 10px; }
+/* 存底不卡对话 C：存底进度 + 跳过 */
+.cm-snap { margin: 6px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; font-size: var(--fs-small); }
+.cm-snap.wait { border-color: var(--warn, #c98a00); }
+.cm-snap.off { color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cm-snap-t { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.cm-snap-bar { display: block; width: 100%; height: 6px; margin: 6px 0; accent-color: var(--accent, currentColor); }
+.cm-snap-a { display: flex; flex-wrap: wrap; gap: 6px; }
 .cm-stamp { display: flex; align-items: center; gap: 4px; }
 .cm-stamp svg { width: 13px; height: 13px; color: var(--ok-text); }
 .cm-card { border: 1px solid var(--line-2); border-radius: 12px; padding: 10px 12px; background: var(--card); box-shadow: 0 2px 10px #0000000d; }

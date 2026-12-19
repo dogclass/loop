@@ -13,7 +13,7 @@ const shared = [
   'platform/worker-ssh.js', 'platform/ssh-env.js', 'platform/account-lockers.ps1', 'platform/account-procs.js', 'platform/agy-credential.ps1',
   'platform/private-file.ps1', 'platform/ps-host.js', 'platform/ps-host.ps1', 'platform/proc-cpu.ps1', 'account-dedupe.js', 'ai-balance.js', 'codex-usage-files.js', 'features.js',
   'flow-acct.js', 'flow-size.js', 'gateway-core.js', 'gateway-trace.js', 'gateway-plan.js', 'gateway-sync.js', 'gateway.js', 'time.js',
-  'code-driver.js', 'acp-client.js', 'code-codex.js', 'code-perm-mcp.js', 'code-view.js', 'code-fork.js', 'flow-chat-pick.js', 'sensitive-places.js'
+  'code-driver.js', 'acp-client.js', 'code-codex.js', 'code-perm-mcp.js', 'code-write-gate.js', 'code-view.js', 'snap-store.js', 'snap-big.js', 'code-fork.js', 'flow-chat-pick.js', 'sensitive-places.js'
 ];
 function digestFiles(root, files, read = f => fs.readFileSync(path.join(root, f))) {
   const hash = createHash('sha256');
@@ -30,7 +30,7 @@ const personalFiles = [
   'node-events.js', 'agy-update.js',
   'caller-auth.js', 'linux-box.js', 'node-accounts.js', 'node-agent.js', 'node-apply.js', 'node-approval.js',
   'node-claude-permission.js', 'node-cli.js', 'node-code-session.js', 'node-config.js', 'node-console.js', 'node-executor.js', 'node-logon.js',
-  'node-session.js', 'node-hybrid.js', 'node-work.js', 'project-map.js', 'node-recipe.js', 'media-recipes.js', 'media-run.js', 'media-tools.js', 'git-tool.js', 'exec-tools.js', 'opencode-bin.js', 'mini-npm.js', 'window-sign.js', 'win-ps.js', 'win-box/account.js', 'win-box/acl.ps1',
+  'node-session.js', 'node-hybrid.js', 'node-work.js', 'project-map.js', 'snap-build.js', 'node-recipe.js', 'media-recipes.js', 'media-run.js', 'media-tools.js', 'git-tool.js', 'exec-tools.js', 'opencode-bin.js', 'mini-npm.js', 'window-sign.js', 'win-ps.js', 'win-box/account.js', 'win-box/acl.ps1',
   'win-box/job-home.js', 'win-box/maintenance.js', 'win-box/setup.ps1', 'win-box/undo.ps1', 'win-box/vpsc-box.cs'
 ];
 function localDigest() { return digestFiles(local, personalFiles); }

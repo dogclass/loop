@@ -510,14 +510,17 @@ async function writeStateAtomically(rootDir, relPath, state, { platformName = pr
   }
 }
 
-function makeGitOps({ gitBin = 'git', env } = {}) {
+// storeEnv(dir)：原目录是外置存底的文件夹（没有 .git）时给出它的 Git 环境（GIT_DIR / GIT_WORK_TREE），否则 undefined。
+// 原目录一侧（核对身份、读起始快照）用它；副本一侧（forkPatch / snapshotFork）带 .git 文件，不用。
+function makeGitOps({ gitBin = 'git', env, storeEnv } = {}) {
+  const envAt = (dir) => (typeof storeEnv === 'function' && dir ? storeEnv(dir) : undefined) || env;
   return {
     async inspect(cwd) {
-      return codeView.resolveGitRoot(cwd, { bin: gitBin, env });
+      return codeView.resolveGitRoot(cwd, { bin: gitBin, env: envAt(cwd) });
     },
     async hasCommit(gitTop, sha) {
       if (!gitTop || !sha || !SHA_RE.test(sha)) return false;
-      const git = codeView.makeGit(gitTop, { bin: gitBin, env });
+      const git = codeView.makeGit(gitTop, { bin: gitBin, env: envAt(gitTop) });
       return git(['cat-file', '-e', sha + '^{commit}']).then(() => true, () => false);
     },
     async forkPatch({ forkCwd, baseCommit }) {
@@ -540,7 +543,7 @@ function makeGitOps({ gitBin = 'git', env } = {}) {
       if (!gitTop || !SHA_RE.test(String(baseCommit || '')) || !Array.isArray(relPaths) || !relPaths.length) {
         return result;
       }
-      const git = codeView.makeGit(gitTop, { bin: gitBin, env });
+      const git = codeView.makeGit(gitTop, { bin: gitBin, env: envAt(gitTop) });
       const BATCH = 200;
       for (let i = 0; i < relPaths.length; i += BATCH) {
         const slice = relPaths.slice(i, i + BATCH);
@@ -554,7 +557,7 @@ function makeGitOps({ gitBin = 'git', env } = {}) {
         throw fault(409, '缺少有效的起始快照');
       }
       safeRelPath(relPath);
-      const git = codeView.makeGit(gitTop, { bin: gitBin, env });
+      const git = codeView.makeGit(gitTop, { bin: gitBin, env: envAt(gitTop) });
       const out = await git(['--literal-pathspecs', 'ls-tree', '-z', baseCommit, '--', relPath]);
       const entry = parseLsTreeZ(out).get(relPath);
       if (!entry) return { kind: 'absent' };
@@ -1278,7 +1281,7 @@ function makeSolo({
   const activeChecks = new Map(); // sessionId -> { session, abort, cancelled, verifyDone }
   const openingDirs = new Set(); // 同步占用原目录，防止并发 open 撞车
 
-  const gitOpsFor = (code) => customGitOps || makeGitOps({ gitBin: code?.gitBin || 'git' });
+  const gitOpsFor = (code) => customGitOps || makeGitOps({ gitBin: code?.gitBin || 'git', storeEnv: code?.storeEnv });
   const fsOps = customFsOps || makeDefaultFsOps();
 
   // 写成功（或日志里本来就有）才算记过；没记上下次还能再记
@@ -1405,6 +1408,7 @@ function makeSolo({
         gitTop: normDirKey(gitCtx.gitTop, platformName),
         gitCommonDir: normDirKey(gitCtx.gitCommonDir, platformName),
         prefix: gitCtx.prefix || '',
+        ...(gitCtx.ext && { ext: true }), // 外置存底的文件夹：gitCommonDir 是存底仓库
         baseCommit: '',
         projectPath: normDirKey(proj.path, platformName),
         forkRoot: '',
@@ -1988,11 +1992,10 @@ function makeSolo({
       const origPrompt = extractSoloPrompt(s);
       const escalatedPrompt = `${origPrompt}\n\n（这件事先走了单跳没做成，原因：${checkFail.reason}。原目录未改动，请从头做。）`;
       const openDir = origin.realCwdPath || origin.rawCwd || s.forkOf?.cwd || s.cwd;
+      // 外置存底的文件夹：派单那边只认文件夹本身（它不按存底核对仓库，上面已按存底核过一遍）
       const fixedTarget = {
         realCwd: origin.realCwd,
-        gitTop: origin.gitTop,
-        gitCommonDir: origin.gitCommonDir,
-        prefix: origin.prefix || '',
+        ...(!origin.ext && { gitTop: origin.gitTop, gitCommonDir: origin.gitCommonDir, prefix: origin.prefix || '' }),
         projectPath: origin.projectPath || '',
         project: s.solo.project || '',
         subdir: s.solo.subdir || '',
