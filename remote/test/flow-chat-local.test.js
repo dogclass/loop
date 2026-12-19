@@ -65,7 +65,7 @@ function runBridge(home, args, requests, env = {}) {
   let r;
   try {
     r = require('node:child_process').spawnSync(process.execPath, args, {
-      env: { ...process.env, ...env, HOME: home, USERPROFILE: home }, stdio: [stdin, stdout, 'inherit'],
+      env: { ...process.env, ...env, HOME: home, USERPROFILE: home }, stdio: [stdin, stdout, 'inherit'], windowsHide: true,
     });
   } finally { fs.closeSync(stdin); fs.closeSync(stdout); }
   assert.ifError(r.error);
@@ -75,12 +75,105 @@ function runBridge(home, args, requests, env = {}) {
 function progress(home, prompt, status) {
   const flow = path.join(home, '.config', 'vpsc', 'flow');
   fs.mkdirSync(flow, { recursive: true });
-  const job = { id: 'm-example', executor: 'codex', title: '看首页', log: '已读完文件', status, upd: new Date().getTime() + 60000 };
+  const job = { id: 'm-example', cwd: home, chat: 'own', chatSlot: 'default', executor: 'codex', title: '看首页', log: '已读完文件', status, upd: new Date().getTime() + 60000 };
   fs.writeFileSync(path.join(flow, 'jobs.json'), JSON.stringify([job]));
-  const { hookSpecificOutput: out } = JSON.parse(runBridge(home, [require.resolve('../flow-hook.js')], [{ session_id: 'same-session', prompt }]));
+  const { hookSpecificOutput: out } = JSON.parse(runBridge(home, [require.resolve('../flow-hook.js')], [{ session_id: 'same-session', cwd: home, prompt }],
+    { VPSC_FLOW_CHAT: 'own', VPSC_FLOW_CHAT_SLOT: 'default', CLAUDE_CONFIG_DIR: '' }));
   assert.strictEqual(out.hookEventName, 'UserPromptSubmit');
   return out.additionalContext;
 }
+
+test('钩子按真实目录和派单对话筛选，缺归属不带标题、交接或日志正文', t => {
+  const { home, other } = harness(t), dir = path.join(home, '.config', 'vpsc', 'flow');
+  fs.mkdirSync(dir, { recursive: true });
+  const job = { id: 'private', cwd: home, status: 'running', chat: 'own', executor: 'codex',
+    account: 'another-executor', title: '内部项目', log: '不应出现', upd: Date.now() };
+  fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify([
+    { ...job, cwd: other }, { ...job, cwd: '' }, { ...job, node: 'worker' }, { ...job, chat: 'different' },
+    { ...job, chat: '', id: 'shared', status: 'awaiting', risk: ['内部原因'] },
+    { ...job, chat: '', id: 'private\n其他交接' },
+    { ...job, id: 'mine', chatSlot: 'default', title: '本轮进展', log: 'token=synthetic_example' },
+    { ...job, id: 'other-slot', chatSlot: 'work', status: 'awaiting' },
+    { ...job, id: 'legacy', status: 'awaiting' },
+  ]));
+  fs.writeFileSync(path.join(dir, 'handoff.json'), JSON.stringify([{ t: Date.now(), who: '私人账号', text: '其他交接' }]));
+  const run = (cwd, chat = 'own', config = '') => runBridge(home, [require.resolve('../flow-hook.js')],
+    [{ session_id: 'same', cwd }], { VPSC_FLOW_CHAT: chat, VPSC_FLOW_CHAT_SLOT: 'default', CLAUDE_CONFIG_DIR: config }).toString();
+  for (const cwd of [undefined, '.', path.join(home, 'missing')]) assert.doesNotMatch(run(cwd), /shared|mine|private|其他交接|私人账号/);
+  const scoped = run(home);
+  assert.match(scoped, /shared.*等用户批准/);
+  assert.match(scoped, /mine.*本轮进展.*token=\*\*\*/);
+  assert.match(scoped, /legacy：等用户批准/);
+  assert.match(scoped, /现在 1 个在跑、2 个等批准/);
+  assert.doesNotMatch(scoped, /other-slot/);
+  assert.doesNotMatch(scoped, /private|内部|不应出现|其他交接|私人账号|synthetic_example/);
+  assert.doesNotMatch(run(home, ''), /mine|private|内部|不应出现/);
+  const switched = run(home, 'own', path.join(home, '.claude-work'));
+  assert.match(switched, /shared.*等用户批准/);
+  assert.doesNotMatch(switched, /mine|private|本轮进展|token/);
+  const changed = runBridge(home, [require.resolve('../flow-hook.js')], [{ session_id: 'same', cwd: home }],
+    { VPSC_FLOW_CHAT: 'own', VPSC_FLOW_CHAT_SLOT: 'work', CLAUDE_CONFIG_DIR: path.join(home, '.claude-work') }).toString();
+  assert.match(changed, /other-slot.*内部项目/);
+  assert.doesNotMatch(changed, /mine|本轮进展|token/);
+});
+
+test('钩子不能由家目录外同名配置、未知账号或缺失的会话号取得对话正文', t => {
+  const { home, other } = harness(t), dir = path.join(home, '.config', 'vpsc', 'flow');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify(['default', 'work'].map(chatSlot => ({
+    id: 'job-' + chatSlot, chatSlot, chat: 'own', cwd: home, status: 'running', title: '对话内的标题', upd: Date.now(),
+  }))));
+  const run = (config, slot, session_id) => runBridge(home, [require.resolve('../flow-hook.js')], [{ session_id, cwd: home }],
+    { VPSC_FLOW_CHAT: 'own', VPSC_FLOW_CHAT_SLOT: slot, CLAUDE_CONFIG_DIR: config }).toString();
+  assert.doesNotMatch(run(path.join(other, '.claude-work'), 'work', 'one'), /对话内的标题/);
+  assert.doesNotMatch(run(path.join(home, 'unknown'), 'default', 'two'), /对话内的标题/);
+  assert.doesNotMatch(run(path.join(home, '.claude-default'), 'default', 'three'), /对话内的标题/);
+  assert.doesNotMatch(run('', 'default'), /对话内的标题/);
+  assert.match(run(path.join(home, '.claude'), 'default', 'four'), /job-default.*对话内的标题/);
+});
+
+test('新单的主控账号取派单当时的对话，忽略提交的账号和执行者账号', async t => {
+  const h = harness(t);
+  const [, { id }] = await h.post({ action: 'send', text: '核对目录' });
+  const f = require('../flow.js')({ HOME: h.home, CONF_DIR: h.conf },
+    { noTimers: true, offlineExecutors: true, getChat: h.chat.inspect });
+  await f.nodes.register({ action: 'add', name: 'worker' });
+  await f.nodes.handle('worker', '/node/hello', { v: 1, node: 'worker', version: '1', platform: 'linux', concurrency: 1,
+    requiresApproval: false, executors: [{ id: 'cursor' }], projects: [{ id: 'p', label: '项目', path: h.proj }] });
+  const args = { node: 'worker', project: 'p', executor: 'cursor', account: 'executor', mode: 'read', model: 'test',
+    prompt: '核对目录', chat: id, chatSlot: 'forged' };
+  const own = await f._t.create(args);
+  assert.equal(own.chatSlot, 'default');
+  const unknown = await f._t.create({ ...args, chat: 'nonexistent' });
+  assert.equal(unknown.chatSlot, undefined);
+  await t.test('其他主控和未知主控即使账号同名，也不能绑定 Claude 钩子的账号', async () => {
+    for (const master of ['agy', 'unknown']) {
+      f.setChatInspect(chat => ({ id: chat, master, slot: 'default' }));
+      assert.strictEqual((await f._t.create(args)).chatSlot, undefined, master);
+    }
+  });
+  f._t.saveNow();
+});
+
+test('对话完成事件只存提示与定位字段，不写入用户标题和回复正文', async t => {
+  const h = harness(t), events = [];
+  const append = fs.appendFile;
+  t.mock.method(fs, 'appendFile', (file, data, ...rest) => {
+    if (path.basename(file) !== 'events.jsonl') return append(file, data, ...rest);
+    events.push(JSON.parse(data));
+    rest.at(-1)();
+  });
+  const [, { id }] = await h.post({ action: 'send', text: '客户提问' });
+  const { p } = h.runs[0];
+  p.stdout.emit('data', JSON.stringify({ type: 'result', session_id: 'one', result: '内部回复' }) + '\n');
+  p.emit('exit', 0);
+  await new Promise(setImmediate);
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].ev, 'Chat');
+  assert.strictEqual(events[0].sid, id);
+  assert.match(events[0].msg, /控制台/);
+  assert.doesNotMatch(JSON.stringify(events), /客户提问|内部回复/);
+});
 
 for (const local of [false, true]) test((local ? '本机回环' : 'VPS') + '：时间、进展、额度和待批准数只跟本轮走，规矩和工具逐字节稳定', async t => {
   let now = Date.parse('2026-12-01T16:01:02Z'), quota = '5 小时剩 92%';
@@ -104,6 +197,7 @@ for (const local of [false, true]) test((local ? '本机回环' : 'VPS') + '：�
   assert.strictEqual(code, 200);
   const detail = async () => (await h.chat.handle('/flow/chat', 'GET', new URLSearchParams({ id })))[1];
   const first = h.runs[0].args, prefix = fixed(first);
+  assert.strictEqual(h.runs[0].opts.env.VPSC_FLOW_CHAT_SLOT, 'default');
   const definitions = tools(h.runs[0]);
   assert.match(definitions.toString(), /主控用额度的规矩[\s\S]*"name":"dispatch"[\s\S]*"name":"flow_nodes"/);
   const sys = arg(first, '--append-system-prompt');
@@ -145,6 +239,25 @@ for (const local of [false, true]) test((local ? '本机回环' : 'VPS') + '：�
   await finish(h.runs[2]);
 });
 
+test('VPS 主控生成的 Read 规则覆盖控制台目录和 SSH 目录，Bash 禁用，保留项目只读工具和 flow', async t => {
+  const h = harness(t, { local: null });
+  const [status, c] = await h.post({ action: 'send', text: '只读检查项目' });
+  assert.strictEqual(status, 200, c.error);
+  const { args, p } = h.runs[0];
+  const deny = JSON.parse(arg(args, '--settings')).permissions.deny;
+  const abs = dir => '//' + dir.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, x) => x.toLowerCase()).replace(/^\/+/, '');
+  for (const dir of [abs(h.conf), abs(h.home) + '/.ssh', '~/.ssh']) {
+    assert.ok(deny.includes('Read(' + dir + ')'), dir);
+    assert.ok(deny.includes('Read(' + dir + '/**)'), dir);
+  }
+  assert.ok(deny.includes('Bash'));
+  assert.strictEqual(arg(args, '--tools'), 'Read,Grep,Glob');
+  assert.deepStrictEqual(args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--append-system-prompt')), ['mcp__flow', 'Read', 'Grep', 'Glob']);
+  assert.ok(!deny.includes('Read(' + abs(h.home) + '/**)'));
+  for (const tool of ['Read', 'Grep', 'Glob', 'mcp__flow']) assert.ok(!deny.includes(tool));
+  p.emit('exit', 0);
+});
+
 test('本机：只带 flow 一个工具，环境变量给桥，不读用户别的 MCP；控制台数据目录不许读', async t => {
   const h = harness(t);
   const [code, c] = await h.post({ action: 'send', text: '派给 codex 改首页', cwd: h.proj });
@@ -160,7 +273,11 @@ test('本机：只带 flow 一个工具，环境变量给桥，不读用户别�
     ['1', h.conf, '37690', 'loop', c.id]);
   assert.strictEqual(arg(args, '--tools'), 'Read,Grep,Glob');
   const deny = JSON.parse(arg(args, '--settings')).permissions.deny;
-  assert.ok(deny.length >= 1 && deny.every((r) => /^Read\(\/\/[^:\\]+\/\*\*\)$/.test(r)), deny.join(' '));
+  // 绝对路径一律写成 //…；家目录的 SSH 目录另用 ~ 写法兜底（审计 A1-7）
+  assert.ok(deny.length >= 1 && deny.every((r) => /^Read\(\/\/[^:\\]+\/\*\*\)$/.test(r) || r === 'Read(~/.ssh/**)'), deny.join(' '));
+  assert.ok(deny.includes('Read(~/.ssh/**)'), deny.join(' '));
+  assert.ok(deny.some((r) => /\/\.ssh\/\*\*\)$/.test(r) && r.startsWith('Read(//')), deny.join(' '));
+  assert.ok(!deny.some((r) => r === 'Read(//' + h.home.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, x) => x.toLowerCase()).replace(/^\/+/, '') + '/**)'), '不能整个家目录都拒读');
   if (process.platform === 'win32') assert.ok(deny.some((r) => r.startsWith('Read(//' + h.conf[0].toLowerCase() + '/')), deny.join(' ')); // C:\… → //c/…
   assert.match(arg(args, '--append-system-prompt'), /本机控制台（回环）/);
   assert.strictEqual(opts.cwd, h.proj);

@@ -16,7 +16,7 @@ const UNITS = '.config/systemd/user';
 const UNIT = /^(?:vpsc-[\w@.-]+|freellmapi)\.(?:service|timer|socket|path|target|mount)$/;
 // tools-operations：插件操作记录和停用备份，里面有 MCP 配置原段（含 env 密钥明文）；各家 CLI 配置本来就不进备份，这个也不进
 // 闭环数据、本机盐和根因库原文不随自动备份离开派单机。
-const SKIP = /(?:^|\/)(?:auth\.json|\.claude[^/]*|\.codex[^/]*|\.cursor|\.grok|[^/]*\.sock)(?:\/|$)|^\.config\/vpsc\/(?:(?:backup|loopdata|flow\/rootcause|tools-operations)(?:\/|$)|syncthing\/index-[^/]*(?:\/|$))/;
+const SKIP = /(?:^|\/)(?:auth\.json|\.claude[^/]*|\.codex[^/]*|\.cursor|\.grok|[^/]*\.sock|[^/]*\.preview|\.git-[^/]*|\.merge-[^/]*|\.undo-[^/]*)(?:\/|$)|^\.config\/vpsc\/(?:(?:backup|loopdata|flow\/rootcause|tools-operations)(?:\/|$)|syncthing\/index-[^/]*(?:\/|$))/;
 const MAGIC = Buffer.from('VPSCBK');
 const VERSION = 1, HEADER = MAGIC.length + 1 + 32 + 44 + 12;
 const NAME = /^vpsc-1-(\d{13})-([a-f0-9]{64})\.bak$/;
@@ -121,18 +121,39 @@ async function* encrypted(home, files, bytes) {
   aes.setAAD(header);
   yield header;
   // 打包的是正在用的目录：events.jsonl 一直在追加、补丁会被删。不加这几项 GNU tar 遇到「读的时候变了」退出码是 1、
-  // 「列清单后被删了」是 2，每周备份就会一直失败（11-28 终审在 VPS 上实测 tar 1.35）。读不了的照样记进 stderr。
-  const tar = spawn('tar', ['-cf', '-', '--no-recursion', '--hard-dereference', '--ignore-failed-read', '--warning=no-file-changed', '--warning=no-file-removed', '--null', '-T', '-'], { windowsHide: true, cwd: home });
+  // 「列清单后被删了」是 2，每周备份就会一直失败（11-28 终审在 VPS 上实测 tar 1.35）。
+  // 但权限不足 / I/O 读失败不能静默跳过：强制 LC_ALL=C 解析 stderr，出现非 ENOENT 的读失败则判为部分失败并列出文件。
+  const tar = spawn('tar', ['-cf', '-', '--no-recursion', '--hard-dereference', '--ignore-failed-read', '--warning=no-file-changed', '--warning=no-file-removed', '--null', '-T', '-'], { windowsHide: true, cwd: home, env: { ...process.env, LC_ALL: 'C' } });
   let stderr = '';
-  tar.stderr.on('data', b => { stderr = (stderr + b).slice(-1024); });
+  let stderrLineBuf = '';
+  const readFailed = [];
+  const parseStderrLine = (line) => {
+    const m = /^tar:\s+(.+?):\s+(?:Warning:\s+)?(?:Cannot open|Cannot read|Read error|File shrank|Cannot stat)(?::\s*(.*))?$/i.exec(line.trim());
+    if (!m) return;
+    const reason = (m[2] || '').trim();
+    if (/No such file or directory/i.test(reason)) return;
+    if (!readFailed.includes(m[1]) && readFailed.length < 50) readFailed.push(m[1]);
+  };
+  tar.stderr.on('data', b => {
+    const chunk = b.toString('utf8');
+    stderr = (stderr + chunk).slice(-2048);
+    stderrLineBuf += chunk;
+    let nl;
+    while ((nl = stderrLineBuf.indexOf('\n')) >= 0) {
+      parseStderrLine(stderrLineBuf.slice(0, nl));
+      stderrLineBuf = stderrLineBuf.slice(nl + 1);
+    }
+  });
   const closed = once(tar, 'close');
-  closed.catch(() => {});
+  closed.catch(() => { /* close 异常由 await closed 统一处理 */ });
   // tar 中途退出时写清单会 EPIPE：先看 tar 自己的退出码和报错，别让 EPIPE 盖掉真正的原因
   const fed = pipeline(Readable.from(files.map(n => n + '\0')), tar.stdin).then(() => null, (e) => e);
   try {
     for await (const chunk of tar.stdout) yield aes.update(chunk);
     const [code] = await closed;
+    if (stderrLineBuf) parseStderrLine(stderrLineBuf);
     if (code !== 0) throw Error('tar 失败：' + (stderr.trim() || '退出码 ' + code));
+    if (readFailed.length) throw Error('备份部分失败，以下文件读取失败：' + readFailed.join(', '));
     const feedErr = await fed;
     if (feedErr) throw feedErr;
     yield aes.final();

@@ -12,6 +12,7 @@ const { fixture } = require('./helpers/home-node.js');
 const { connect } = require('./fixtures/http-wire.js');
 const { testWindow } = require('./fixtures/window.js');
 const { controller } = require('../../local/node-console.js');
+const { waitFor } = require('./helpers/wait-for.js');
 const pause = ms => new Promise(r => setTimeout(r,ms));
 async function setup(t) {
   const a = fixture(t), home = path.join(a.temp,'control'), conf = path.join(home,'.config/vpsc');
@@ -443,7 +444,11 @@ test('子网关上线立即回收孤儿，无须等正在等待的控制面长�
       polling(); return new Promise(r => { release = () => r({ jobs: [], cancel: [], apply: [] }); });
     } });
   const step = worker.step(); await waiting;
-  try { ready(); await pause(0); assert.equal(recovered, 1); }
+  try {
+    ready();
+    await waitFor(() => recovered === 1, { timeout: 5000, step: 10, message: '等待子网关上线回收孤儿超时' });
+    assert.equal(recovered, 1);
+  }
   finally { release(); await step; worker.stop(); }
 });
 
@@ -467,7 +472,10 @@ test('回环指定共用控制面后，合账隧道离线仍向本机轮询，�
       polls.push(b); return { jobs: [], cancel: [], apply: [] };
     } });
   t.after(() => worker.stop());
-  await worker.step(); online = true; await worker.step(); await pause(0);
+  await worker.step();
+  await waitFor(() => synced.length >= 1, { timeout: 5000, step: 10, message: '等待离线状态同步超时' });
+  online = true; await worker.step();
+  await waitFor(() => synced.length >= 2, { timeout: 5000, step: 10, message: '等待连回补报同步超时' });
   assert.deepEqual(synced, [{ offline: true }, { accounts: [] }]);
   assert.equal(polls.length, 2); assert.ok(polls.every(p => !p.planSync));
 });

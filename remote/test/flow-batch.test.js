@@ -249,3 +249,122 @@ test('端到端：合批、取消一单、预审没过自动返工一轮', { ski
     await settle();
   });
 });
+
+test('L1-07 攒批/节点认领/自动返工竞态：合批中取消不回写、节点不领 merging 单、reworkTick 重入只建一单', async (t) => {
+  const flow = require('../flow.js');
+  const { testWindow } = require('./fixtures/window.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-l107-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const conf = path.join(dir, 'conf');
+  let clock = NOW;
+  let gateResolve = null, gateHit = null;
+  let blockNext = false;
+  const f = flow({ HOME: dir, CONF_DIR: conf }, {
+    noTimers: true, offlineExecutors: true, now: () => clock,
+    beforeCreate: async () => {
+      if (!blockNext) return;
+      blockNext = false;
+      if (gateHit) gateHit();
+      await new Promise((r) => { gateResolve = r; });
+    },
+  });
+  const sign = testWindow(conf);
+  const [regCode] = await f.handle('/flow/nodes', 'POST', new URLSearchParams(), () => sign({ id: 'worker', name: 'worker', action: 'add' }), 'console');
+  assert.equal(regCode, 200);
+  await f.nodes.handle('worker', '/node/hello', {
+    v: 1, node: 'worker', platform: 'linux', version: 'fake', concurrency: 4, requiresApproval: false,
+    projects: [{ id: 'demo', label: 'Demo', path: '/tmp/demo' }], executors: [{ id: 'cursor' }],
+  });
+
+  const jobs = () => f._t.jobs();
+  const makeSmall = (id, extra = {}) => ({
+    id, status: 'queued', mode: 'write', role: 'job', from: 'claude',
+    node: 'worker', project: 'demo', subdir: '', cwd: 'node:worker/demo',
+    prompt: '改个小文案 ' + id, title: '小单 ' + id,
+    executor: 'cursor', model: 'm', effort: 'high', account: 'fixture', verify: 'npm test',
+    chat: '', createdAt: clock - 1000, batchUntil: clock - 100,
+    pick: { level: 'mid', auto: false, effFixed: true }, opt: [], log: '', files: [],
+    ...extra,
+  });
+
+  // 正例 1：合批 create 阻塞期间 cancel 原单，放行后原单仍为 cancelled，且合并单回滚；期间节点不能领 merging 单
+  const a = makeSmall('ba1'), b = makeSmall('ba2');
+  jobs().push(a, b);
+  let hitResolve;
+  const entered = new Promise((r) => { hitResolve = r; });
+  gateHit = hitResolve;
+  blockNext = true;
+  const bt = f._t.batchTick();
+  await entered;
+  assert.ok(f._t.merging.has('ba1') && f._t.merging.has('ba2'));
+
+  // 正例 2：即使 batchUntil 设为 0，正在 merging 的单也不能被节点 claim
+  const savedUntil = b.batchUntil;
+  b.batchUntil = 0;
+  const pollWhileMerging = await f.nodes.handle('worker', '/node/poll', { v: 1, running: [] }, false);
+  assert.equal(pollWhileMerging.jobs.length, 0, 'merging 中的单不能被节点领走');
+  b.batchUntil = savedUntil;
+
+  const [cancelCode] = await f.handle('/flow/action', 'POST', new URLSearchParams(), () => ({ action: 'cancel', id: 'ba1' }), 'console');
+  assert.equal(cancelCode, 200);
+  assert.equal(a.status, 'cancelled');
+  gateResolve();
+  await bt;
+  assert.equal(a.status, 'cancelled', 'cancel 的原单不能被覆盖回 batched');
+  assert.equal(b.status, 'queued', '仅剩 1 单时应回滚合并单、释放剩余单');
+  assert.equal(b.batchUntil, 0);
+  assert.equal(jobs().filter((x) => x.batchOf).length, 0, '回滚后不留多余合并单');
+
+  // 正例 1b：合批 create 阻塞期间对原单点 urgent，放行后该单保持 queued 且立即放行，不覆盖回 batched
+  const u1 = makeSmall('bu1'), u2 = makeSmall('bu2');
+  jobs().push(u1, u2);
+  let uHitResolve;
+  const uEntered = new Promise((r) => { uHitResolve = r; });
+  gateHit = uHitResolve;
+  blockNext = true;
+  const btUrgent = f._t.batchTick();
+  await uEntered;
+  const [urgCode] = await f.handle('/flow/action', 'POST', new URLSearchParams(), () => ({ action: 'urgent', id: 'bu1' }), 'console');
+  assert.equal(urgCode, 200);
+  assert.equal(u1.urgent, true);
+  gateResolve();
+  await btUrgent;
+  assert.equal(u1.status, 'queued', 'urgent 原单不能被覆盖回 batched');
+  assert.equal(u1.batchUntil, 0);
+  assert.equal(u2.status, 'queued', '仅剩 1 单时回滚合并单');
+  assert.equal(jobs().filter((x) => x.batchOf).length, 0);
+  // 清理 bu1/bu2 避免影响后续 poll 断言
+  u1.status = 'done'; u2.status = 'done';
+
+  // 正例 3：reworkTick await 期间重入，只建一张返工单
+  const rwOrig = makeSmall('rw1', {
+    status: 'applied', batchUntil: 0, endedAt: clock - 500,
+    files: [{ path: 'a.txt', st: 'M' }],
+    autoRework: { state: 'pending', note: '修复边界条件', at: clock - 400 },
+  });
+  jobs().push(rwOrig);
+  let rwHitResolve;
+  const rwEntered = new Promise((r) => { rwHitResolve = r; });
+  gateHit = rwHitResolve;
+  blockNext = true;
+  const r1 = f._t.reworkTick();
+  await rwEntered;
+  assert.ok(f._t.reworking.has('rw1'));
+  await f._t.reworkTick(); // 重入应直接跳过
+  gateResolve();
+  await r1;
+  assert.equal(jobs().filter((x) => x.autoReworkOf === 'rw1').length, 1, '重入期间只能建一张返工单');
+  assert.ok(rwOrig.autoRework.state && rwOrig.autoRework.state !== 'pending' && rwOrig.autoRework.state !== 'failed');
+
+  // 反例：无干扰时攒批正常合并，合并单可被节点领走
+  const c = makeSmall('bc1'), d = makeSmall('bc2');
+  jobs().push(c, d);
+  await f._t.batchTick();
+  assert.equal(c.status, 'batched');
+  assert.equal(d.status, 'batched');
+  assert.ok(c.batchedInto && c.batchedInto === d.batchedInto);
+  const mergedJob = jobs().find((x) => x.id === c.batchedInto);
+  assert.ok(mergedJob && mergedJob.status === 'queued');
+  const pollAfter = await f.nodes.handle('worker', '/node/poll', { v: 1, running: [] }, false);
+  assert.ok(pollAfter.jobs.some((j) => j.id === mergedJob.id), '合并完成后的新单可被节点正常认领');
+});

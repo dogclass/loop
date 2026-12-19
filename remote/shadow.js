@@ -13,9 +13,11 @@
 // ============================================================================
 const fs = require('fs');
 const fsp = fs.promises;
+const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
+const { writeJson, writeText } = require('./jsonfile.js');
 
 const HOME = os.homedir();
 const DIR = path.join(HOME, '.config', 'vpsc', 'shadow');
@@ -43,8 +45,7 @@ async function conf() {
 }
 async function setConf(c) {
   await fsp.mkdir(DIR, { recursive: true, mode: 0o700 });
-  await fsp.writeFile(CONF + '.tmp', JSON.stringify(c) + '\n', { mode: 0o600 });
-  await fsp.rename(CONF + '.tmp', CONF);
+  if (!writeText(CONF, JSON.stringify(c) + '\n')) throw new Error('自动存档配置保存失败');
 }
 
 // ---------------------------------------------------------------- git
@@ -121,15 +122,26 @@ function toGitignore(lines) {
 const bigFile = (id) => path.join(DIR, id + '.big.json');
 async function readBig(id) { try { return JSON.parse(await fsp.readFile(bigFile(id), 'utf8')); } catch { return []; } }
 
-async function writeExclude(f, big) {
-  let ign = [];
-  try { const r = await rest('GET', '/rest/db/ignores?folder=' + encodeURIComponent(f.id), null, { timeout: 5e3 }); if (r.status === 200) ign = r.body.ignore || []; } catch (e) { log(`${f.id} 取忽略规则失败：${e.message}`); }
+async function writeExclude(f, big, { restFn = rest, gitDirFn = gitDir } = {}) {
+  let r;
+  try {
+    r = await restFn('GET', '/rest/db/ignores?folder=' + encodeURIComponent(f.id), null, { timeout: 5e3 });
+  } catch (e) {
+    log(`${f.id} 取忽略规则失败：${e.message}`);
+    throw new Error('取同步忽略规则失败：' + (e.message || String(e)));
+  }
+  if (!r || r.status !== 200) {
+    const code = r ? r.status : 'unknown';
+    log(`${f.id} 取忽略规则失败：HTTP ${code}`);
+    throw new Error('取同步忽略规则失败：HTTP ' + code);
+  }
+  const ign = r.body?.ignore || [];
   const extra = ((await conf()).extra || {})[f.id] || [];
   const txt = ['# 由 VPS 控制台生成（自动存档），每次存档前重写', ...FIXED, '# 同步忽略规则', ...toGitignore(ign), '# 控制台里设的「不存档」', ...extra, '# 大文件不存档', ...big.map(gEsc), ''].join('\n');
-  const file = path.join(gitDir(f.id), 'info', 'exclude');
+  const file = path.join(gitDirFn(f.id), 'info', 'exclude');
   await fsp.mkdir(path.dirname(file), { recursive: true });
   let old = ''; try { old = await fsp.readFile(file, 'utf8'); } catch { /* 第一次 */ }
-  if (old !== txt) await fsp.writeFile(file, txt);
+  if (old !== txt && !writeText(file, txt, { preserveMode: true })) throw new Error('存档忽略规则保存失败');
 }
 
 async function ensureRepo(f) {
@@ -140,19 +152,74 @@ async function ensureRepo(f) {
 }
 
 // ---------------------------------------------------------------- 锁（同一个文件夹同一时间只做一件事）
-async function withLock(f, fn, waitMs = 90e3) {
-  const lock = gitDir(f.id) + '.lock';
-  await fsp.mkdir(DIR, { recursive: true, mode: 0o700 });
-  const t0 = Date.now();
+const STALE_LOCK_MS = 15 * 60e3;
+async function tryAcquireLockFile(lock, owner) {
+  const fh = await fsp.open(lock, 'wx', 0o600);
+  try { await fh.write(owner); } finally { await fh.close(); }
+}
+async function releaseLockFile(lock, owner) {
+  try {
+    const cur = await fsp.readFile(lock, 'utf8');
+    if (cur === owner) await fsp.unlink(lock);
+  } catch { /* 锁可能已被释放 */ }
+}
+async function withLock(f, fn, waitMs = 90e3, {
+  lockDir = DIR,
+  lockPath = null,
+  staleMs = STALE_LOCK_MS,
+  now = Date.now,
+  wait = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  const lock = lockPath || path.join(lockDir, f.id + '.git.lock');
+  const reapLock = lock + '.reap';
+  const owner = `${process.pid}:${crypto.randomBytes(12).toString('hex')}`;
+  await fsp.mkdir(path.dirname(lock), { recursive: true, mode: 0o700 });
+  const t0 = now();
   for (;;) {
-    try { await fsp.mkdir(lock); break; } catch (e) {
+    try { await tryAcquireLockFile(lock, owner); break; } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      try { if (Date.now() - (await fsp.stat(lock)).mtimeMs > 15 * 60e3) { await fsp.rmdir(lock); continue; } } catch { continue; }
-      if (Date.now() - t0 > waitMs) throw new Error('这个文件夹正在存档，稍后再试');
-      await new Promise((r) => setTimeout(r, 300));
+      let isStale = false;
+      try { isStale = now() - (await fsp.stat(lock)).mtimeMs > staleMs; } catch { continue; }
+      if (isStale) {
+        // 原子接管陈旧锁：先独占抢占 .reap，再在 .reap 内二次核对 mtime 并替换主锁，避免多进程同时删锁双进临界区
+        let gotReap = false;
+        try {
+          await tryAcquireLockFile(reapLock, owner);
+          gotReap = true;
+        } catch (re) {
+          if (re.code === 'EEXIST') {
+            try {
+              if (now() - (await fsp.stat(reapLock)).mtimeMs > 60e3) {
+                const dead = reapLock + '.dead.' + process.pid + '.' + crypto.randomBytes(6).toString('hex');
+                await fsp.rename(reapLock, dead);
+                await fsp.rm(dead, { recursive: true, force: true }).catch(() => { /* 忽略清理残留失败 */ });
+              }
+            } catch { /* 另一个进程已在处理 */ }
+          }
+        }
+        if (gotReap) {
+          let acquired = false;
+          try {
+            let stillStale = false;
+            try { stillStale = now() - (await fsp.stat(lock)).mtimeMs > staleMs; } catch { stillStale = false; }
+            if (stillStale) {
+              const stale = lock + '.stale.' + process.pid + '.' + crypto.randomBytes(6).toString('hex');
+              await fsp.rename(lock, stale);
+              await fsp.rm(stale, { recursive: true, force: true }).catch(() => { /* 忽略清理旧锁失败 */ });
+              await tryAcquireLockFile(lock, owner);
+              acquired = true;
+            }
+          } catch { /* 竞争落败，回到外层重试 */ }
+          finally { await releaseLockFile(reapLock, owner); }
+          if (acquired) break;
+          continue;
+        }
+      }
+      if (now() - t0 > waitMs) throw new Error('这个文件夹正在存档，稍后再试');
+      await wait(300);
     }
   }
-  try { return await fn(); } finally { await fsp.rmdir(lock).catch(() => {}); }
+  try { return await fn(); } finally { await releaseLockFile(lock, owner); }
 }
 
 // ---------------------------------------------------------------- 存档
@@ -160,33 +227,50 @@ const KIND = { base: '初始存档', gap: '轮间改动', round: 'Claude 这一�
 const oneLine = (s, n = 80) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
 
 // 不加锁，调用方负责；返回新存档的 hash，没改动返回 ''
-async function snapLocked(f, kind, meta = {}, title = '') {
-  await ensureRepo(f);
-  let big = (await readBig(f.id)).filter((r) => { try { return fs.statSync(path.join(f.path, r)).size > BIG; } catch { return false; } });
-  await writeExclude(f, big);
+async function snapLocked(f, kind, meta = {}, title = '', deps = {}) {
+  const runGit = deps.git || git;
+  const runGitOk = deps.gitOk || (async (folder, args, opts) => {
+    const r = await runGit(folder, args, opts);
+    if (r.code !== 0) throw new Error(`git ${args[0]} 失败：${(r.err || r.out).split('\n').slice(-3).join(' ').slice(0, 300)}`);
+    return r.out;
+  });
+  const gitDirFn = deps.gitDir || gitDir;
+  const restFn = deps.rest || rest;
+  const bigPath = deps.bigFile || bigFile;
+  const ensure = deps.ensureRepo || (async (folder) => {
+    if (fs.existsSync(path.join(gitDirFn(folder.id), 'HEAD'))) return;
+    await fsp.mkdir(path.dirname(gitDirFn(folder.id)), { recursive: true, mode: 0o700 });
+    await runGitOk(folder, ['-c', 'init.defaultBranch=main', 'init', '-q', '--template=']);
+    log(`${folder.id} 建了影子仓库 ${folder.path}`);
+  });
+  await ensure(f);
+  let savedBig = [];
+  try { savedBig = JSON.parse(await fsp.readFile(bigPath(f.id), 'utf8')); } catch { savedBig = []; }
+  let big = savedBig.filter((r) => { try { return fs.statSync(path.join(f.path, r)).size > BIG; } catch { return false; } });
+  await writeExclude(f, big, { restFn, gitDirFn });
   // 新出现 / 改大了的大文件：记下来、从存档里拿掉
-  const ls = await gitOk(f, ['ls-files', '-z', '-o', '-m', '--exclude-standard']);
+  const ls = await runGitOk(f, ['ls-files', '-z', '-o', '-m', '--exclude-standard']);
   const nb = [];
   for (const r of ls.split('\0').filter(Boolean)) {
     try { const st = await fsp.lstat(path.join(f.path, r)); if (st.isFile() && st.size > BIG && !big.includes(r)) nb.push(r); } catch { /* 删了 */ }
   }
   if (nb.length) {
     big = [...big, ...nb].sort();
-    await writeExclude(f, big);
-    for (let i = 0; i < nb.length; i += 200) await git(f, ['rm', '-q', '--cached', '--ignore-unmatch', '--', ...nb.slice(i, i + 200)]);
+    await writeExclude(f, big, { restFn, gitDirFn });
+    for (let i = 0; i < nb.length; i += 200) await runGit(f, ['rm', '-q', '--cached', '--ignore-unmatch', '--', ...nb.slice(i, i + 200)]);
   }
-  await fsp.writeFile(bigFile(f.id), JSON.stringify(big)).catch(() => {});
+  if (!writeJson(bigPath(f.id), big, undefined, { preserveMode: true })) log(f.id + ' 大文件清单保存失败，下次存档重建');
   // 规则改了（同步忽略、「不存档」）以后，原先存过的文件从下一档起不再存（工作区文件不动）
-  const ign = (await git(f, ['ls-files', '-z', '-c', '-i', '--exclude-standard'])).out.split('\0').filter(Boolean);
-  for (let i = 0; i < ign.length; i += 200) await git(f, ['rm', '-q', '-r', '--cached', '--ignore-unmatch', '--', ...ign.slice(i, i + 200)]);
-  await gitOk(f, ['add', '-A']);
-  const first = !(await hasHead(f));
-  if (!first && (await git(f, ['diff', '--cached', '--quiet'])).code === 0) return '';
+  const ign = (await runGit(f, ['ls-files', '-z', '-c', '-i', '--exclude-standard'])).out.split('\0').filter(Boolean);
+  for (let i = 0; i < ign.length; i += 200) await runGit(f, ['rm', '-q', '-r', '--cached', '--ignore-unmatch', '--', ...ign.slice(i, i + 200)]);
+  await runGitOk(f, ['add', '-A']);
+  const first = (await runGit(f, ['rev-parse', '-q', '--verify', 'HEAD'])).code !== 0;
+  if (!first && (await runGit(f, ['diff', '--cached', '--quiet'])).code === 0) return '';
   if (first) kind = 'base';
   const m = { kind, t: Date.now(), ...meta };
   const subject = oneLine(title || (kind === 'round' && meta.prompt ? meta.prompt : KIND[kind] || kind), 100);
-  await gitOk(f, ['commit', '-q', '--no-verify', '--allow-empty', '-m', subject || KIND[kind], '-m', 'vpsc-meta: ' + JSON.stringify(m)]);
-  return (await gitOk(f, ['rev-parse', 'HEAD'])).trim();
+  await runGitOk(f, ['commit', '-q', '--no-verify', '--allow-empty', '-m', subject || KIND[kind], '-m', 'vpsc-meta: ' + JSON.stringify(m)]);
+  return (await runGitOk(f, ['rev-parse', 'HEAD'])).trim();
 }
 const snap = (f, kind, meta, title) => withLock(f, () => snapLocked(f, kind, meta, title));
 
@@ -200,7 +284,7 @@ async function hook(job) {
   const targets = await foldersFor(job.cwd);
   if (ev === 'UserPromptSubmit' && sfile) {
     await fsp.mkdir(SESS, { recursive: true, mode: 0o700 });
-    await fsp.writeFile(sfile, JSON.stringify({ prompt: job.prompt, t: job.t, slot: job.slot }), { mode: 0o600 });
+    if (!writeJson(sfile, { prompt: job.prompt, t: job.t, slot: job.slot })) throw new Error('存档会话记录保存失败');
   }
   if (!targets.length) return;
   let st = {};
@@ -471,6 +555,9 @@ module.exports = function shadow({ listSlotNames, slotPaths }) {
 };
 module.exports.toGitignore = toGitignore;
 module.exports.pruneOrphans = pruneOrphans;
+module.exports.withLock = withLock;
+module.exports.snapLocked = snapLocked;
+module.exports.writeExclude = writeExclude;
 
 if (require.main === module) {
   const cmd = process.argv[2];

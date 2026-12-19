@@ -15,7 +15,7 @@
     "permission-request-timeout": {},
     "unchecked-log-write": {},
     "platform-code": {
-      "remote/agent.js": 13,
+      "remote/agent.js": 12,
       "remote/brief.js": 1,
       "remote/codex-mcp.js": 2,
       "remote/flow-chat.js": 2,
@@ -87,22 +87,7 @@
     "pipe-risk-filter": {},
     "sandbox-home-file": {},
     "sandbox-network": {},
-    "raw-write": {
-      "remote/ai.js": 1,
-      "remote/flow.js": 1,
-      "remote/hooks.js": 1,
-      "remote/notify.js": 1,
-      "remote/ops.js": 2,
-      "remote/push.js": 1,
-      "remote/shadow.js": 4,
-      "remote/sync.js": 2,
-      "remote/workbench.js": 5,
-      "local/ops.js": 2,
-      "local/server.js": 1,
-      "local/setup.js": 3,
-      "local/sync.js": 2,
-      "local/update.js": 1
-    },
+    "raw-write": {},
     "path-prefix": {},
     "vendor-regex": {},
     "local-time": {},
@@ -111,43 +96,11 @@
     "credential-write": {},
     "agent-claude-cli": {},
     "ssh-send-env": {},
-    "empty-catch": {
-      "remote/workbench.js": 1,
-      "local/update.js": 3
-    },
+    "empty-catch": {},
     "test-hard-wait": {
-      "remote/test/acp-client.test.js": 1,
-      "remote/test/acp-reliability.test.js": 4,
-      "remote/test/actions-9b.test.js": 4,
-      "remote/test/agy-progress.test.js": 2,
-      "remote/test/ax-queue.test.js": 1,
-      "remote/test/chat-effort.test.js": 2,
-      "remote/test/checkpoint-8.test.js": 4,
-      "remote/test/code-node.test.js": 7,
-      "remote/test/code-session.test.js": 13,
-      "remote/test/code-view.test.js": 1,
-      "remote/test/file-update.test.js": 1,
-      "remote/test/fixtures/flow-crash-child.js": 1,
-      "remote/test/flow-approval.test.js": 1,
-      "remote/test/flow-chat-agy.test.js": 1,
-      "remote/test/flow-chat-handoff.test.js": 1,
-      "remote/test/flow-chat-term.test.js": 5,
-      "remote/test/flow-isolation.test.js": 2,
-      "remote/test/flow-ledger.test.js": 3,
-      "remote/test/flow-local-node.test.js": 1,
-      "remote/test/flow-nodes.test.js": 1,
-      "remote/test/flow-orphan.test.js": 1,
-      "remote/test/flow-taint.test.js": 1,
-      "remote/test/node-control.test.js": 2,
-      "remote/test/tools-nominate.test.js": 1,
-      "tools/test/code-node-agent.test.js": 5,
-      "tools/test/product-update.test.js": 1
+      "remote/test/code-node.test.js": 5
     },
-    "phone-direct-network": {
-      "local/public/app.js": 2,
-      "local/public/login.js": 1,
-      "local/public/wizard.js": 1
-    },
+    "phone-direct-network": {},
     "voice-isolation": {},
     "loop-innerhtml": {
       "local/public/loop/loop-code.js": 15,
@@ -164,20 +117,9 @@
     "phone-tiers": [],
     "worker-archive": [],
     "windows-hide": [],
+    "ask-html": [],
     "deploy-list": [],
     "ssh-env": [],
-    "untested-module": [
-      "agent.js",
-      "codex-mcp.js",
-      "hooks.js",
-      "notify-hook.js",
-      "sessions.js",
-      "shadow-hook.js",
-      "shadow.js",
-      "sync-conf.js",
-      "sync.js",
-      "vpsc-notify.js",
-      "vpsc-render.js"
-    ]
+    "untested-module": []
   }
 }

@@ -412,6 +412,42 @@ test('R1211-S2 另一空间的验证结果不得关闭旧单，旧问题号也�
   assert.deepEqual(reports, [['original']]);
 });
 
+test('清单盯守时间越界只报一次告警，保留同页正常判定并持久推进游标', async t => {
+  const verdict = (id, fields) => ({ id, at: start, source: 'risk', fingerprint: item().fingerprint,
+    verify: { result: 'watching', liveAt: start, until: start + 864e5, round: 1, ...fields } });
+  const pages = new Map(), cursors = [];
+  const s = rig(t, { onSignalFixed: () => null, signalFetch: async url => {
+    const after = url.searchParams.get('after');
+    cursors.push(after);
+    return { ok: true, json: async () => ({ v: 1, ...(pages.get(after) || { items: [], next: after }) }) };
+  } });
+  s.url = 'https://example.invalid/feed';
+  pages.set('', { items: [item('original')], next: '1' });
+  await s.api.pullSignals();
+  for (const change of [{ action: 'update', cwd: path.join(s.dir, 'repo') },
+    { action: 'assign', assignee: { kind: 'executor', who: 'codex' } }, { action: 'move', status: 'todo' }]) {
+    const tk = await s.get();
+    assert.equal((await s.call('ticket', { id: tk.id, ifVersion: tk.version, ...change }))[0], 200);
+  }
+  await s.api.onRun(Object.assign(s.jobs[0], { status: 'applied', endedAt: s.time }));
+  assert.equal((await s.get()).signal.watch.state, 'fixed');
+  pages.set('1', { items: [verdict('bad', { until: 8.64e15 - 1 }), verdict('bad-live', { liveAt: Number.MAX_SAFE_INTEGER }),
+    verdict('bad-end', { endAt: -1 }), item('bad-time', { at: 8.64e15 }), verdict('good'), item('other', { fingerprint: 'another' })], next: '2' });
+  s.time += 300000;
+  await s.api.pullSignals();
+  const status = await s.status();
+  assert.deepEqual([status.cursor, status.lastError], ['2', '']);
+  assert.equal((await s.get()).signal.watch.until, start + 864e5);
+  assert.deepEqual((await s.get(2)).signal.ids, ['other']);
+  assert.equal(s.beats.filter(b => !b.ok).length, 1);
+  assert.match(s.beats.at(-1).note, /校验丢弃 4 条/);
+  await s.restart();
+  s.time += 300000;
+  await s.api.pullSignals();
+  assert.deepEqual(cursors, ['', '1', '1', '2', '2']);
+  assert.equal(s.beats.at(-1).ok, true);
+});
+
 test('清单解压后过大或游标过长时不建单也不前移游标', async t => {
   for (const extra of [{ next: 'a'.repeat(2049) }, { text: ' '.repeat(4 * 1024 * 1024) }]) {
     const s = rig(t, { signalFetch: async () => new Response(JSON.stringify({ v: 1, next: '1', items: [item()], ...extra })) });
@@ -455,4 +491,51 @@ test('R1211-S2 账号模块已确认同一空间时换设备令牌沿用游标',
   s.time += 300000;
   await s.api.pullSignals();
   assert.equal(s.api.allTickets().length, 1);
+});
+
+test('L3-06：信号字段限长、轮换来源受全局日限额约束、seen 按日分桶随时间过期清理', async t => {
+  // 正例 1：原本无上限的 kind / metrics 键 / labels 元素 / refs.label / refs.how 超长被拒
+  const s = rig(t, { signalGlobalDailyCap: 5, seenRetainDays: 3 });
+  const oversized = [
+    { kind: 'k'.repeat(65) },
+    { metrics: { ['m'.repeat(65)]: 1 } },
+    { labels: ['l'.repeat(65)] },
+    { refs: [{ label: 'r'.repeat(81), how: 'ok' }] },
+    { refs: [{ label: 'ok', how: 'h'.repeat(501) }] },
+  ];
+  for (const [i, patch] of oversized.entries()) {
+    assert.equal((await s.api.signal(item('over-' + i, patch))).outcome, 'invalid');
+  }
+  assert.equal(s.api.allTickets().length, 0);
+
+  // 正例 2：轮换 1000 个 source 名（先测 12 个超过全局上限 5），总建单不超过全局上限；次日恢复
+  let created = 0, capped = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = (await s.api.signal(item('rot-' + i, { source: 'src-' + i, fingerprint: 'fp-' + i }))).outcome;
+    if (r === 'created') created++;
+    if (r === 'cap') capped++;
+  }
+  assert.equal(created, 5);
+  assert.equal(capped, 7);
+  assert.equal(s.api.allTickets().length, 5);
+
+  // 反例：同日内已见信号正常去重
+  assert.equal((await s.api.signal(item('rot-0', { source: 'src-0', fingerprint: 'fp-0' }))).outcome, 'duplicate');
+
+  // 正例 3：默认全局上限 500 验证（轮换 520 个不同 source 名总建单严格为 500）
+  const sDefault = rig(t);
+  let defCreated = 0;
+  for (let i = 0; i < 520; i++) {
+    const r = (await sDefault.api.signal(item('d-' + i, { source: 's' + i, fingerprint: 'dfp-' + i }))).outcome;
+    if (r === 'created') defCreated++;
+  }
+  assert.equal(defCreated, 500);
+
+  // 正例 4：注入时钟推进超过 seenRetainDays（3 天）后，旧 seen 分桶被清理，旧事件 id 不再留存在 seenByDay 中
+  s.time += 4 * 86400e3;
+  assert.equal((await s.api.signal(item('fresh-day4', { at: s.time, source: 'risk', fingerprint: 'fp-day4' }))).outcome, 'created');
+  await s.restart();
+  // 旧 rot-0 的 seen 分桶已清理（超过 3 天），同 id 再次投递不再返回 duplicate
+  const afterPrune = (await s.api.signal(item('rot-0', { at: s.time, source: 'src-0', fingerprint: 'fp-0' }))).outcome;
+  assert.notEqual(afterPrune, 'duplicate');
 });

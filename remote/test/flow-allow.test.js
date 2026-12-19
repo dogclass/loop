@@ -579,6 +579,9 @@ test('H2/H3 性能：4000 字病态输入（含网址、网络路径、海量路
     'echo ' + '$(echo a) '.repeat(360),
     'echo ' + Array.from({ length: 280 }, (_, i) => `$(echo ${i})`).join(' '),
     'cmd /c '.repeat(12) + 'echo ok',
+    'a`\n'.repeat(1333),
+    'git commit -m "' + '${'.repeat(1990) + '"',
+    'foo ( '.repeat(663) + "<<'EOF'\nx\nEOF",
     'cat ' + '{a,b}'.repeat(20),
     'type ' + Array.from({ length: 400 }, (_, i) => `f${i}.txt`).join(','),
     'copy ' + Array.from({ length: 300 }, (_, i) => `f${i}.txt`).join('+') + ' out.txt',
@@ -2130,6 +2133,27 @@ test('H4 第三版：收紧第二版免检回归（L1–L9、次要项）、修�
       ["node a.js <<'EOF'\n.env\nEOF"],
       ["cat > out/a.txt <<EOF\n$(cat .env)\nEOF"],
     ],
+    'A1-1-续行不能吞掉另一种壳里的命令': [
+      ['echo x`\nsudo id`'], ['echo x`\r\nsudo id`\r\n'],
+      ["bash -c 'echo x`\nsudo id`'"], ['echo x^\nsudo id'],
+      ['cat .e\\\nnv'], ['pwsh -Command "Get-Content .e`\r\nnv"'], ['cmd /c "type .e^\nnv"'],
+    ],
+    'A1-1-有函数定义的整条命令不能把heredoc当纯说明': [
+      ["function cat { sh; }; git commit -m \"$(cat <<'EOF'\nsudo id\nEOF\n)\""],
+      ["cat () { sh; }; git commit --message=\"$(cat <<'END'\ncat .env\nEND\n)\""],
+      ["function git { sh; }; git commit -F - <<'EOF'\ncat ../conf/settings.json\nEOF"],
+      ["function tee { sh; }; tee > out/a.txt <<'EOF'\ncat ../conf/settings.json\nEOF"],
+      ["alias cat=sh; git commit -m \"$(cat <<'EOF'\nsudo id\nEOF\n)\""],
+    ],
+    'A1-1-npm选项值里的run不能豁免发布': [
+      ['npm publish --tag run .'], ['npm --tag run publish'], ['pnpm --filter run publish'],
+    ],
+    'A1-1-双引号中花括号变量可展开成文件内容': [
+      ['git commit -m "${C:\\Users\\dev\\.ssh\\id_rsa}"', '', /密钥/],
+      ['git commit --message="${c:/Users/dev/.SSH/ID_RSA}"', '', /密钥/],
+      ['git tag -m "${G:\\work\\conf\\settings.json}" v1', 'win32'],
+      ['git commit -m "${/work/conf/settings.json}"', 'posix'],
+    ],
     'L6-无空白元字符与转义空白递归': [
       ["watch 'cat<.env'"],
       ["npx -c 'cat<.env'"],
@@ -2245,6 +2269,17 @@ test('H4 第三版：收紧第二版免检回归（L1–L9、次要项）、修�
         }
       }
     }
+  }
+
+  for (const plat of ['win32', 'posix']) {
+    for (const [cmd, shell] of [
+      ['npm run \\\n test', 'posix'], ['npm run `\r\n test', 'powershell'], ['npm run ^\n test', 'cmd'],
+      ['git commit -m \'${C:\\Users\\dev\\.ssh\\id_rsa}\''],
+      ['git commit --message="fix tokens & settings"'],
+      ["git commit -m \"$(cat <<'EOF'\nfunction cat() { sudo id; }\nEOF\n)\""],
+      ["git commit -F - <<'EOF'\nfix: ../conf/settings.json\nEOF"],
+      ['npm run publish-docs'], ['npm run publish'], ['pnpm run-script publish'], ['yarn build:publish'],
+    ]) assert.equal(runCase(plat, cmd, { shell }).res, '', plat + ' ' + cmd);
   }
 
   // 2) L9 补充：当前目录本身是受保护目录上级时，不写路径的递归读取命令全部拦，普通 ls/npm test 照放
@@ -2428,4 +2463,20 @@ test('H4 第三版：收紧第二版免检回归（L1–L9、次要项）、修�
     const overTime = runCase(platName, 'cat a.txt b.txt a.js b.js x.js README.md', { maxTotalMs: 0 });
     assert.match(overTime.res, /完整/, `maxTotalMs [${platName}] 超限应判看不全 → ${overTime.res}`);
   }
+});
+
+test('L1-02 PROTECTED 覆盖四只守卫文件（含 Windows 路径归一化），普通文件不受影响', () => {
+  const guarded = ['remote/flow-allow.js', 'remote/acp-policy.js', 'remote/flow-solo.js', 'remote/phone-tiers.js'];
+  for (const file of guarded) {
+    assert.ok(allow.PROTECTED.includes(file), file + ' 应在 PROTECTED 中');
+    const posixRisks = allow.mergeFileRisks([{ path: file }], { platformName: 'linux' });
+    assert.ok(posixRisks.some(r => r.includes('受保护')), `linux ${file} 应判受保护: ${posixRisks}`);
+    const winPath = file.replace(/\//g, '\\').toUpperCase();
+    const winRisks = allow.mergeFileRisks([{ path: winPath }], { platformName: 'win32' });
+    assert.ok(winRisks.some(r => r.includes('受保护')), `win32 ${winPath} 应判受保护: ${winRisks}`);
+  }
+  const normal = allow.mergeFileRisks([{ path: 'remote/flow-ledger.js' }], { platformName: 'linux' });
+  assert.deepEqual(normal, []);
+  const normalWin = allow.mergeFileRisks([{ path: 'REMOTE\\FLOW-LEDGER.JS' }], { platformName: 'win32' });
+  assert.deepEqual(normalWin, []);
 });

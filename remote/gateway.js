@@ -5,7 +5,7 @@ const http = require('node:http');
 const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const timers = require('node:timers/promises');
 const { writeJson, writeText } = require('./jsonfile.js');
@@ -15,7 +15,9 @@ const plans = require('./gateway-plan.js');
 const sync = require('./gateway-sync.js');
 const { ymd } = require('./time.js');
 
-const LIMIT = 20 * 1024 * 1024, DAY = 86400e3;
+const LIMIT = 20 * 1024 * 1024, USAGE_TAIL_BYTES = 1024 * 1024, DAY = 86400e3;
+const PRIVATE_CREDENTIAL_NAMES = new Set(['token', 'auth.json', 'credentials.json', '.credentials.json', 'gateway-keys.json', 'fec.key', 'vnc.pass']);
+const defaultSchedule = (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); };
 const ENTRIES = new Map([['/v1/messages', 'anthropic'], ['/v1/chat/completions', 'openai']]);
 const EMPTY = { providers: [], groups: { light: [], mid: [], heavy: [] } };
 const unconfigured = '网关还没配置上游';
@@ -36,7 +38,7 @@ function privateFile(file, flags, max, use) {
   const { fd } = openPrivateFile(file, flags, max);
   try { return use(fd); } finally { fs.closeSync(fd); }
 }
-function privateText(file, max = Infinity) {
+function privateText(file, max = LIMIT) {
   return privateFile(file, fs.constants.O_RDONLY, max, fd => fs.readFileSync(fd, 'utf8'));
 }
 const reasons = { plan5h: '套餐窗口额度已用完', auth: '鉴权失败', balance: '余额不足', overload: '上游过载', rate: '上游限流', other: '上游故障' };
@@ -73,11 +75,18 @@ function heartbeat(dir) {
   return { configured, at: state?.checkedAt, ok: health?.healthy ?? state?.healthy,
     needsAttention: health?.needsAttention || [], note: health?.note || '网关没有可用的上游配置' };
 }
-function providerCredential(dir, name, protectedFiles) {
-  const target = fs.realpathSync(path.resolve(dir, name.replace(/^~\//, os.homedir() + '/')));
-  // 包括账号副本及符号链接的实际目标。网关管理口令也不能用作上游凭证。
-  if (target.split(path.sep).some(s => /^(?:\.(?:claude|codex|gemini|grok)|antigravity|accounts(?:$|-))/i.test(s)) ||
-      ['token', 'auth.json', 'credentials.json', '.credentials.json', 'gateway-keys.json'].includes(path.basename(target))) throw Error();
+function isPrivateCredentialPath(target, hostPlatform = process.platform) {
+  const s = String(target || '');
+  if (s.split(/[\\/]/).some(seg => /^(?:\.(?:claude|codex|gemini|grok)|antigravity|accounts(?:$|-))/i.test(seg))) return true;
+  const base = (hostPlatform === 'win32' ? path.win32 : path).basename(s);
+  const cmp = base.toLowerCase();
+  return PRIVATE_CREDENTIAL_NAMES.has(cmp) || /\.token$/i.test(cmp);
+}
+function providerCredential(dir, name, protectedFiles, hostPlatform = process.platform) {
+  const real = fs.realpathSync.native || fs.realpathSync;
+  const target = real(path.resolve(dir, name.replace(/^~\//, os.homedir() + '/')));
+  // 包括账号副本及符号链接的实际目标。网关管理口令与敏感凭据文件也不能用作上游凭证。
+  if (isPrivateCredentialPath(target, hostPlatform)) throw Error();
   const text = protectedFiles ? platform.readGatewaySecret(target) : privateText(target, 16384);
   if (text.length > 16384) throw Error();
   const secret = text.trim();
@@ -91,17 +100,34 @@ function loadConfig(dir, protectedFiles) {
     if (e.code !== 'ENOENT') console.error('网关配置无法读取，请检查格式和权限');
     return { ...EMPTY, disabled: {}, configError: e.code !== 'ENOENT' };
   }
-  config.plans = config.providers.filter(p => p.plan).map(({ id, plan, maxJobsTotal }) => ({ id, plan, maxJobsTotal }));
+  // 套餐在过滤凭证前列出：凭证还没就绪时也能先查、先校准；没有可用凭证的上游只是不进 providers，不参与选路。
+  const planned = config.providers.filter(p => p.plan).map(({ id, plan, maxJobsTotal }) => ({ id, plan, maxJobsTotal }));
   config.providers = config.providers.filter(p => {
     try { Object.assign(p, providerCredential(dir, p.keyFile, protectedFiles)); return true; }
     catch { config.disabled[p.id] = '上游 key 文件无效或权限不符'; return false; }
   });
+  config.plans = planned.map(p => config.disabled[p.id] ? { ...p, noCredential: true } : p);
   return config;
 }
 
-function usageText(dir) {
-  try { return privateText(path.join(dir, 'gateway-usage.jsonl')); }
+function usageText(dir, maxBytes = USAGE_TAIL_BYTES) {
+  let source;
+  try { source = openPrivateFile(path.join(dir, 'gateway-usage.jsonl'), fs.constants.O_RDONLY, Infinity); }
   catch (e) { if (e.code === 'ENOENT') return ''; throw e; }
+  const { fd, size } = source;
+  try {
+    if (!size) return '';
+    const start = maxBytes > 0 && size > maxBytes ? size - maxBytes : 0;
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    let read = 0;
+    while (read < len) {
+      const n = fs.readSync(fd, buf, read, len - read, start + read);
+      if (!n) break;
+      read += n;
+    }
+    return buf.toString('utf8', 0, read);
+  } finally { fs.closeSync(fd); }
 }
 // 打开时固定读取范围；查账期间仍可追加，未提交的末行不计入本次查询。
 function* usageBlocks(dir) {
@@ -150,8 +176,29 @@ function accounting(dir, state, persist, config, clock) {
     if (!writeText(usageFile, text)) throw core.fault(500, '网关用量写入失败');
   }
   function recoverLog() {
-    const data = usageText(dir);
-    if (data && !data.endsWith('\n')) replaceLog(data.slice(0, data.lastIndexOf('\n') + 1));
+    let source;
+    try { source = openPrivateFile(usageFile, fs.constants.O_RDWR, Infinity); }
+    catch (e) { if (e.code === 'ENOENT') { repairTail = false; return; } throw e; }
+    const { fd, size } = source;
+    try {
+      if (size > 0) {
+        const last = Buffer.allocUnsafe(1);
+        if (fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10) {
+          let cutPos = 0;
+          const chunk = Buffer.allocUnsafe(64 * 1024);
+          for (let end = size; end > 0;) {
+            const start = Math.max(0, end - chunk.length);
+            const len = end - start;
+            const n = fs.readSync(fd, chunk, 0, len, start);
+            const idx = chunk.subarray(0, n).lastIndexOf(10);
+            if (idx >= 0) { cutPos = start + idx + 1; break; }
+            end = start;
+          }
+          fs.ftruncateSync(fd, cutPos);
+          fs.fsyncSync(fd);
+        }
+      }
+    } finally { fs.closeSync(fd); }
     repairTail = false;
   }
   function append(row) {
@@ -164,20 +211,95 @@ function accounting(dir, state, persist, config, clock) {
   function saveKeys(keys = book.keys, prune = book.prune) {
     save(keyFile, { keys: keys.map(({ usedAmount, usedTokens, ...stored }) => stored), prune });
   }
-  function retained(text, cut, dropped) {
-    const keep = [];
-    for (const line of text.split('\n')) {
-      const row = core.parseJSON(line);
-      if (row?.t >= cut) keep.push(line);
-      else if (dropped && Number.isFinite(row?.t)) accumulate(dropped, row);
+  function inspectLogForPrune(cut, dropped) {
+    let source;
+    try { source = openPrivateFile(usageFile, fs.constants.O_RDONLY, Infinity); }
+    catch (e) { if (e.code === 'ENOENT') return { hash: core.hash(''), changed: false }; throw e; }
+    const { fd, size } = source;
+    const hasher = createHash('sha256');
+    let changed = false;
+    try {
+      const buf = Buffer.allocUnsafe(64 * 1024), parts = [];
+      for (let pos = 0; pos < size;) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+        if (!n) break;
+        pos += n;
+        const chunk = buf.subarray(0, n);
+        hasher.update(chunk);
+        let start = 0;
+        for (let end; (end = chunk.indexOf(10, start)) >= 0; start = end + 1) {
+          const tail = chunk.subarray(start, end);
+          const line = (parts.length ? Buffer.concat([...parts, tail]) : tail).toString('utf8');
+          parts.length = 0;
+          const row = core.parseJSON(line);
+          if (!(row?.t >= cut)) {
+            changed = true;
+            if (dropped && Number.isFinite(row?.t)) accumulate(dropped, row);
+          }
+        }
+        if (start < n) parts.push(Buffer.from(chunk.subarray(start)));
+      }
+      if (parts.length) {
+        const line = Buffer.concat(parts).toString('utf8');
+        const row = core.parseJSON(line);
+        if (!(row?.t >= cut)) {
+          changed = true;
+          if (dropped && Number.isFinite(row?.t)) accumulate(dropped, row);
+        }
+      }
+    } finally { fs.closeSync(fd); }
+    return { hash: hasher.digest('hex'), changed };
+  }
+  function rewriteRetainedLog(cut) {
+    let source;
+    try { source = openPrivateFile(usageFile, fs.constants.O_RDONLY, Infinity); }
+    catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    const tmp = `${usageFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    const outFd = fs.openSync(tmp, 'wx', 0o600);
+    const { fd, size } = source;
+    try {
+      const buf = Buffer.allocUnsafe(64 * 1024), parts = [];
+      for (let pos = 0; pos < size;) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+        if (!n) break;
+        pos += n;
+        const chunk = buf.subarray(0, n);
+        let start = 0, out = '';
+        for (let end; (end = chunk.indexOf(10, start)) >= 0; start = end + 1) {
+          const tail = chunk.subarray(start, end);
+          const line = (parts.length ? Buffer.concat([...parts, tail]) : tail).toString('utf8');
+          parts.length = 0;
+          const row = core.parseJSON(line);
+          if (row?.t >= cut) out += line + '\n';
+        }
+        if (start < n) parts.push(Buffer.from(chunk.subarray(start)));
+        if (out) fs.appendFileSync(outFd, out);
+      }
+      if (parts.length) {
+        const line = Buffer.concat(parts).toString('utf8');
+        const row = core.parseJSON(line);
+        if (row?.t >= cut) fs.appendFileSync(outFd, line + '\n');
+      }
+      fs.fsyncSync(outFd);
+    } catch (e) {
+      try { fs.closeSync(outFd); } catch { /* 已关闭 */ }
+      try { fs.unlinkSync(tmp); } catch { /* 清理临时文件 */ }
+      fs.closeSync(fd);
+      throw core.fault(500, '网关用量写入失败');
     }
-    return keep.length ? keep.join('\n') + '\n' : '';
+    fs.closeSync(fd);
+    fs.closeSync(outFd);
+    try { platform.rename(tmp, usageFile); }
+    catch {
+      try { fs.unlinkSync(tmp); } catch { /* 清理临时文件 */ }
+      throw core.fault(500, '网关用量写入失败');
+    }
   }
   // 若进程在 carried 落盘后、替换 JSONL 前退出，只完成文件替换，不再累计。
   function finishPrune() {
     if (!book.prune) return;
-    const text = usageText(dir);
-    if (core.hash(text) === book.prune.hash) replaceLog(retained(text, book.prune.cut));
+    const { hash } = inspectLogForPrune(book.prune.cut);
+    if (hash === book.prune.hash) rewriteRetainedLog(book.prune.cut);
     delete book.prune;
   }
   finishPrune();
@@ -236,13 +358,13 @@ function accounting(dir, state, persist, config, clock) {
   function prune() {
     finishPrune();
     if (repairTail) recoverLog();
-    const old = usageText(dir), now = clock(), cut = now - 120 * DAY;
+    const now = clock(), cut = now - 120 * DAY;
     const keys = book.keys.filter(k => !(k.revokedAt != null && k.revokedAt < now - 7 * DAY ||
       k.expiresAt != null && k.expiresAt < now - 7 * DAY));
     const dropped = new Map(keys.map(k => [k.id, { tokens: 0, amount: 0, ...k.carried }]));
-    const next = retained(old, cut, dropped);
-    if (!upgrade && next === old && keys.length === book.keys.length) return;
-    const checkpoint = next !== old ? { hash: core.hash(old), cut } : undefined;
+    const { hash, changed } = inspectLogForPrune(cut, dropped);
+    if (!upgrade && !changed && keys.length === book.keys.length) return;
+    const checkpoint = changed ? { hash, cut } : undefined;
     saveKeys(keys.map(k => ({ ...k, carried: dropped.get(k.id) })), checkpoint);
     book.keys = keys;
     for (const k of keys) k.carried = dropped.get(k.id);
@@ -253,7 +375,7 @@ function accounting(dir, state, persist, config, clock) {
     for (const id of Object.keys(state.keyWarnings)) if (!dropped.has(id)) delete state.keyWarnings[id];
     upgrade = false;
     book.prune = checkpoint;
-    if (checkpoint) { replaceLog(next); delete book.prune; }
+    if (checkpoint) { rewriteRetainedLog(cut); delete book.prune; }
   }
   prune();
   daily(clock(), true);
@@ -274,11 +396,32 @@ function accounting(dir, state, persist, config, clock) {
         warnings();
         persist();
       } catch (e) {
-        // 追加已提交，用同一条用量修正结算状态，重启仍只恢复一次。
-        const log = usageText(dir), start = log.lastIndexOf('\n', log.length - 2) + 1;
-        if (core.parseJSON(log.slice(start))?.requestId === row.requestId) {
-          row.errKind = 'other';
-          replaceLog(log.slice(0, start) + JSON.stringify(row) + '\n');
+        // 追加已提交，只截改末行修正结算状态，重启仍只恢复一次（避免整读大文件）。
+        let source;
+        try { source = openPrivateFile(usageFile, fs.constants.O_RDWR, Infinity); } catch { source = null; }
+        if (source) {
+          const { fd, size } = source;
+          try {
+            const start = Math.max(0, size - USAGE_TAIL_BYTES);
+            const len = size - start;
+            const buf = Buffer.allocUnsafe(len);
+            let read = 0;
+            while (read < len) {
+              const n = fs.readSync(fd, buf, read, len - read, start + read);
+              if (!n) break;
+              read += n;
+            }
+            const slice = buf.subarray(0, read);
+            const nl = slice.length >= 2 ? slice.lastIndexOf(10, slice.length - 2) : -1;
+            const lineStart = nl >= 0 ? nl + 1 : 0;
+            const lastLine = slice.subarray(lineStart).toString('utf8');
+            if (core.parseJSON(lastLine)?.requestId === row.requestId) {
+              row.errKind = 'other';
+              fs.ftruncateSync(fd, start + lineStart);
+              fs.appendFileSync(fd, JSON.stringify(row) + '\n');
+              fs.fsyncSync(fd);
+            }
+          } finally { fs.closeSync(fd); }
         }
         throw e;
       }
@@ -485,7 +628,7 @@ async function probe(p) {
 }
 
 function upstream(req, payload, candidate, signal, headerMs) {
-  const { provider: p, model } = candidate;
+  const { provider: p } = candidate;
   const url = new URL(p.baseURL);
   const base = url.pathname.replace(/\/$/, '');
   // OpenAI baseURL 可以带供应商自己的版本前缀（如 /api/v3）。
@@ -501,7 +644,7 @@ function upstream(req, payload, candidate, signal, headerMs) {
     const timer = setTimeout(() => client.destroy(core.fault(504, '上游响应头超时', 'timeout')), headerMs);
     client.once('response', () => clearTimeout(timer));
     client.once('error', e => { clearTimeout(timer); reject(e); });
-    client.end(payload(model));
+    client.end(payload);
   });
 }
 
@@ -524,7 +667,8 @@ function trackSseClamped(text, ctx) {
 
 // 只在拿到首块正文后提交成功响应。keepalive 提交的是 SSE 传输头，不代表某个上游已被选定。
 async function attempt(req, res, body, candidate, ctx) {
-  const up = await upstream(req, ctx.payload, candidate, ctx.signal, ctx.headerMs);
+  const payload = ctx.payload(candidate.model);
+  const up = await upstream(req, payload, candidate, ctx.signal, ctx.headerMs);
   const status = up.statusCode;
   if (status < 200 || status >= 300) {
     const parts = [], client = core.failureType(status) === 'client';
@@ -552,20 +696,37 @@ async function attempt(req, res, body, candidate, ctx) {
   }
   const stream = body.stream === true;
   const parser = stream ? core.sseUsage(ctx.usage, ctx.kind, candidate.provider.plan) : core.responseBuffer(32 * 1024 * 1024);
-  for await (const buf of up) {
-    ctx.received();
-    if (stream) {
-      sseHeaders(res);
-      const safe = parser.push(buf);
-      trackSseClamped(safe, ctx);
-      if (safe && !res.write(safe)) await once(res, 'drain', { signal: ctx.signal });
-    } else parser.append(buf);
+  if (stream) {
+    ctx.estimate = parser.estimate;
+    ctx.inputBytes = Buffer.byteLength(payload);
+    ctx.sentBytes = 0;
+  }
+  function writeFrame(text) {
+    if (!text) return true;
+    trackSseClamped(text, ctx);
+    const ready = res.write(text);
+    ctx.sentBytes += Buffer.byteLength(text);
+    return ready;
+  }
+  let cancelFirstByte = ctx.firstByteMs > 0
+    ? (ctx.schedule || defaultSchedule)(() => up.destroy(core.fault(504, '上游首字节超时', 'timeout')), ctx.firstByteMs)
+    : null;
+  try {
+    for await (const buf of up) {
+      if (cancelFirstByte) { cancelFirstByte(); cancelFirstByte = null; }
+      ctx.received();
+      if (stream) {
+        sseHeaders(res);
+        if (!writeFrame(parser.push(buf))) await once(res, 'drain', { signal: ctx.signal });
+      } else parser.append(buf);
+    }
+  } finally {
+    if (cancelFirstByte) cancelFirstByte();
   }
   if (!ctx.committed) throw Error();
   if (stream) {
     const { failure, resetAt, seen, tail } = parser.end();
-    trackSseClamped(tail, ctx);
-    if (tail) res.write(tail);
+    writeFrame(tail);
     if (failure) return { status: 502, type: failure, resetAt: resetAt ?? plans.quotaReset(null, up.headers), delivered: true };
     return seen ? { status } : { status: 502, type: 'other' };
   }
@@ -774,7 +935,9 @@ async function forward(req, res, body, route, ctx, state, persist, sessions, kee
 async function startGateway({ dir = process.env.VPSC_GATEWAY_DIR || path.join(os.homedir(), '.config', 'vpsc'),
   port = Number(process.env.VPSC_GATEWAY_PORT ?? 7695), keepaliveMs = Number(process.env.VPSC_GATEWAY_KEEPALIVE_MS || 3000),
   now: clock = () => Date.now(), sleep = (ms, signal) => timers.setTimeout(ms, undefined, { signal }),
-  avoidOccupied = false, protectedFiles = false, onRoutes, groupMs = 540000, headerMs = 60000, idleMs = Number(process.env.VPSC_GATEWAY_IDLE_MS || 120000) } = {}) {
+  avoidOccupied = false, protectedFiles = false, onRoutes, groupMs = 540000, headerMs = 60000,
+  firstByteMs = Number(process.env.VPSC_GATEWAY_FIRST_BYTE_MS || 120000), idleMs = Number(process.env.VPSC_GATEWAY_IDLE_MS || 120000),
+  probeFn = probe, schedule = defaultSchedule } = {}) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stateFile = path.join(dir, 'gateway-state.json');
   const state = diskJSON(stateFile, { cooldowns: {} });
@@ -807,7 +970,7 @@ async function startGateway({ dir = process.env.VPSC_GATEWAY_DIR || path.join(os
     const providers = config.plans || [], now = clock();
     if (id === undefined) {
       // 到期值由持久化的截止时刻确定；只查询不会新开窗口。
-      return Object.fromEntries(providers.map(p => [p.id, plans.view(sync.effective(state, p, now), p.plan)]));
+      return Object.fromEntries(providers.map(p => [p.id, planView(p, now)]));
     }
     const provider = providers.find(p => p.id === id);
     if (!provider) throw core.fault(404, '套餐不存在');
@@ -826,7 +989,12 @@ async function startGateway({ dir = process.env.VPSC_GATEWAY_DIR || path.join(os
       if (cooldown) state.cooldowns[id] = cooldown;
       throw e;
     }
-    return plans.view(sync.effective(state, provider, now), provider.plan);
+    return planView(provider, now);
+  }
+  // 没有可用凭证的套餐照常显示和校准，标明不参与选路。
+  function planView(p, now) {
+    const view = plans.view(sync.effective(state, p, now), p.plan);
+    return p.noCredential ? { ...view, noCredential: true, note: '无可用凭证，不参与选路' } : view;
   }
   let rejectedBeforeAuth = 0; // 仅保留本次启动的计数，不让未认证请求触发落盘
   function status() {
@@ -858,8 +1026,11 @@ async function startGateway({ dir = process.env.VPSC_GATEWAY_DIR || path.join(os
       }
       state.keyHashes[p.id] = hash;
       const before = state.cooldowns[p.id], success = state.lastSuccessAt[p.id];
-      const { status, retryAfter } = await probe(p);
-      // 探测在途时，人工清理或更新的业务结果优先。
+      const { status, retryAfter } = await probeFn(p);
+      // 探测在途时，若密钥被更换/吊销或人工清理/更新了业务结果，作废本次探测结果。
+      let liveHash = null;
+      try { liveHash = providerCredential(dir, p.keyFile, protectedFiles).keyHash; } catch { /* 密钥文件已移除或失效 */ }
+      if (liveHash !== hash || state.keyHashes[p.id] !== hash || !config.providers.some(cur => cur.id === p.id && cur.keyHash === hash)) return;
       if (state.cooldowns[p.id] !== before || state.lastSuccessAt[p.id] !== success || [404, 405].includes(status)) return;
       if (status >= 200 && status < 300) {
         state.lastSuccessAt[p.id] = clock();
@@ -881,7 +1052,7 @@ async function startGateway({ dir = process.env.VPSC_GATEWAY_DIR || path.join(os
     const controller = new AbortController();
     res.once('close', () => { if (!res.writableEnded) controller.abort(core.fault(499, '客户端已断开', 'cancel')); });
     const row = { t: started, keyId: null, runId: null, issueId: null, group: null, provider: null, model: null, attempts: 0, ttfbMs: null };
-    const ctx = { row, kind, headerMs, clock, config, sleep, book, signal: controller.signal, usage: core.blankUsage() };
+    const ctx = { row, kind, headerMs, firstByteMs, schedule, clock, config, sleep, book, signal: controller.signal, usage: core.blankUsage() };
     let timer, result, error, settled;
     try {
       if ('origin' in req.headers) throw core.fault(403, '拒绝带 Origin 的请求');
@@ -937,6 +1108,7 @@ async function startGateway({ dir = process.env.VPSC_GATEWAY_DIR || path.join(os
         rejectedBeforeAuth = Math.min(Number.MAX_SAFE_INTEGER, rejectedBeforeAuth + 1);
       } else if (kind && req.method === 'POST') {
         const c = ctx.candidate;
+        if (ctx.estimate?.(ctx.inputBytes, ctx.sentBytes, error || result?.type)) row.estimated = true;
         const cost = core.charge(ctx.usage, c?.provider.prices[c.model]);
         if (c && ctx.peak && cost.amount !== null) cost.amount *= c.provider.peak.mult;
         if (c?.provider.plan) {
@@ -989,4 +1161,4 @@ if (require.main === module) {
     process.exitCode = 1;
   });
 }
-module.exports = { startGateway, heartbeat, usageRows, privateText, probe };
+module.exports = { startGateway, heartbeat, usageRows, usageText, privateText, probe, providerCredential, isPrivateCredentialPath, loadConfig, USAGE_TAIL_BYTES };

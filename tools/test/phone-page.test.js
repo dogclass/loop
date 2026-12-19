@@ -116,7 +116,8 @@ async function until(cond, what, ms = 15000) {
 
 test('手机网页全流程：扫码配对、看板、高亮改动、批准 / 中止 / 打回、不能批的原因、吊销后提示重扫', { timeout: 90000 }, async (t) => {
   const s = await boot(t);
-  const { url } = await s.relay.pair();
+  // 页面同一份（App 也加载它）；要走批准，按「用回环 App 扫码」配对（审计 C4-1）
+  const { url } = await s.relay.pair({ app: true });
   const p = page(s.base, new URL(url).hash, { answers: { prompt: '按钮颜色改回蓝色' } });
   t.after(p.close);
   // 提醒脚本从这个入口拿令牌（凭据不在 localStorage 里了），配对存好时会被叫一次。

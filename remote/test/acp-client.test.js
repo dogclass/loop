@@ -76,6 +76,70 @@ test('close 后，先退出的 Agent 留下的子进程也停止写入', async t
   assert.ok(fs.existsSync(heartbeat));
   await client.close();
   const size = fs.statSync(heartbeat).size;
-  await wait(150);
+  await wait(150); // guard:ok 确认 close 杀树后每 30ms 写心跳的孙进程不再写入，无后续事件可等
   assert.equal(fs.statSync(heartbeat).size, size);
+});
+
+test('L2-06：ACP 与 Codex 超长无换行输出丢弃并记错不崩溃，后续正常 JSON-RPC 行照常解析', async t => {
+  const { EventEmitter } = require('node:events');
+  const { open: openCodex } = require('../code-codex.js');
+
+  // 1. ACP 客户端
+  let acpChild;
+  const acpErrors = [];
+  const acp = open({
+    command: process.execPath, args: [], cwd: __dirname, grace: 1, lineLimit: 64,
+    onError: err => acpErrors.push(err.message),
+    spawn() {
+      acpChild = Object.assign(new EventEmitter(), {
+        pid: 0,
+        stdin: Object.assign(new EventEmitter(), { write() {}, end() {} }),
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      });
+      return acpChild;
+    },
+  });
+  t.after(() => acp.close());
+  const initP = acp.initialize();
+  // 喂一段超过 64 字节且跨块无换行的数据，随后换行并跟一条正常响应
+  acpChild.stdout.emit('data', Buffer.alloc(40, 0x61));
+  acpChild.stdout.emit('data', Buffer.alloc(40, 0x62));
+  acpChild.stdout.emit('data', Buffer.from('tail\n{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'));
+  const initRes = await initP;
+  assert.equal(initRes.protocolVersion, 1);
+  assert.equal(acpErrors.length, 1);
+  assert.match(acpErrors[0], /上限/);
+  assert.ok(acp.discarded >= 1);
+  assert.match(acp.stderr, /上限/);
+
+  // 2. Codex 客户端
+  let codexChild;
+  const codexErrors = [];
+  const codex = openCodex({
+    command: process.execPath, args: [], cwd: __dirname, grace: 1, lineLimit: 64,
+    onError: err => codexErrors.push(err.message),
+    spawn() {
+      codexChild = Object.assign(new EventEmitter(), {
+        pid: 0,
+        stdin: Object.assign(new EventEmitter(), { write() {}, end() {} }),
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+      });
+      return codexChild;
+    },
+  });
+  t.after(() => codex.close());
+  const cInitP = codex.initialize();
+  codexChild.stdout.emit('data', Buffer.alloc(50, 0x78));
+  codexChild.stdout.emit('data', Buffer.alloc(50, 0x79));
+  codexChild.stdout.emit('data', Buffer.from('\r\n{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\r\n'));
+  const cInitRes = await cInitP;
+  assert.deepEqual(cInitRes, { ok: true });
+  assert.equal(codexErrors.length, 1);
+  assert.match(codexErrors[0], /上限/);
+  assert.ok(codex.discarded >= 1);
+  assert.match(codex.stderr, /上限/);
+  const keep = setInterval(() => {}, 60000);
+  try { await codex.close(); } finally { clearInterval(keep); }
 });

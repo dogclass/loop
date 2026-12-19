@@ -3,7 +3,13 @@
 // 浏览器只走云端（cloud/relay.js）。电脑打开「家里直连」后，安卓可以用同一条加密通道直送分片。
 // - 加密：每台手机一把 32 字节密钥，电脑生成、放在二维码网址 # 后面（不发给服务器），两边 AES-256-GCM；
 //   附加数据写明手机 id 和方向，防止把消息原样转回去。手机的指令带随机数和时间：超过 5 分钟、10 分钟内重复的一律丢掉。
-//   云端（哪怕被攻破）看不到内容，也伪造不了批准。
+//   这只防转发的一方：云端看不到密文里的内容，也改不了、重放不了。
+// - 谁能批准（审计 C4-1）：浏览器扫码打开的网页本身由云端下发，云端被攻破就能换掉页面，读走二维码里的密钥、
+//   借页面里存的密钥发任意指令。所以浏览器配对的手机只给「看 + 批 test / build + 停下 / 拒绝」，
+//   派写单、批准合入、Code 会话的新建 / 发送 / 批准都回电脑（local/phone-access.js 的 browserBlock）。
+//   安卓 App 的外壳随安装包、在线更新验签，不受云端影响，照旧全权。
+//   是不是 App 只看电脑上点的是哪个按钮：pair({ app: true }) 在本机密钥文件里记 app，云端和手机都改不了；
+//   没有这个标记的旧配对一律按浏览器算。手机自报的 direct / ui 只用来选通道，不决定权限。
 // - 旧页继续收看板、详情和日志增量。新页握手后只按需取界面和调用本机接口，分片、确认和回执见 local/phone-channel.js。
 const crypto = require('crypto');
 const path = require('path');
@@ -75,6 +81,8 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
   let online = new Set(), running = false, timer = null, lastOk = 0, lastErr = '', pushing = null, stopped = false;
 
   const keyOf = (id) => (Object.hasOwn(keys.phones, id) ? Buffer.from(keys.phones[id].key, 'base64url') : null);
+  // 只认本机记下的 true。旧配对、标记被改成别的值，都按浏览器算。
+  const isApp = (id) => typeof id === 'string' && Object.hasOwn(keys.phones, id) && keys.phones[id].app === true;
   const paired = () => Object.keys(keys.phones).length > 0;
   const relayToken = () => cloud.relayToken ? cloud.relayToken() : cloud.token();
   // 云端政策有重大变更、还没同意时先不连（cloud-account.js 记着，同意后设置页或弹窗再叫 ensure）
@@ -106,7 +114,7 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     for (const id of online) if (per.get(id)?.android) queue(id, { k: 'routesChanged' });
     if (outbox.size) void flush();
   } });
-  const channel = require('../local/phone-channel.js').channel({ dir, platform, now, handle, features, seal, unseal, keyOf, queue,
+  const channel = require('../local/phone-channel.js').channel({ dir, platform, now, handle, features, seal, unseal, keyOf, queue, isApp,
     directReady: () => direct.status().directReady });
   function disconnect() {
     generation++;
@@ -179,7 +187,8 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
   }
 
   // ---- 配对、列表、吊销（只许回环窗口调，flow.js 的 /flow/relay 把门）
-  async function pair() {
+  // app：电脑上点的是「用回环 App 扫码」。二维码格式两种一样（App 不用改），区别只记在本机这张码的密钥旁边。
+  async function pair({ app = false } = {}) {
     if (!relayToken()) await cloud.ensureRelay();
     let r;
     try { r = await call('POST', '/v1/relay/pair', {}); }
@@ -190,17 +199,19 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
       r = await call('POST', '/v1/relay/pair', {});
     }
     if (typeof r.pairId !== 'string' || !/^rp_[\w-]{12}$/.test(r.pairId) || typeof r.code !== 'string' || !/^[\w-]{20,}$/.test(r.code)) throw err('回环云端返回的配对码不对', 502);
+    // 编号由云端发。重复的编号不能顶掉已有的密钥和 App 标记（比如把一张 App 码换成浏览器码）。
+    if (Object.hasOwn(keys.phones, r.pairId) || Object.hasOwn(keys.pending, r.pairId)) throw err('回环云端返回的配对码不对', 502);
     const key = crypto.randomBytes(32).toString('base64url');
     const exp = now() + Math.max(60, Number(r.expiresIn) || 300) * 1000;
     for (const [id, x] of Object.entries(keys.pending)) if (x.exp <= now()) delete keys.pending[id];
     // 云端只认最新一张码，但上一张可能刚被扫过、还没转正：没过期的都留着，取列表时转正或清掉
-    keys.pending[r.pairId] = { key, exp };
+    keys.pending[r.pairId] = { key, exp, ...(app === true && { app: true }) };
     try { saveKeys(); }
     catch {
       delete keys.pending[r.pairId];
       throw err('这台电脑没能保存配对信息，请检查磁盘空间和写入权限后再试', 502);
     }
-    return { url: new URL('/m#' + [r.pairId, r.code, key].join('.'), cloud.base()).href, expiresAt: exp, pairId: r.pairId };
+    return { url: new URL('/m#' + [r.pairId, r.code, key].join('.'), cloud.base()).href, expiresAt: exp, pairId: r.pairId, app: app === true };
   }
   // 直连核对配对：同一时刻并发的请求共用一次云端查询（云端按电脑每秒限额计，别和 pull/push 抢）。
   // 只合并“正在路上”的那一次，返回就清掉，不跨请求缓存结果。
@@ -217,13 +228,16 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
     const { list } = await call('GET', '/v1/relay/phones');
     const ids = new Set(list.map((p) => p.id));
     let dirty = false;
-    for (const id of ids) if (!keys.phones[id] && keys.pending[id]) { keys.phones[id] = { key: keys.pending[id].key }; delete keys.pending[id]; dirty = true; }
+    for (const id of ids) if (!keys.phones[id] && keys.pending[id]) {
+      keys.phones[id] = { key: keys.pending[id].key, ...(keys.pending[id].app === true && { app: true }) };
+      delete keys.pending[id]; dirty = true;
+    }
     const removed = known.filter(id => !ids.has(id));
     for (const id of removed) drop(id);
     for (const [id, x] of Object.entries(keys.pending)) if (x.exp <= now() - 60e3) { delete keys.pending[id]; dirty = true; }
     if (dirty || removed.length) await saveRemoved(removed);
     if (paired()) ensure();
-    return list.map((p) => ({ id: p.id, name: short(p.name, 60), at: p.at, exp: p.exp, seenAt: p.seenAt, online: Boolean(p.online), known: Boolean(keys.phones[p.id]) }));
+    return list.map((p) => ({ id: p.id, name: short(p.name, 60), at: p.at, exp: p.exp, seenAt: p.seenAt, online: Boolean(p.online), known: Boolean(keys.phones[p.id]), app: isApp(p.id) }));
   }
   async function revoke(id) {
     if (typeof id !== 'string' || !/^rp_[\w-]{12}$/.test(id)) throw err('手机编号不对');
@@ -440,6 +454,8 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
         const list = out.get(id) || out.set(id, []).get(id);
         if (v.gone) { if (s.sent?.sig !== 'gone') list.push(v); s.sent = { sig: 'gone' }; continue; }
         const log = v.log; delete v.log;
+        // 旧网页只按 phoneBlock 藏「批准」。浏览器配对的手机在这里补一句原因，真正把门的是 flow.js 的 browserBlock。
+        if (!isApp(id) && v.detail.status === 'awaiting') v.detail = { ...v.detail, phoneBlock: [...(v.detail.phoneBlock || []), access.BROWSER_NOTE] };
         const sig = sigOf(v.detail);
         if (!s.sent || s.sent.sig !== sig) list.push(v);
         // 日志按长度往后接；前面被截过（对不上）就整段重发尾巴
@@ -554,7 +570,7 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
         return [200, { ...status(), ...(list && { phones: list }), ...(listError && { listError }) }];
       }
       const b = await body0();
-      if (b.action === 'pair') return [200, await pair()];
+      if (b.action === 'pair') return [200, await pair({ app: b.app === true })];
       if (b.action === 'revoke') return [200, await revoke(b.id)];
       if (M === 'POST' && b.action === 'direct') return [200, await direct.set(b.on)];
       if (b.action === 'push') { remindedAt = -Infinity; return [200, reminders.set(b.on)]; } // 刚改开关，下一轮马上读数
@@ -563,7 +579,7 @@ module.exports = function phoneRelay({ dir, cloud, handle, onRevoke, waiting, fe
   }
 
   ensure();
-  return { route, status, pair, phones, revoke, isPaired, ensure, stop, pullOnce, flush, changed, access,
+  return { route, status, pair, phones, revoke, isPaired, isApp, ensure, stop, pullOnce, flush, changed, access,
     accountChanged: disconnect,
     get local() { return localRoutes ||= require('../local/phone-local.js')({ dir, version, features }); },
     _keys: () => keys, _online: () => online };

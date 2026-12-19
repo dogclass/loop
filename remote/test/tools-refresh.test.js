@@ -1291,3 +1291,67 @@ test('仅锁定版本太新的候选七天后重试；发现已收录的注册�
   now += 7 * day;
   assert.deepEqual((await round()).added.map(row => row.id), ['young']);
 });
+
+test('L1-14 tools-refresh 缓存按小时粒度命中、TTL 过期与条目上限淘汰，跨小时刷新新数据', async (t) => {
+  const dir = temp(t);
+  let clock = Date.UTC(2026, 11, 18, 10, 15, 30, 123); // 10:15:30.123
+  let ghHits = 0, version = 1;
+  const seenUrls = [];
+  const fetchFn = async (url) => {
+    ghHits++;
+    const u = String(url);
+    seenUrls.push(u);
+    if (u.endsWith('/repos/org/skill')) {
+      return Response.json({ id: 101, private: false, archived: false, created_at: '2025-01-01T00:00:00Z', owner: { login: 'org' }, license: { spdx_id: 'MIT' }, default_branch: 'main', stargazers_count: 10 });
+    }
+    if (u.includes('/commits?per_page=1&until=')) {
+      return Response.json([{ sha: 'a'.repeat(40), commit: { committer: { date: '2026-10-01T00:00:00Z' } } }]);
+    }
+    if (u.includes('/commits?since=')) {
+      return Response.json([{ sha: 'b'.repeat(40), commit: { committer: { date: '2026-12-01T00:00:00Z' } }, author: { login: 'org' } }]);
+    }
+    if (u.includes('/commits?per_page=1')) {
+      return Response.json([{ sha: 'b'.repeat(40), commit: { committer: { date: '2026-12-01T00:00:00Z' } } }]);
+    }
+    if (u.includes('/releases')) return Response.json([]);
+    if (u.includes('/search/issues')) return Response.json({ total_count: 0 });
+    if (u.includes('/git/trees/')) return Response.json({ tree: [{ path: 'SKILL.md', type: 'blob', size: 32 }] });
+    if (u.includes('raw.githubusercontent.com')) return new Response('---\nname: demo\ndescription: demo\n---\n');
+    if (u.includes('osv.dev')) return Response.json({ vulns: [] });
+    return Response.json({ ok: true, version });
+  };
+
+  // 正例 1：通过 collect() 真实刷新，同一小时内毫秒不同（10:15:30.123 vs 10:45:00.999）重复刷新命中缓存，不重发网络请求
+  const ioCollect = network({ dir: path.join(dir, 'collect'), now: () => clock, fetchFn, github: { budget: 100, request: fetchFn, authenticated: false }, wait: async () => {}, maxCacheEntries: 50 });
+  const srcEntry = { id: 'org-skill', name: 'org-skill', kind: 'skill', repo: 'org/skill', commit: 'a'.repeat(40), pin: 'aaaaaaaaaaaa', status: 'listed', flags: [], metrics: {} };
+  await collect(ioCollect, srcEntry, { existing: true });
+  const hitsAfterFirst = ghHits;
+  assert.ok(hitsAfterFirst > 0);
+  const timeUrls = seenUrls.filter((u) => u.includes('since=') || u.includes('until='));
+  assert.ok(timeUrls.length >= 1 && timeUrls.every((u) => /T\d\d:00:00Z/.test(u)), 'collect 拼出的时间参数应截到整小时');
+  clock = Date.UTC(2026, 11, 18, 10, 45, 0, 999); // 同一小时不同毫秒
+  await collect(ioCollect, srcEntry, { existing: true });
+  assert.equal(ghHits, hitsAfterFirst, '同一小时内重复 collect 应完全命中缓存');
+
+  // 反例：跨过小时边界（11:05:00）后 collect 时间缓存键变化，重新请求
+  clock = Date.UTC(2026, 11, 18, 11, 5, 0, 0);
+  await collect(ioCollect, srcEntry, { existing: true });
+  assert.ok(ghHits > hitsAfterFirst, '跨小时后带时间参数的请求应重新拉取');
+
+  // 正例 2：缓存条目上限淘汰（maxCacheEntries=3）与 TTL 到期清理
+  const io = network({ dir, now: () => clock, fetchFn, github: { budget: 100, request: fetchFn, authenticated: false }, wait: async () => {}, maxCacheEntries: 3 });
+  version = 2;
+  const fresh = await io.get('https://example.invalid/item?h=11');
+  assert.equal(fresh.version, 2);
+  for (let i = 0; i < 6; i++) {
+    clock += 1000;
+    await io.get('https://example.invalid/k/' + i, { ttl: 60000 });
+  }
+  const cacheDir = path.join(dir, 'tools-refresh-cache');
+  assert.ok(fs.readdirSync(cacheDir).length <= 3, '缓存文件数不应超过上限 3');
+  assert.ok(io.cacheSize() <= 3);
+  clock += 120000; // 超过 ttl=60000
+  io.pruneCache(clock);
+  assert.equal(io.cacheSize(), 0, '到期条目应全部清理');
+  assert.equal(fs.readdirSync(cacheDir).length, 0);
+});

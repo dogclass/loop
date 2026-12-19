@@ -86,11 +86,12 @@ function mechText(m, byLevel) {
 // 「你花的时间」：每张写单从等你到你批 / 拒 / 返工。wait = 等你点开详情，look = 点开到决定；没点开详情就决定的只有 total
 // 按队形（流程名或「直接派」）分开，只建议期攒数据：以后哪类单能放开自动派要看它占你多少时间
 const sug = require('./flow-suggest.js');
-const meInit = () => ({ n: 0, total: [], wait: [], look: [], unseen: 0, by: {} });
+const meInit = () => ({ n: 0, total: [], wait: [], look: [], unseen: 0, by: Object.create(null) });
 function meAdd(me, r) {
   me.n++; me.total.push(r.total || 0);
   if (r.wait == null) me.unseen++; else { me.wait.push(r.wait); me.look.push(r.look || 0); }
-  const t = me.by[r.team || '直接派'] || (me.by[r.team || '直接派'] = { n: 0, total: [] });
+  const team = typeof r.team === 'string' && r.team ? r.team : '直接派';
+  const t = Object.prototype.hasOwnProperty.call(me.by, team) ? me.by[team] : (me.by[team] = { n: 0, total: [] });
   t.n++; t.total.push(r.total || 0);
 }
 const median = (a) => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -190,7 +191,7 @@ function soloText(s) {
   return lines.join('\n');
 }
 
-module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gatewayDir, examIds = () => [], weeklyChanges = () => '' }) {
+module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gatewayDir, examIds = () => [], weeklyChanges = () => '', now = Date.now }) {
   const DIR = path.join(CONF_DIR, 'flow');
   const FILE = path.join(DIR, 'usage.jsonl');
   const STATE = path.join(DIR, 'usage-state.json');
@@ -207,8 +208,8 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
     const prev = writes.get(FILE) || Promise.resolve();
     const task = prev.then(async () => {
       try {
-        await work();
-        if (beats.state()['usage-store']?.ok === false) beats.beat('usage-store', true, '用量日志恢复可写，前次失败请核对台账');
+        const res = await work();
+        if (res !== 'degraded' && beats.state()['usage-store']?.ok === false) beats.beat('usage-store', true, '用量日志恢复可写，前次失败请核对台账');
         return true;
       } catch (e) {
         beats.beat('usage-store', false, action + '失败，请核对用量日志和磁盘空间' + (e.code ? '（' + e.code + '）' : ''));
@@ -244,40 +245,63 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
     }
     return out;
   }
-  // 清理在追加之前排队。确有旧记录才创建临时文件，遇到坏行、读写失败或外部变更均保留原件。
-  enqueue('清理用量', async () => {
-    const cut = Date.now() - KEEP;
-    let st;
-    try { st = await fsp.stat(FILE); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
-    function expired(line) {
-      const t = line && JSON.parse(line)?.t;
-      if (!Number.isFinite(t)) throw Error('用量日志有损坏的记录');
-      return t < cut;
-    }
-    let obsolete = false;
-    for await (const line of logLines(FILE)) if (line !== '' && expired(line)) { obsolete = true; break; }
-    if (!obsolete) return;
-    const tmp = FILE + '.' + randomUUID() + '.tmp';
-    const fd = await fsp.open(tmp, 'wx', 0o600);
-    try {
-      try {
-        let chunk = '';
-        for await (const line of logLines(FILE)) {
-          if (line === '' || expired(line)) continue;
-          chunk += line + '\n';
-          if (chunk.length >= 65536) { await fd.writeFile(chunk); chunk = ''; }
+  // 清理在追加之前排队。确有旧记录才创建临时文件，逐行跳过损坏记录并计数，不中止后续过期记录清理。
+  let lastPruneStats = { removed: 0, badLines: 0 };
+  function prune(at = now()) {
+    return enqueue('清理用量', async () => {
+      const cut = at - KEEP;
+      let st;
+      try { st = await fsp.stat(FILE); } catch (e) { if (e.code === 'ENOENT') { lastPruneStats = { removed: 0, badLines: 0 }; return; } throw e; }
+      function classifyLine(line) {
+        try {
+          const t = JSON.parse(line)?.t;
+          if (!Number.isFinite(t)) return 'bad';
+          return t < cut ? 'expired' : 'keep';
+        } catch {
+          return 'bad';
         }
-        if (chunk) await fd.writeFile(chunk);
-        await fd.sync();
-      } finally { await fd.close(); }
-      const end = fs.statSync(FILE);
-      if (['dev', 'ino', 'size', 'mtimeMs'].some(k => st[k] !== end[k])) throw Error('清理期间用量日志有变更');
-      platform.rename(tmp, FILE);
-    } catch (e) {
-      await fsp.unlink(tmp).catch(() => {});
-      throw e;
-    }
-  });
+      }
+      let obsolete = false, badCount = 0;
+      for await (const line of logLines(FILE)) {
+        if (line === '') continue;
+        const kind = classifyLine(line);
+        if (kind === 'expired') obsolete = true;
+        else if (kind === 'bad') badCount++;
+      }
+      let removed = 0;
+      if (obsolete) {
+        const tmp = FILE + '.' + randomUUID() + '.tmp';
+        const fd = await fsp.open(tmp, 'wx', 0o600);
+        try {
+          try {
+            let chunk = '';
+            for await (const line of logLines(FILE)) {
+              if (line === '') continue;
+              const kind = classifyLine(line);
+              if (kind === 'expired') { removed++; continue; }
+              chunk += line + '\n';
+              if (chunk.length >= 65536) { await fd.writeFile(chunk); chunk = ''; }
+            }
+            if (chunk) await fd.writeFile(chunk);
+            await fd.sync();
+          } finally { await fd.close(); }
+          const end = fs.statSync(FILE);
+          if (['dev', 'ino', 'size', 'mtimeMs'].some(k => st[k] !== end[k])) throw Error('清理期间用量日志有变更');
+          platform.rename(tmp, FILE);
+        } catch (e) {
+          await fsp.unlink(tmp).catch(() => {});
+          throw e;
+        }
+      }
+      lastPruneStats = { removed, badLines: badCount };
+      if (badCount > 0) {
+        beats.beat('usage-store', false, `清理用量跳过 ${badCount} 行损坏记录`);
+        return 'degraded';
+      }
+    }).then(() => lastPruneStats);
+  }
+  prune();
+  setInterval(() => { prune().catch(() => {}); }, 86400e3).unref();
 
   // weeks 周：[{ from, to, label, rows: [{ executor, name, n, ok, failed, other, secs, tok, cost, accounts }], total }]
   async function summary(weeks = 4, records, at = Date.now()) {
@@ -512,7 +536,7 @@ module.exports = function usage({ CONF_DIR, freeProviders = () => undefined, gat
   setTimeout(() => { weekly().catch(() => {}); }, 20e3).unref();
 
   const costOf = r => month.costOf(r, readSubs().prices, r.tok, freeProviders());
-  return { record, costOf, summary, summaryText, addTokens, modelStats, weekly, readAll };
+  return { record, costOf, summary, summaryText, addTokens, modelStats, weekly, readAll, prune };
 };
 module.exports.addTokens = addTokens;
 module.exports._t = { weekStart, mechInit, mechAdd, mechText, meInit, meAdd, meText, soloInit, soloAdd, soloFinalize, soloText, groupSpend };

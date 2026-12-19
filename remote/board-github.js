@@ -302,9 +302,10 @@ function github({ dir, now, request = (...args) => fetch(...args), apiBase = 'ht
       if (b.linkAction !== 'detach' && (t.issue || t.githubOpening)) throw fault('这张单已经有关联或正在开 Issue', 409);
       return { t, repo };
     }
-    const { repo } = check();
+    const { t: pre, repo } = check();
     let attached;
     if (b.linkAction === 'attach') {
+      checkAudience(pre);
       if (!positive(b.number)) throw fault('Issue 编号无效');
       let item;
       try { item = (await api(repo, '/issues/' + b.number)).data; }
@@ -322,6 +323,7 @@ function github({ dir, now, request = (...args) => fetch(...args), apiBase = 'ht
         changes = { issue: null, githubOpening: null, githubNeed: '' };
         note = t.issue ? '解除关联 #' + t.issue.number : '取消开 Issue';
       } else if (attached) {
+        checkAudience(t);
         available(t, repo, attached.number);
         changes = { issue: { ...attached, linkVersion: t.version + 1 } }; note = '关联 GitHub #' + attached.number;
       } else if (b.linkAction === 'open') {

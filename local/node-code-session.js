@@ -14,6 +14,8 @@ const path = require('node:path');
 const configFile = require('./node-config.js');
 const platform = require('../remote/platform/index.js');
 const proto = require('../remote/node-proto.js');
+const { codeAction } = require('../remote/window-proof.js');
+const { acceptAction } = require('./node-approval.js');
 const { writeJson } = require('../remote/jsonfile.js');
 const { redactStyle } = require('../remote/flow-private-output.js');
 const codeView = require('../remote/code-view.js');
@@ -40,6 +42,8 @@ function createNodeCodeSessions({
   post,
   abortSignal,
   getConfig,
+  publicKey,
+  executionMode = () => 'window',
   sensitive = () => false,
   log = () => {},
   onNeedFlush = () => {},
@@ -121,7 +125,7 @@ function createNodeCodeSessions({
     return sensitive(s) ? '[已打码]' : s;
   }
 
-  const driver = createCodeDriver({
+  const driverOptions = {
     HOME: owner,
     CONF_DIR: dir,
     getBins: resolveBinsFromConfig,
@@ -136,9 +140,12 @@ function createNodeCodeSessions({
     redact: safeRedact,
     baseEnv: executorBaseEnv,
     now,
-  });
+  };
+  const driver = createCodeDriver(driverOptions);
 
   async function probeCaps() {
+    // 无人值守时实际开轮才在本轮沙箱内探测，登记时由控制面显示协议默认档。
+    if (executionMode() === 'bwrap') return null;
     await driver.ensureAllProbed();
     const list = driver.listCaps({ canTerminal: () => false });
     const out = {};
@@ -243,11 +250,12 @@ function createNodeCodeSessions({
     if (op === 'allow_session' && String(fields.key || '').length > 120) return; // 控制面存不下，只在本轮生效
     let item = { evSeq: ++entry.evSeq, at: now(), op, ...fitEvent(op, fields) };
     let json = JSON.stringify(item);
-    if (sensitive(json)) {
+    const isSecret = entry.isSecret || sensitive;
+    if (isSecret(json)) {
       if (op !== 'approval' && op !== 'question') return;
       item = maskCard(item, new Set([...CARD_KEEP, 'evSeq', 'at', 'op']));
       json = JSON.stringify(item);
-      if (sensitive(json)) return;
+      if (isSecret(json)) return;
     }
     // 保留正在发送的前缀，断线重试不能改写同一 evSeq 的内容。给审批与提问单独留出两批空间。
     let bytes = Buffer.byteLength(json) + 1;
@@ -397,6 +405,22 @@ function createNodeCodeSessions({
       return;
     }
 
+    let mode;
+    try {
+      mode = executionMode();
+      if (mode === 'window') {
+        acceptAction(dir, publicKey, codeAction('code-turn', cfg.name, valid), valid.windowProof, now());
+      } else if (mode !== 'bwrap' || hostPlatform !== 'linux' || cfg.isolation !== 'bwrap') {
+        throw Error('本机拒绝：Code 沙箱不可用');
+      }
+    } catch (e) {
+      const message = safeRedact(e.message);
+      log(message);
+      const why = failResult(valid, message);
+      if (why) void post('result', why, abortSignal).catch(() => {});
+      return;
+    }
+
     // 关键红线：在起任何进程之前先持久化去重序号
     if (dedupError || !recordDedup(dedupKey)) {
       const message = dedupError || '节点去重记录写入失败，未执行，请检查磁盘空间和目录权限';
@@ -408,6 +432,7 @@ function createNodeCodeSessions({
     driver.cancelContextProbe(valid.sessionId);
 
     const entry = {
+      mode, node: cfg.name,
       sessionId: valid.sessionId,
       turnN: valid.turnN,
       seq: valid.seq,
@@ -433,7 +458,7 @@ function createNodeCodeSessions({
       return sendEntry(entry);
     }).catch((err) => {
       entry.finished = true;
-      const msg = safeRedact(err?.message || '节点执行 Code 会话失败');
+      const msg = (entry.cleanText || safeRedact)(err?.message || '节点执行 Code 会话失败');
       entry.result = {
         v: 1,
         kind: 'code',
@@ -450,15 +475,26 @@ function createNodeCodeSessions({
   }
 
   async function executeNodeTurn(entry, spec, cfg) {
+    try { return await runNodeTurn(entry, spec, cfg); }
+    finally {
+      try { await entry.boxDriver?.close(); }
+      finally {
+        try { await entry.box?.close(); }
+        finally { if (entry.imgDir) fs.rmSync(entry.imgDir, { recursive: true, force: true }); }
+      }
+    }
+  }
+
+  async function runNodeTurn(entry, spec, cfg) {
     const signal = entry.startup.signal;
     let imgDir = null;
     const images = [];
-    let cwd;
+    let cwd, runCwd, turnDriver = driver;
     let refDirs = [];
     let permCap;
     const proxyCheck = configFile.proxyGuard(configFile.proxyEnv(cfg?.executors?.[spec.executor]?.proxy, process.env));
-    const isSecret = (text) => sensitive(text) || Boolean(proxyCheck?.(text));
-    const cleanText = (text) => {
+    const isSecret = entry.isSecret = (text) => sensitive(text) || Boolean(proxyCheck?.(text) || entry.box?.sensitive(text));
+    const cleanText = entry.cleanText = (text) => {
       const s = redactStyle(String(text ?? ''));
       return isSecret(s) ? '[已打码]' : s;
     };
@@ -466,7 +502,6 @@ function createNodeCodeSessions({
       if (!entry.run.stopped) pushEvent(entry, 'activity', { state: 'starting', label });
     };
     const stopped = () => {
-      if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
       return { v: 1, kind: 'code', sessionId: spec.sessionId, turnN: spec.turnN, seq: spec.seq, status: 'stopped', changedFiles: [] };
     };
 
@@ -480,19 +515,33 @@ function createNodeCodeSessions({
         const r = await resolveProjectDir(cfg, rp, '', signal);
         refDirs.push(r.cwd);
       }
-      step('探测权限');
-      signal.throwIfAborted();
-      await waitStartup(driver.ensurePermProbed(spec.executor, step), signal);
-      if (entry.run.stopped) return stopped();
-      const checked = driver.validatePermMode(spec.executor, spec.permMode);
-      permCap = checked.cap;
-      if (spec.model) driver.validateModel(spec.model);
-      if (spec.effort) driver.validateEffort(spec.effort, spec.executor);
+      runCwd = cwd;
       if (Array.isArray(spec.images) && spec.images.length) {
-        step('准备附件');
-        imgDir = path.join(dir, 'code-img', spec.sessionId);
+        imgDir = entry.imgDir = path.join(dir, 'code-img', spec.sessionId);
         fs.rmSync(imgDir, { recursive: true, force: true });
         fs.mkdirSync(imgDir, { recursive: true });
+      }
+      if (entry.mode === 'bwrap') {
+        step('准备 Code 沙箱');
+        const box = require('./linux-box.js');
+        const { bin, reason } = driver.resolveBinInfo(spec.executor);
+        if (!bin) throw Error(reason);
+        const [cmd, args] = driver.directCommand(bin, []);
+        entry.box = await box.codeTurn({ state: dir, owner, spec, work: cwd, refs: refDirs, imgDir,
+          bin: { cmd, args }, resourceLimits: cfg.resourceLimits, spawn: codeSpawn, execFileSync: codeExecFileSync });
+        runCwd = box.WORK;
+        refDirs = entry.box.refDirs;
+        turnDriver = entry.boxDriver = createCodeDriver({ ...driverOptions, ...entry.box.driverOptions, redact: cleanText });
+      }
+      step('探测权限');
+      signal.throwIfAborted();
+      await waitStartup(turnDriver.ensurePermProbed(spec.executor, step), signal);
+      if (entry.run.stopped) return stopped();
+      permCap = turnDriver.validatePermMode(spec.executor, spec.permMode).cap;
+      if (spec.model) turnDriver.validateModel(spec.model);
+      if (spec.effort) turnDriver.validateEffort(spec.effort, spec.executor);
+      if (imgDir) {
+        step('准备附件');
         const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
         for (const im of spec.images) {
           if (entry.run.stopped) return stopped();
@@ -502,12 +551,12 @@ function createNodeCodeSessions({
           if (r?.aid !== im.aid || buf.length !== im.size || crypto.createHash('sha256').update(buf).digest('hex') !== im.sha256) throw fault(400, '图片下载不完整：' + im.name);
           const file = path.join(imgDir, im.aid + '.' + EXT[im.mime]);
           fs.writeFileSync(file, buf); // guard:ok 临时图片不是状态文件：sha256 核对过才写，跑完整个目录删掉
-          images.push({ path: file, mime: im.mime, name: im.name });
+          const imagePath = entry.box?.imageDir ? path.posix.join(entry.box.imageDir, path.basename(file)) : file;
+          images.push({ path: imagePath, mime: im.mime, name: im.name });
         }
       }
     } catch (e) {
       if (entry.run.stopped) return stopped();
-      if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
       const msg = cleanText(e.message || '本机拒绝执行此 Code 会话');
       pushEvent(entry, 'sys', { text: msg, err: true });
       return {
@@ -550,10 +599,7 @@ function createNodeCodeSessions({
       } catch (err) {
         if (entry.run.stopped) return stopped();
         // 新控制面承诺了按轮撤销。非仓库由 takeSnapshot 返回 isGit:false，仓库快照出错则不能带病开跑。
-        if (spec.snap) {
-          if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
-          throw err;
-        }
+        if (spec.snap) throw err;
         // 旧控制面只要改动清单，取不到临时树仍可用步骤汇总。
       }
     } else if (spec.snap) {
@@ -569,11 +615,11 @@ function createNodeCodeSessions({
     let contextLost = false;
     const stepFiles = new Map();
 
-    const outcome = await driver.runTurn({
+    const outcome = await turnDriver.runTurn({
       sessionId: spec.sessionId,
       turnN: spec.turnN,
       executor: spec.executor,
-      cwd,
+      cwd: runCwd,
       refDirs,
       slot: spec.slot || 'default',
       pick: spec.model || '',
@@ -619,7 +665,7 @@ function createNodeCodeSessions({
       onStepStart({ id, toolName, input, title, parent }) {
         const cls = classifyTool(toolName, input);
         const rawFile = extractFilePath(input);
-        const relFile = rawFile ? relToCwd(rawFile, cwd) : '';
+        const relFile = rawFile ? relToCwd(rawFile, runCwd) : '';
         if ((cls.kind === 'create' || cls.kind === 'edit') && relFile) {
           stepFiles.set(relFile, { path: relFile, st: cls.kind === 'create' ? 'A' : 'M', add: 0, del: 0, bin: false });
         }
@@ -661,10 +707,10 @@ function createNodeCodeSessions({
         const file = reqInfo.file && cleanText(reqInfo.file).slice(0, 300);
         // 只允许去掉原工作目录、开头的 ./ 或统一系统分隔符，不折叠上级目录。
         const relative = typeof raw === 'string' && raw.split(path.sep).join('/').replace(/^(?:\.\/)+/, '');
-        const changed = raw && raw !== file && (!file || raw !== path.join(cwd, file));
+        const changed = raw && raw !== file && (!file || raw !== path.join(runCwd, file));
         const unverified = reqInfo.unverified || reqInfo.truncated || typeof reqInfo.tool !== 'string' ||
           typeof reqInfo.kind !== 'string' || command !== reqInfo.command || file !== reqInfo.file ||
-          reqInfo.execCwd && reqInfo.execCwd !== cwd ||
+          reqInfo.execCwd && reqInfo.execCwd !== runCwd ||
           changed && (!file || relative !== file);
         const card = {
           aid,
@@ -733,7 +779,6 @@ function createNodeCodeSessions({
         });
       },
     });
-    if (imgDir) fs.rmSync(imgDir, { recursive: true, force: true });
 
     // 计算本轮改动文件清单（git 用临时树 diff，不创建隐藏 ref、不碰 HEAD 与索引；非 git 用步骤汇总）
     let changedFiles = [...stepFiles.values()];
@@ -757,7 +802,7 @@ function createNodeCodeSessions({
 
     const status = entry.run.stopped ? 'stopped' : outcome.failed ? 'failed' : 'completed';
     const dMeta = DRIVERS[spec.executor];
-    if (status === 'completed' && dMeta?.protocol === 'claude-stream' && curSid && !entry.run.stopped && !closing) {
+    if (entry.mode === 'window' && status === 'completed' && dMeta?.protocol === 'claude-stream' && curSid && !entry.run.stopped && !closing) {
       const capturedSid = curSid;
       entry.postContextTask = () => driver.fetchClaudeContextBreakdown({
         sessionId: spec.sessionId,
@@ -807,23 +852,25 @@ function createNodeCodeSessions({
   function applyDecisions(decisions = []) {
     for (const d of decisions) {
       if (!d || typeof d !== 'object') continue;
+      const entry = active.get(d.sessionId);
+      const waiter = d.kind === 'approval' ? pendingApprovals.get(d.id) : d.kind === 'question' && pendingQuestions.get(d.id);
+      if (!entry || !waiter || waiter.sessionId !== d.sessionId || waiter.turnN !== d.turnN || waiter.seq !== d.seq) continue;
+      // 使用领取该轮时的策略，运行中切换隔离设置不能给原来未隔离的进程免签。
+      if (entry.mode === 'window') {
+        try { acceptAction(dir, publicKey, codeAction('code-decision', entry.node, d), d.windowProof, now()); }
+        catch (e) { log(safeRedact(e.message)); continue; }
+      }
       if (d.kind === 'approval') {
-        const w = pendingApprovals.get(d.id);
-        if (w && w.sessionId === d.sessionId && w.turnN === d.turnN && w.seq === d.seq) {
-          w.resolve({
-            decision: ['allow', 'allow_session', 'reject'].includes(d.decision) ? d.decision : 'reject',
-            reason: typeof d.reason === 'string' ? d.reason : '',
-            ...(d.fromPhone === true && { fromPhone: true }),
-          });
-        }
-      } else if (d.kind === 'question') {
-        const w = pendingQuestions.get(d.id);
-        if (w && w.sessionId === d.sessionId && w.turnN === d.turnN && w.seq === d.seq) {
-          w.resolve({
-            cancelled: Boolean(d.cancelled),
-            answers: d.answers && typeof d.answers === 'object' ? d.answers : {},
-          });
-        }
+        waiter.resolve({
+          decision: ['allow', 'allow_session', 'reject'].includes(d.decision) ? d.decision : 'reject',
+          reason: typeof d.reason === 'string' ? d.reason : '',
+          ...(d.fromPhone === true && { fromPhone: true }),
+        });
+      } else {
+        waiter.resolve({
+          cancelled: Boolean(d.cancelled),
+          answers: d.answers && typeof d.answers === 'object' ? d.answers : {},
+        });
       }
     }
   }

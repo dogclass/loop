@@ -1242,6 +1242,9 @@ nav.bd-bar .btn[aria-pressed="true"] { background: var(--accent-soft); color: va
 #bd-dialog { width: min(640px, 92vw); max-height: 85vh; overflow-y: auto; }
 #bd-dialog .field, .bd-copy { margin-bottom: 12px; }
 .bd-copy, .bd-timeline li { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bd-reply { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.bd-reply h3 { margin-top: 0; }
+.bd-reply textarea { width: 100%; }
 .bd-timeline { list-style: none; margin: 0 0 16px; padding: 0 0 0 10px; border-left: 2px solid var(--line); }
 .bd-timeline li { padding: 4px 0; }
 .bd-timeline time { color: var(--muted); font-size: 12px; margin-right: 8px; }

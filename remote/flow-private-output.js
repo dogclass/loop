@@ -3,7 +3,9 @@ const fs = require('node:fs');
 // 错误正文从不离开节点；补丁还须核对原始二进制内容和升级前已有的每单凭据过滤器。
 // 按样式认的凭据（像邮箱、令牌前缀、JWT、私钥头、key = "..."）。只是「长得像」：测试假数据、示例文档也会命中，
 // 所以样式命中只打码或标成待核对，不让整单作废；让整单作废的只有当单凭据原文（privateDiagnostics 的 exact）。
-const STYLE = String.raw`[\w.+-]{1,64}@[\w.-]{1,253}\.[a-z]{2,63}\b|\b(?:Bearer|Basic)\s+[a-z0-9._+/=-]+|(?:sk-|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN [^-]*PRIVATE KEY-----|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)["']?\s*[:=]\s*["'][^"'\s]{8,}`;
+// 私钥连正文整块遮（到 END 行，没有 END 就到结尾）；连接串只遮 user:pass（任意协议，密码段不跨 / ? # @，保留协议和主机）；
+// Cookie / Set-Cookie 头带 name= 的整串键值遮到行尾或引号。
+const STYLE = String.raw`[\w.+-]{1,64}@[\w.-]{1,253}\.[a-z]{2,63}\b|\b(?:Bearer|Basic)\s+[a-z0-9._+/=-]+|(?:sk-|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)["']?\s*[:=]\s*["'][^"'\s]{8,}|(?<=(?<![\w+.-])[a-z][\w+.-]{0,31}:\/\/)[^\s/?#@:]{0,128}:[^\s/?#@]{1,256}(?=@)|\b(?:set-)?cookie["']?\s*[:=]\s*["']?[^\s=;"']+=[^\r\n"']*`;
 // 网关下发的配置只有环境变量引用。继续检查同一行其余字段和引用后拼接的值。
 const unmark = text => text.replace(/"apiKey"\s*:\s*"\{env:VPSC_GATEWAY_AUTH\}"/g, '"apiKey":""');
 function privateOutput(value) {
@@ -12,36 +14,77 @@ function privateOutput(value) {
 }
 const MASK = '[已打码]';
 function redactStyle(text) {
-  return String(text).replace(new RegExp(STYLE, 'gi'), m => /\{env:VPSC_GATEWAY_AUTH\}"?$/.test(m) ? m : MASK);
+  // 整块遮的私钥保留换行，补丁 / 输出里后面的行号不变
+  return String(text).replace(new RegExp(STYLE, 'gi'), m => /\{env:VPSC_GATEWAY_AUTH\}"?$/.test(m) ? m : MASK + m.replace(/[^\n]/g, ''));
 }
 // 去掉嵌套 JSON 报文体（如上游返回体 {"error":...}），避免报文内业务数据或敏感字段进入日志与摘要。
+// 先整体扫一遍：字符串外每个括号的配对位置、冒号个数前缀和、每个位置开始前是否在字符串里。
+// 从字符串外的括号起单独扫，和整体扫的状态完全一样，直接查表，不用每个括号都扫到结尾（4000 字嵌套不闭合原来要 20ms）。
+function bracketTable(s) {
+  const match = new Map(), colons = new Int32Array(s.length + 1), inside = new Uint8Array(s.length), stack = [];
+  let inStr = false, esc = false;
+  for (let p = 0; p < s.length; p++) {
+    const c = s[p];
+    colons[p + 1] = colons[p];
+    if (inStr) {
+      inside[p] = 1;
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === ':') colons[p + 1]++;
+    if (c === '{' || c === '[') stack.push(p);
+    else if ((c === '}' || c === ']') && stack.length) match.set(stack.pop(), p);
+  }
+  return { match, colons, inside };
+}
 function stripJsonBodies(text) {
   const s = String(text || '');
-  let out = '', i = 0;
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch !== '{' && ch !== '[') { out += ch; i++; continue; }
-    let depth = 0, inStr = false, esc = false, j = i, hasKey = false;
-    for (; j < s.length; j++) {
+  const { match, colons, inside } = bracketTable(s);
+  // 从括号 p 起单独扫（起点按字符串外算）的结果：{ end: 配对后一位, key: 段内字符串外有冒号 }，不闭合为 null
+  const alt = new Map();
+  const result = p => {
+    if (inside[p]) return alt.get(p);
+    const close = match.get(p);
+    return close === undefined ? null : { end: close + 1, key: colons[close + 1] - colons[p] > 0 };
+  };
+  // 起点在（整体看的）字符串里的括号：从右往左单独扫，碰到下一层括号直接跳到它的配对处，总量仍是线性
+  for (let p = s.length - 1; p >= 0; p--) {
+    if (!inside[p] || (s[p] !== '{' && s[p] !== '[')) continue;
+    let inStr = false, esc = false, key = false, j = p + 1, end = -1;
+    while (j < s.length) {
       const c = s[j];
       if (inStr) {
         if (esc) esc = false;
         else if (c === '\\') esc = true;
         else if (c === '"') inStr = false;
+        j++;
         continue;
       }
-      if (c === '"') { inStr = true; continue; }
-      if (c === ':') hasKey = true;
-      if (c === '{' || c === '[') depth++;
-      else if (c === '}' || c === ']') {
-        depth--;
-        if (depth === 0) { j++; break; }
+      if (c === '"') { inStr = true; j++; continue; }
+      if (c === ':') key = true;
+      if (c === '{' || c === '[') {
+        const r = result(j);
+        if (!r) break;
+        key = key || r.key;
+        j = r.end;
+        continue;
       }
+      if (c === '}' || c === ']') { end = j + 1; break; }
+      j++;
     }
-    const seg = s.slice(i, j);
-    if (depth === 0 && hasKey && /"[^"\n]{1,80}"\s*:/.test(seg)) {
+    alt.set(p, end > 0 ? { end, key } : null);
+  }
+  let out = '', i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch !== '{' && ch !== '[') { out += ch; i++; continue; }
+    const r = result(i);
+    if (r && r.key && /"[^"\n]{1,80}"\s*:/.test(s.slice(i, r.end))) {
       out += ' ';
-      i = j;
+      i = r.end;
     } else {
       out += ch;
       i++;
@@ -54,7 +97,8 @@ function sanitizeError(err, redact) {
   let s = String(err || '').replace(/\x1b\[[0-9;]*m/g, '');
   s = s.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi, ' ');
   s = stripJsonBodies(s);
-  s = s.replace(/(https?:\/\/[^\s"'<>?#]+)\?[^\s"'<>#]+/gi, '$1');
+  // 任意协议的查询串都去掉（postgres://…?password=x 这类不带引号的口令 STYLE 认不出）
+  s = s.replace(/((?<![\w+.-])[a-z][\w+.-]{0,31}:\/\/[^\s"'<>?#]+)\?[^\s"'<>#]+/gi, '$1');
   if (redact) s = String(redact(s));
   s = redactStyle(s);
   const rawLines = s.split(/\r?\n/).map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);

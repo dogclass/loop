@@ -384,7 +384,7 @@
     ] : [];
     fields.push({ name: 'key', label: 'API Key', type: 'password', required: true, placeholder: k?.hasKey ? '填新的 Key 替换尾号 ' + k.tail : '粘贴服务商给你的 Key' });
     const where = k?.doc ? `到 <a href="${esc(k.doc)}" target="_blank" rel="noopener">${esc(name)} 官方说明</a> 里按步骤创建一个 API Key，粘贴到下面。` : '填服务商给的接口地址（一般以 /v1 结尾）、模型 ID 和 API Key。';
-    const v = await ask(`填写 ${name} 的 API Key`, { text: `${prev?.error ? `<p class="lpa-key-err" role="alert">${esc(prev.error)}</p>` : ''}${where}保存前会先测一下能不能连上。Key 只存在这台电脑上，页面只显示尾号。`, fields, ok: '测试并保存' });
+    const v = await ask(`填写 ${name} 的 API Key`, { html: `${prev?.error ? `<p class="lpa-key-err" role="alert">${esc(prev.error)}</p>` : ''}${where}保存前会先测一下能不能连上。Key 只存在这台电脑上，页面只显示尾号。`, fields, ok: '测试并保存' }); // guard:ok where 是常量或 esc 过的链接
     if (!v) return;
     A.keyBusy = kid; paint();
     let again = null;
@@ -740,13 +740,25 @@
       <p class="lpa-note">需要自动接收业务消息时，再登录云端。已经配对的手机不用重扫。${cl.manualFeed ? '看板现在用的是你手配的信号清单，登录后也不会改它。' : ''}</p>
       <div class="lps-field lps-row"><button class="btn primary sm" data-lps="cloud-login">登录云端</button></div>`;
   }
+  // 回复回调、回调映射（第 7 批 A / C）：签名密钥只在云端账号页显示一次，这里只给状态和去网页设置的链接，不经本机转手密钥
+  function cloudAccountUrl(base) {
+    let u;
+    try { u = new URL(base); } catch { return ''; }
+    if (u.username || u.password || !(u.protocol === 'https:' || u.protocol === 'http:' && u.hostname === '127.0.0.1')) return '';
+    return u.origin + '/account';
+  }
+  function cloudHooks(s, url) {
+    const hook = s.replyHook ? `回复回调：已设 <span class="mono">${esc(s.replyHook)}</span>` : '回复回调：没设（修好后只出草稿，你复制去发）';
+    const map = s.mapping ? '回调映射：已设' : '回调映射：没设（按默认格式收）';
+    return `<span class="lpa-note lps-hooks">${hook} · ${map}${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">到网页设置 ↗</a>` : ''}</span>`;
+  }
   function cloudIn(cl) {
-    const sp = cl.space, key = P.cloudKey;
+    const sp = cl.space, key = P.cloudKey, account = cloudAccountUrl(cl.base);
     const feed = cl.manualFeed ? '看板的信号清单用的是你手配的那个（配置里的 signalFeed），云端的没接；要换成云端的，把手配的删掉。'
       : '看板的信号清单已接到云端，大约 5 分钟拉一次。';
     const srcs = cl.sources ? `<div class="lps-field"><span class="lps-lab">信号源（${cl.sources.length}）</span>
       <div class="lps-list">${cl.sources.length ? cl.sources.map((s) => `<div class="lps-li"><span class="lps-pn">${esc(s.name)}</span><span class="mono muted" title="${esc(s.ingestUrl)}">${esc(s.ingestUrl)}</span>
-        <span class="lps-row lps-acts"><button class="btn sm ghost" data-lps="cloud-copy" data-t="${esc(s.ingestUrl)}">复制地址</button><button class="btn sm ghost" data-lps="cloud-rotate" data-i="${esc(s.id)}">换密钥</button><button class="btn sm ghost" data-lps="cloud-del" data-i="${esc(s.id)}">删除</button></span></div>`).join('')
+        <span class="lps-row lps-acts"><button class="btn sm ghost" data-lps="cloud-copy" data-t="${esc(s.ingestUrl)}">复制地址</button><button class="btn sm ghost" data-lps="cloud-rotate" data-i="${esc(s.id)}">换密钥</button><button class="btn sm ghost" data-lps="cloud-del" data-i="${esc(s.id)}">删除</button></span>${cloudHooks(s, account)}</div>`).join('')
         : '<div class="lps-li muted">还没有信号源：建一个，把收信地址和密钥填进你的业务系统。</div>'}</div>
       ${key ? `<div class="lps-key" role="status"><p>「${esc(key.name)}」的密钥只显示这一次，关掉就看不到了：</p><p class="mono">${esc(key.key)}</p>
         <div class="lps-row"><button class="btn sm" data-lps="cloud-copy" data-t="${esc(key.key)}">复制密钥</button><button class="btn sm ghost" data-lps="cloud-keyok">我存好了</button></div></div>` : ''}
@@ -786,13 +798,14 @@
     else if (r) {
       const state = !r.paired ? '还没配对手机' : r.connected ? `已连上云端 · ${r.online ? r.online + ' 台手机在线' : '手机都不在线'}` : '断开，重连中';
       const list = r.phones ? `<div class="lps-field"><span class="lps-lab">已配对的手机（${r.phones.length} / 3）</span><div class="lps-list">${r.phones.length ? r.phones.map((p) => `<div class="lps-li"><span class="lps-pn">${esc(p.name)}</span>
-          <span class="muted">配对 ${relDay(p.at)} · ${p.online ? '在线' : p.seenAt ? relAgo(p.seenAt) + '在线过' : '还没上线过'} · ${relDay(p.exp)} 到期${p.known ? '' : ' · 这台电脑没有它的密钥'}</span>
+          <span class="muted">${p.app ? '回环 App · 能批准' : '浏览器 · 只能看和批检查'} · 配对 ${relDay(p.at)} · ${p.online ? '在线' : p.seenAt ? relAgo(p.seenAt) + '在线过' : '还没上线过'} · ${relDay(p.exp)} 到期${p.known ? '' : ' · 这台电脑没有它的密钥'}</span>
           <span class="lps-row lps-acts"><button class="btn sm ghost" data-lps="relay-revoke" data-i="${esc(p.id)}" data-n="${esc(p.name)}">吊销</button></span></div>`).join('')
         : '<div class="lps-li muted">还没有手机。</div>'}</div></div>` : '';
       body = `<p class="lpa-note${r.paired && !r.connected ? ' bad' : ''}" role="status">${esc(state)}${r.error && r.paired && !r.connected ? '（' + esc(r.error) + '）' : ''}</p>
         ${r.listError ? `<p class="lpa-note bad" role="alert">手机列表没取到：${esc(r.listError)}</p>` : ''}${list}
         ${r.phones?.length >= 3 ? '<p class="lpa-note">已经配对了 3 台手机。要换手机，请先吊销一台不用的。</p>' : ''}
-        <div class="lps-field lps-row"><button class="btn primary sm" data-lps="relay-pair"${r.phones && r.phones.length >= 3 ? ' disabled title="最多 3 台，先吊销一台"' : ''}>用手机扫码</button><button class="btn sm ghost" data-lps="relay-refresh">刷新</button></div>
+        <div class="lps-field lps-row"><button class="btn primary sm" data-lps="relay-pair" data-app="1"${r.phones && r.phones.length >= 3 ? ' disabled title="最多 3 台，先吊销一台"' : ''}>用回环 App 扫码</button><button class="btn sm" data-lps="relay-pair"${r.phones && r.phones.length >= 3 ? ' disabled title="最多 3 台，先吊销一台"' : ''}>用手机扫码</button><button class="btn sm ghost" data-lps="relay-refresh">刷新</button></div>
+        ${r.phones?.some(p => !p.app) ? '<p class="lpa-note">标着「浏览器」的手机只能看单子、批 test / build 这类检查。以前用 App 配过的，要在手机上批准，请吊销后点「用回环 App 扫码」重新配一次。</p>' : ''}
         ${typeof r.directOn === 'boolean' ? `<div class="lps-field"><div class="lps-li"><span class="lps-pn">家里直连</span>
           <label class="sw"><input type="checkbox" data-lps-change="phone-direct" aria-label="家里直连"${r.directOn ? ' checked' : ''}${P.directBusy ? ' disabled' : ''}><i></i></label></div>
           <p class="lpa-note">开启后会在局域网开放端口 ${esc(r.directPort)}，Windows 可能弹出防火墙提示，请只在可信网络允许。电脑需要联网核对配对状态。</p>
@@ -802,7 +815,7 @@
           <label class="sw"><input type="checkbox" data-lps-change="phone-push" aria-label="手机提醒"${r.pushOn ? ' checked' : ''}${P.pushBusy ? ' disabled' : ''}><i></i></label></div>
           <p class="lpa-note">有单等你处理、做完或出错时，只发送类别和数量。还要在手机上点「开启提醒」。</p></div>` : ''}`;
     }
-    return `<section class="lps-sec" id="lps-relay"><div class="lps-l"><h2>手机接力</h2><p>手机扫码后，出门也能看单子进度和改动、批准合入、中止或打回。改动全程加密，云端看不到内容。批准规则和飞书一样，有风险的单还是要回电脑上批。</p></div>
+    return `<section class="lps-sec" id="lps-relay"><div class="lps-l"><h2>手机接力</h2><p>手机扫码后，出门也能看单子进度和改动、中止，批 test / build 这类检查。改动全程加密，经云端转发。用回环 App 配对的手机还能派单、批准合入和打回，规则和飞书一样，有风险的单还是要回电脑上批。浏览器打开的配对网页由云端提供，为防云端被攻破后冒充手机，浏览器配对只给看和检查。</p></div>
       <div class="lps-panel">${body}</div></section>`;
   }
   async function relayLoad() {
@@ -841,35 +854,45 @@
     QRD.seq++; QRD.busy = false;
     clearTimeout(QRD.timer);
   }
-  async function relayPair(button) {
+  // app：点的是「用回环 App 扫码」。是不是 App 由电脑记在这张码上（审计 C4-1），「重新生成」沿用上一次的选择。
+  async function relayPair(button, again = false) {
     if (QRD.busy) return;
+    const app = again ? QRD.app === true : button?.dataset?.app === '1';
     closePair();
     const seq = QRD.seq, page = P.loadSeq;
     const before = Array.isArray(P.relay?.phones) && !P.relay.listError ? new Set(P.relay.phones.map(p => p.id)) : null;
     QRD.busy = true;
+    const label = app ? '用回环 App 扫码' : '用手机扫码';
     if (button) { button.disabled = true; button.textContent = '正在准备二维码…'; }
     let r;
-    try { r = await vps('/flow/relay', { method: 'POST', body: { action: 'pair' } }); }
+    try { r = await vps('/flow/relay', { method: 'POST', body: app ? { action: 'pair', app: true } : { action: 'pair' } }); }
     finally {
       if (seq === QRD.seq) QRD.busy = false;
-      if (button) { button.disabled = false; button.textContent = '用手机扫码'; }
+      if (button) { button.disabled = false; button.textContent = label; }
     }
     if (seq !== QRD.seq || page !== P.loadSeq || S.page !== 'settings') return;
     if (!r?.url || !Number.isFinite(r.expiresAt)) throw Error('没读到完整的配对码，请重新生成。');
-    Object.assign(QRD, { before, exp: r.expiresAt, id: r.pairId, pending: false });
+    if (app && r.app !== true) throw Error('这台电脑的回环版本太旧，没法生成 App 配对码，请先更新。');
+    Object.assign(QRD, { before, exp: r.expiresAt, id: r.pairId, pending: false, app });
     let d = document.getElementById('lp-qr');
     if (!d) {
       d = document.createElement('dialog'); d.id = 'lp-qr'; d.className = 'lp-bug lp-qr';
       d.setAttribute('aria-labelledby', 'lp-qr-h'); document.body.append(d);
       d.addEventListener('close', () => { if (!d.open) closePair(); });
     }
-    const html = `<h2 id="lp-qr-h">用手机相机扫这个码</h2>
+    const html = app ? `<h2 id="lp-qr-h">用回环 App 扫这个码</h2>
+      <div class="lp-qr-img">${window.LoopQR.svg(r.url, { px: 5, label: '回环 App 配对二维码' })}</div>
+      <p class="lp-bug-p" id="lp-qr-left" role="timer" aria-live="off"></p>
+      <p class="lp-bug-p" id="lp-qr-note" role="status"></p>
+      <p class="lp-bug-p">请在回环 App 里点「扫一扫」扫这个码，别用相机或微信扫：这张码配出来的手机能派单、批准合入。这个码只能用一次，别发给别人。</p>`
+      : `<h2 id="lp-qr-h">用手机相机扫这个码</h2>
       <div class="lp-qr-img">${window.LoopQR.svg(r.url, { px: 5, label: '手机接力配对二维码' })}</div>
       <p class="lp-bug-p" id="lp-qr-left" role="timer" aria-live="off"></p>
       <p class="lp-bug-p" id="lp-qr-note" role="status"></p>
-      <p class="lp-bug-p">扫开的网页会记住这台手机 30 天。这个码只能用一次，别发给别人：拿到它的人能看你的单子。</p>
+      <p class="lp-bug-p">扫开的网页会记住这台手机 30 天，只能看单子、批 test / build 这类检查；派单和批准合入要回电脑，或改用回环 App 配对。这个码只能用一次，别发给别人：拿到它的人能看你的单子。</p>`;
+    const tail = `
       <div class="lp-bug-a"><button type="button" class="btn sm" data-qr="again" hidden>重新生成</button><span class="lp-grow"></span><button type="button" class="btn sm ghost" data-qr="close">关闭</button></div>`;
-    d.innerHTML = html; // guard:ok 每次配对现做的二维码弹层，内容整个换
+    d.innerHTML = html + tail; // guard:ok 每次配对现做的二维码弹层，内容整个换
     if (!d.open) d.showModal();
     d.querySelector('[data-qr="close"]').focus();
     relayTick(d, 0, seq);
@@ -910,7 +933,7 @@
     const b = e.target.closest?.('#lp-qr [data-qr]'); if (!b) return;
     const d = document.getElementById('lp-qr');
     if (b.dataset.qr === 'close') { closePair(); return d.close(); }
-    if (b.dataset.qr === 'again') relayPair().catch((x) => toast(err(x), 'err'));
+    if (b.dataset.qr === 'again') relayPair(null, true).catch((x) => toast(err(x), 'err'));
   });
   async function cloudLoad(seen) {
     const seq = ++P.cloudSeq;
@@ -1064,7 +1087,7 @@
       // 和主页项目菜单同一条路：弹系统的选文件夹窗口，服务端只追加这一项（loop-task.js addLocalProject）
       if (window.lpAddProject) { if (await window.lpAddProject()) settings(); return; }
       const v = await ask('添加项目文件夹', {
-        text: '填放代码的文件夹（绝对路径），例如 <code>G:\\work\\my-app</code>；不是 git 仓库也行，第一次派任务时回环会自动存一份底，改坏了能恢复原样。已经是仓库的，选最外层那一级。不能是用户目录本身、AppData、.claude / .codex 这些放登录信息的地方。',
+        html: '填放代码的文件夹（绝对路径），例如 <code>G:\\work\\my-app</code>；不是 git 仓库也行，第一次派任务时回环会自动存一份底，改坏了能恢复原样。已经是仓库的，选最外层那一级。不能是用户目录本身、AppData、.claude / .codex 这些放登录信息的地方。',
         fields: [{ name: 'path', label: '文件夹路径', required: true }, { name: 'label', label: '显示名称（可不填）' }], ok: '添加' });
       if (!v || !v.path) return;
       const path = v.path.trim().replace(/^"(.*)"$/, '$1'), label = (v.label || '').trim();
@@ -1075,7 +1098,7 @@
     },
     'proj-del': async (b) => {
       const p = P.st.config.projects[Number(b.dataset.i)];
-      if (!p || !await ask('移除项目', { text: `${esc(p.label || p.id)}<br><span class="mono">${esc(p.path)}</span><br>只是不再往这里派单，文件夹本身不动。`, ok: '移除' })) return;
+      if (!p || !await ask('移除项目', { html: `${esc(p.label || p.id)}<br><span class="mono">${esc(p.path)}</span><br>只是不再往这里派单，文件夹本身不动。`, ok: '移除' })) return;
       await saveNode(async () => {
         const latest = await nodeApi();
         if (!latest.config.projects.some(x => x.id === p.id && x.path === p.path)) throw Error('文件夹已经变动，请刷新后核对。');

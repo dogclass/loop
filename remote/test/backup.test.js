@@ -232,3 +232,79 @@ test('--apply 在合成 HOME 里先停服务再写回，停止失败会中止', 
   assert.match(result.output, /逐个执行.*start/);
   assert.equal(fs.readFileSync(path.join(home,'.config/vpsc/token'),'utf8'), 'restored-fixture');
 });
+
+test('L3-04：SKIP 排除工作流临时产物；恢复停服务含 gateway 且冲突检查在写入前整批拦截', (t) => {
+  // 正例：四类工作流临时产物一律排除
+  for (const excluded of [
+    '.config/vpsc/flow/x.preview',
+    '.config/vpsc/flow/sub/a.preview/file.txt',
+    '.config/vpsc/flow/.git-worktree-1',
+    '.config/vpsc/flow/.merge-1',
+    '.config/vpsc/flow/.undo-abc',
+  ]) {
+    assert.equal(B.allowed(excluded), false, '应排除：' + excluded);
+  }
+  // 反例：正常备份路径仍允许
+  for (const kept of [
+    '.config/vpsc/flow/jobs.json',
+    '.config/vpsc/flow/j1.patch',
+    '.config/vpsc/token',
+  ]) {
+    assert.equal(B.allowed(kept), true, '应保留：' + kept);
+  }
+
+  // 正例：restore 停服务清单包含 vpsc-gateway.service
+  assert.ok(restore.RESTORE_UNITS.includes('vpsc-gateway.service'), '停服务列表必须包含 vpsc-gateway.service');
+
+  // 正例：恢复前一次性冲突检查，有冲突时一个文件都不写（跨平台可直接测试 checkApplyConflicts，Linux 再跑真实 --apply）
+  const home = tmp(t), staged = tmp(t);
+  put(home, '.config/vpsc/token', 'old-token');
+  put(home, '.config/vpsc/flow', 'conflict-file-instead-of-dir');
+  put(staged, '.config/vpsc/token', 'new-token');
+  put(staged, '.config/vpsc/backup.pub', 'fixture');
+  put(staged, '.config/vpsc/flow/jobs.json', '[]');
+  const files = ['.config/vpsc', '.config/vpsc/token', '.config/vpsc/backup.pub', '.config/vpsc/flow', '.config/vpsc/flow/jobs.json'];
+  assert.throws(() => restore.checkApplyConflicts(staged, files, home), /冲突|链接或文件/);
+  assert.equal(fs.readFileSync(path.join(home, '.config/vpsc/token'), 'utf8'), 'old-token');
+
+  if (process.platform === 'linux') {
+    const bin = tmp(t);
+    const ctlName = 'system' + 'ctl';
+    const marker = path.join(bin, 'ctl-called');
+    put(bin, ctlName, `#!/bin/sh\necho "$@" >> "${marker}"\n`);
+    fs.chmodSync(path.join(bin, ctlName), 0o700);
+    const { status, stderr } = require('node:child_process').spawnSync(process.execPath, [require.resolve('../../tools/restore.js'), '--apply', staged],
+      { env: { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH }, encoding: 'utf8', windowsHide: true });
+    assert.equal(status, 1);
+    assert.match(stderr, /链接或文件/);
+    assert.equal(fs.readFileSync(path.join(home, '.config/vpsc/token'), 'utf8'), 'old-token', '存在冲突时一个文件都不应写入');
+    assert.equal(fs.existsSync(marker), false, '冲突预检失败时不应提前停服务');
+  }
+});
+
+test('L3-04：备份遇到不可读文件判为部分失败并列出文件名，正常文件照常成功', async (t) => {
+  if (process.platform === 'win32') return;
+  const home = tmp(t), conf = path.join(home, '.config/vpsc');
+  put(conf, 'token', 'ok-token');
+  put(conf, 'flow/unreadable.json', 'secret-body');
+  const badFile = path.join(conf, 'flow/unreadable.json');
+  B.installKey(conf, local.keyRequest(tmp(t), pass, pass));
+  const beats = [];
+  const s = B.service(home, conf, (...args) => beats.push(args));
+  fs.chmodSync(badFile, 0o000);
+  t.after(() => { try { fs.chmodSync(badFile, 0o600); } catch { /* 已清理 */ } });
+  // 若以 root 运行则跳过 chmod 000 失效的场景（容器非 root：worker）
+  let unreadable = false;
+  try { fs.readFileSync(badFile); } catch { unreadable = true; }
+  assert.equal(unreadable, true, '测试文件应不可读');
+  await assert.rejects(s.pack(() => Infinity), /部分失败.*unreadable\.json/);
+  assert.equal(beats[beats.length - 1][1], false);
+  assert.match(beats[beats.length - 1][2], /unreadable\.json/);
+  assert.deepEqual(s.list(), [], '部分失败时不应产出成功备份');
+
+  // 反例：恢复可读后正常打包成功
+  fs.chmodSync(badFile, 0o600);
+  const res = await s.pack(() => Infinity);
+  assert.ok(res.name);
+  assert.equal(s.list().length, 1);
+});

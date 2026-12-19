@@ -452,3 +452,76 @@ test('回复本身是 diff 时保留原来的全文，日志里只提到 diff �
   assert.match(report, /行，\d+ 字节/);
   assert.match(await mcp.call('query_output', { sourceId: sourceId(report), query: 'test.js' }), /2: diff --git/);
 });
+
+test('L1-13 MCP 与 HTTP 建单不能冒充 from，飞书和定时任务仍保留受信 from', async (t) => {
+  const dir = temp(t), conf = path.join(dir, 'conf');
+  const flow = require('../flow.js');
+  const { testWindow } = require('./fixtures/window.js');
+  const f = flow({ HOME: dir, CONF_DIR: conf }, { noTimers: true, offlineExecutors: true });
+  const sign = testWindow(conf);
+  const [rc] = await f.handle('/flow/nodes', 'POST', new URLSearchParams(), () => sign({ id: 'worker', name: 'worker', action: 'add' }), 'console');
+  assert.equal(rc, 200);
+  await f.nodes.handle('worker', '/node/hello', {
+    v: 1, node: 'worker', platform: 'linux', version: 'fake', concurrency: 4, requiresApproval: false,
+    projects: [{ id: 'demo', label: 'Demo', path: '/tmp/demo' }], executors: [{ id: 'cursor' }, { id: 'agy' }],
+  });
+
+  // 正例 1：flow-mcp 桥 body 带 from:'feishu' 时，发送给控制面的载荷强制 from:'claude'
+  const mcp = bridge(conf, (p, M, q, body) => f.handle(p, M, q, body, 'mcp'));
+  const sent = [];
+  const origHandle = f.handle;
+  const mcpCapture = bridge(conf, async (p, M, q, body) => {
+    const b = body ? await body() : null;
+    if (p === '/flow/jobs' && M === 'POST') sent.push(b);
+    return origHandle(p, M, q, () => b, 'mcp');
+  });
+  await mcpCapture.call('dispatch', {
+    node: 'worker', project: 'demo', executor: 'cursor', model: 'm',
+    mode: 'read', prompt: '查看一下', from: 'feishu', wait: false,
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].from, 'claude', 'MCP 桥应覆盖 body.from 为 claude');
+  const mcpJob = f._t.jobs().at(-1);
+  assert.equal(mcpJob.from, 'claude');
+
+  // 正例 2：HTTP 页面请求 body 带 from:'schedule' 时，建出的单 from 仍为 'page'
+  const [pageCode, pageBrief] = await f.handle('/flow/jobs', 'POST', new URLSearchParams(), () => ({
+    node: 'worker', project: 'demo', executor: 'cursor', model: 'm',
+    mode: 'read', prompt: '页面派单', from: 'schedule',
+  }), 'console');
+  assert.equal(pageCode, 200);
+  assert.equal(f._t.jobs().find((x) => x.id === pageBrief.id).from, 'page');
+
+  // 正例 3：直接调 create() 不给 trustedFrom 时忽略 b.from
+  const direct = await f._t.create({
+    node: 'worker', project: 'demo', executor: 'cursor', model: 'm',
+    mode: 'read', prompt: '直接调用', from: 'feishu',
+  });
+  assert.equal(direct.from, 'page');
+
+  // 反例 1：定时任务内部通道 fire() 建单 from 仍是 'schedule'
+  const schedJob = await f._t.fire({
+    id: 's1', title: '每日检查', when: '09:00',
+    job: { node: 'worker', project: 'demo', executor: 'cursor', model: 'm', mode: 'read', prompt: '定时巡查' },
+  }, true);
+  assert.equal(schedJob.from, 'schedule');
+
+  // 反例 2：飞书受信通道（source='feishu'）建单 from 仍是 'feishu'
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const confF = path.join(dir, 'conf-f');
+  const fakeFeishu = { jobCwd: async () => repoDir };
+  const feishuFlow = flow({ HOME: dir, CONF_DIR: confF, localControl: true, getFeishu: () => fakeFeishu }, { noTimers: true, offlineExecutors: true });
+  const localNode = feishuFlow.cfg().defaultNode || 'local-pc';
+  await feishuFlow.nodes.register({ action: 'add', name: localNode });
+  await feishuFlow.nodes.handle(localNode, '/node/hello', {
+    v: 1, node: localNode, platform: 'linux', version: 'fake', concurrency: 4, requiresApproval: true,
+    projects: [{ id: 'demo', label: 'Demo', path: repoDir }], executors: [{ id: 'agy' }],
+  });
+  const [fsCode, fsBrief] = await feishuFlow.handle('/flow/jobs', 'POST', new URLSearchParams(), () => ({
+    executor: 'agy', prompt: '帮我查一下状态',
+  }), 'feishu');
+  assert.equal(fsCode, 200, fsBrief.error);
+  assert.equal(feishuFlow._t.jobs().find((x) => x.id === fsBrief.id).from, 'feishu');
+  void mcp;
+});

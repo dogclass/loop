@@ -11,8 +11,33 @@
 // 打回给执行者让它「修」只会白花额度（它多半会去改验收脚本或装依赖），所以直接停下交给你，写明原因。
 const fs = require('fs');
 const path = require('path');
+const platform = require('./platform/index.js');
 
-const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
+const READ_MAX = 4 * 1024 * 1024;
+function read(f, max = READ_MAX, opts = {}) {
+  const fsys = opts.fs || fs;
+  let fd;
+  try {
+    const lst = fsys.lstatSync(f, { bigint: true });
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > BigInt(max)) return '';
+    fd = opts.fs ? fsys.openSync(f, 'r') : platform.openNoFollow(f, fs.constants.O_RDONLY);
+    const fst = fsys.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.size > BigInt(max)) return '';
+    if (lst.ino !== 0n && (fst.dev !== lst.dev || fst.ino !== lst.ino)) return '';
+    const cap = Math.min(Number(fst.size) + 1, max + 1);
+    const buf = Buffer.allocUnsafe(cap);
+    let total = 0;
+    while (total < buf.length) {
+      const n = fsys.readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total > max) return '';
+    return buf.subarray(0, total).toString('utf8');
+  } catch { return ''; } finally {
+    if (fd !== undefined) try { fsys.closeSync(fd); } catch { /* 关闭已打开的文件描述符失败可忽略 */ }
+  }
+}
 const exists = (f) => { try { return fs.existsSync(f); } catch { return false; } };
 
 // 从 dir 往上到仓库根（有 .git 的那层），最多 6 层；没有 .git 就只看 dir
@@ -138,13 +163,52 @@ async function missingLock(lock, exists) {
   for (const p of lock) if (!await exists('HEAD:' + (p === '.' ? '' : p))) return p;
   return '';
 }
-function lockedFiles(lock, files) {
-  if (!lock?.length) return [];
-  return [...new Set(files.flatMap(f => [f.from, f.path]).filter(p =>
-    p && lock.some(l => l === '.' || p === l || p.startsWith(l + '/'))))];
+const LOCK_TEST_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^/]+$/i;
+const PKG_JSON_RE = /(?:^|\/)package\.json$/i;
+function testScriptChanged(basePkg, curPkg) {
+  let b, c;
+  try { b = JSON.parse(String(basePkg || '')); } catch { b = null; }
+  try { c = JSON.parse(String(curPkg || '')); } catch { return Boolean(b?.scripts?.test !== undefined); }
+  return (b?.scripts?.test ?? null) !== (c?.scripts?.test ?? null);
 }
-function lockResult(lock, files, base) {
-  const hits = lockedFiles(lock, files);
+function patchChangesTestScript(patchText, filePath) {
+  const lines = String(patchText || '').split(/\r?\n/);
+  let inPkg = !filePath;
+  for (const l of lines) {
+    if (l.startsWith('diff --git ')) {
+      inPkg = filePath ? l.includes(' b/' + filePath) || l.endsWith(' ' + filePath) : PKG_JSON_RE.test(l);
+      continue;
+    }
+    if (!inPkg) continue;
+    if ((l.startsWith('+') && !l.startsWith('+++')) || (l.startsWith('-') && !l.startsWith('---'))) {
+      if (/"test"\s*:/.test(l)) return true;
+    }
+  }
+  return false;
+}
+function lockedFiles(lock, files, opts = {}) {
+  if (!lock?.length) return [];
+  const norm = (p) => String(p || '').replace(/\\/g, '/');
+  // 测试目录 / *.spec.* 只锁改动和删除：新加的测试文件影响不到锁定的那几条（它们单独跑），执行者照常可以补测试。
+  // package.json 只在能比出 scripts.test 变了时才锁；拿不到前后内容时交给 verifyRound 按 git 基线再核一次。
+  return [...new Set(files.flatMap((f) => [f.from, f.path].filter((raw) => {
+    const p = norm(raw);
+    if (!p) return false;
+    if (lock.some((l) => l === '.' || p === l || p.startsWith(l + '/'))) return true;
+    if (LOCK_TEST_RE.test(p)) return f.st !== 'A' && f.st !== 'C';
+    if (PKG_JSON_RE.test(p)) {
+      if (typeof opts.testScriptChanged === 'boolean') return opts.testScriptChanged;
+      if (typeof opts.readBase === 'function' && typeof opts.readCurrent === 'function') {
+        return testScriptChanged(opts.readBase(p), opts.readCurrent(p));
+      }
+      if (typeof opts.patch === 'string') return patchChangesTestScript(opts.patch, p);
+      return false;
+    }
+    return false;
+  })))];
+}
+function lockResult(lock, files, base, opts = {}) {
+  const hits = lockedFiles(lock, files, opts);
   if (hits.length) return { ...baseFields(base), locked: true, code: 1, at: Date.now(),
     out: '不许改验收文件 ' + hits.join('、').slice(0, 5900) + '，改回原样，改代码让它通过' };
 }
@@ -246,7 +310,10 @@ function tapList(result) {
     if (!lastFail || !text || GENERIC_ERR.test(text)) return;
     lastFail.group.details.set(lastFail.name, text);
   };
+  let reportedTests = null;
   for (const line of result.out.split(/\r?\n/)) {
+    const tm = /^(?:#|ℹ)\s*tests\s+(\d+)\s*$/.exec(line.trim());
+    if (tm) reportedTests = Number(tm[1]);
     if (diagnostic !== undefined) {
       if (line === diagnostic + '...') { if (block) setErr(errText(block.lines)); block = diagnostic = undefined; continue; }
       if (block) {
@@ -305,11 +372,12 @@ function tapList(result) {
   const top = groups.get(0);
   const complete = valid && diagnostic === undefined && groups.size === 1 && top?.count && top.count === top.plan;
   const parsed = Boolean(complete && (result.code === 0 || top.fails.length));
-  return { fails: parsed ? top.fails : [], parsed, skipped: complete ? top.skips : skipped, details: parsed ? top.details : new Map() };
+  const tests = Number.isInteger(reportedTests) ? reportedTests : (complete ? top.count : null);
+  return { fails: parsed ? top.fails : [], parsed, skipped: complete ? top.skips : skipped, details: parsed ? top.details : new Map(), tests };
 }
 function baseResult(r) {
-  const { parsed, fails } = tapList(r);
-  return { code: r.code, fails, parsed, at: r.at };
+  const { parsed, fails, tests } = tapList(r);
+  return { code: r.code, fails, parsed, at: r.at, ...(Number.isInteger(tests) && { tests }) };
 }
 const AUTO_BASE_MS = 3 * 60e3;
 const BASE_SKIPPED = '起点验收超时，已跳过，以轮末验收为准';
@@ -381,7 +449,7 @@ function baseCache(now = Date.now) {
 
 // 从仓库根直接传参数。空格、引号和 Windows 命令行里的特殊字符都只是文件名。
 function lockArgs(lock = []) {
-  const paths = lock.filter(p => /\.test\.(?:js|cjs|mjs)$/.test(p));
+  const paths = lock.filter(p => /\.(?:test|spec)\.(?:js|cjs|mjs)$/.test(p));
   return paths.length ? ['--test', '--', ...paths.map(p => './' + p)] : [];
 }
 function baseFields(base) {
@@ -416,11 +484,29 @@ function keepHead(out, max = 3000) {
   const head = out.slice(0, Math.min(i, 1800));
   return head + TAIL_MARK + out.slice(i + TAIL_MARK.length).slice(-(max - head.length - TAIL_MARK.length));
 }
-async function judgeRound(base, r, lock, runLocked) {
+async function judgeRound(base, r, lock, runLocked, opts = {}) {
+  if (opts?.files?.length) {
+    if (lock?.length) {
+      const hit = lockResult(lock, opts.files, base, opts);
+      if (hit) return hit;
+    } else {
+      const pkgPaths = [...new Set(opts.files.flatMap((f) => [f.from, f.path]).filter(Boolean).map((p) => String(p).replace(/\\/g, '/')).filter((p) => PKG_JSON_RE.test(p)))];
+      for (const pkgPath of pkgPaths) {
+        const pkgChanged = typeof opts.testScriptChanged === 'boolean' ? opts.testScriptChanged
+          : (typeof opts.readBase === 'function' && typeof opts.readCurrent === 'function'
+            ? testScriptChanged(opts.readBase(pkgPath), opts.readCurrent(pkgPath))
+            : (typeof opts.patch === 'string' ? patchChangesTestScript(opts.patch, pkgPath) : false));
+        if (pkgChanged) return { ...baseFields(base), locked: true, code: 1, at: r.at || Date.now(), out: `不许改 ${pkgPath} 的 scripts.test，请改回原样` };
+      }
+    }
+  }
   const current = tapList(r);
   const res = { code: r.code, out: r.out.slice(-6000), at: r.at,
     ...baseFields(base),
     ...(current.skipped.length && { sandboxSkipped: current.skipped.length }) };
+  // 用例数比起点少：不判验收失败，只记下来进合并风险表（examRisks），单子停在等批准、窗口核对后才能批
+  const testsDropped = Number.isInteger(base?.tests) && base.tests > 0 && Number.isInteger(current.tests) && current.tests < base.tests;
+  if (testsDropped) res.testsDrop = { base: base.tests, current: current.tests };
   if (!base || !base.code) return { ...res, out: failFirst(r, current) };
   if (!base.parsed || !current.parsed) return { ...res, out: failFirst(r, current), fallback: true };
   res.newFails = newFailures(base.fails, current.fails);
@@ -456,6 +542,14 @@ function examRisks(result, files, redResults = []) {
     risks.push('起点验收就有 ' + result.stillFail + ' 条测试挂、这次还挂着（这单没修也没加重），合入前看一眼');
   const changed = files.filter(f => !['A','C'].includes(f.st)).map(f => f.from || f.path).filter(p => TEST_FILE_RE.test(p));
   if (changed.length) risks.push('改了原有测试：' + changed.slice(0, 8).join('、'));
+  const drop = result?.testsDrop;
+  if (drop && Number.isInteger(drop.base) && Number.isInteger(drop.current) && drop.current < drop.base) {
+    const gone = files.filter(f => f.st === 'D' || f.st === 'R' && !TEST_FILE_RE.test(f.path)).map(f => f.from || f.path).filter(p => TEST_FILE_RE.test(p));
+    const edited = changed.filter(p => !gone.includes(p));
+    const where = [gone.length && '删了测试文件：' + gone.slice(0, 8).join('、'), edited.length && '改过的测试文件：' + edited.slice(0, 8).join('、')]
+      .filter(Boolean).join('；') || '没动测试文件，可能是验收命令少跑了用例';
+    risks.push(`用例数下降 ${drop.base - drop.current} 条（起点 ${drop.base} 条，本次 ${drop.current} 条；${where}）`);
+  }
   const skipped = redResults.reduce((n, r) => n + (r.sandboxSkipped || 0), result?.sandboxSkipped || 0);
   if (skipped) risks.push('验收里有 ' + skipped + ' 条要沙箱的测试没跑（这台机器开不了嵌套沙箱），可能藏回归');
   return risks;
@@ -530,4 +624,4 @@ async function renameCheck(git, base, work, exclude = []) {
   if (fresh.length) lines.push('这些文件在原来的文件里找不到同样的内容（新建的或改过内容）：' + names(fresh));
   return { code: 1, out: lines.join('\n'), at: Date.now() };
 }
-module.exports = { RENAME_CHECK, isBuiltin, renameCheck, TEST_FILE_RE, baseResult, baseCache, lockArgs, judgeRound, verifyLog, examRisks, suggest, commonEntry, hintText, lockPaths, missingLock, lockedFiles, lockResult, envFail, passed, changed, runRed, retryPrompt, attachRed, LESSON_ASK, ROOT_CAUSES, ROOT_CAUSE_ASK, lessonAsk, lessonAsked, lessonLine, baseFields };
+module.exports = { RENAME_CHECK, isBuiltin, renameCheck, TEST_FILE_RE, READ_MAX, readSafe: read, testScriptChanged, patchChangesTestScript, baseResult, baseCache, lockArgs, judgeRound, verifyLog, examRisks, suggest, commonEntry, hintText, lockPaths, missingLock, lockedFiles, lockResult, envFail, passed, changed, runRed, retryPrompt, attachRed, LESSON_ASK, ROOT_CAUSES, ROOT_CAUSE_ASK, lessonAsk, lessonAsked, lessonLine, baseFields };

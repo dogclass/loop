@@ -8,14 +8,57 @@
 // 总长不超过 2500 字，先留足验收和长命令的篇幅，再放项目规矩和现状说明。
 const fs = require('fs');
 const path = require('path');
+const platform = require('./platform/index.js');
 
 const MAX_RULES = 1500, MAX_NEXT = 900, MAX_TOTAL = 2500;
 const RULE_TAIL = '\n…（其余见仓库根的 CLAUDE.md）';
 const clip = (s, max, tail = '…') => s.length <= max ? s : s.slice(0, max - tail.length).replace(/[\uD800-\uDBFF]$/, '') + tail;
 const RULE_HEAD = /红线|规矩|规则|注意|禁止|陷阱|约定|铁律|rules?\b|don'?t|must/i;
 
-function read(f, max = 200e3) {
-  try { const st = fs.statSync(f); if (!st.isFile() || st.size > max) return ''; return fs.readFileSync(f, 'utf8'); } catch { return ''; }
+function isInsideDir(target, base, platformName = process.platform) {
+  const p = platformName === 'win32' ? path.win32 : path.posix;
+  const norm = (s) => (platformName === 'win32' ? String(s).toLowerCase() : String(s));
+  const rel = p.relative(norm(base), norm(target));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + p.sep) && !p.isAbsolute(rel));
+}
+function read(f, max = 200e3, opts = {}) {
+  const fsys = opts.fs || fs;
+  const plat = opts.platform || process.platform;
+  let fd;
+  try {
+    const lst = fsys.lstatSync(f, { bigint: true });
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > BigInt(max)) return '';
+    const realFile = fsys.realpathSync(f);
+    const roots = [];
+    const base = opts.root || path.dirname(path.resolve(f));
+    if (base) roots.push(base);
+    if (opts.boundary && path.resolve(opts.boundary) !== path.resolve(base)) roots.push(opts.boundary);
+    for (const r of roots) {
+      const realRoot = fsys.realpathSync(r);
+      const inside = isInsideDir(realFile, realRoot, plat);
+      if (typeof opts.onRealpathCheck === 'function') opts.onRealpathCheck({ file: f, realFile, realRoot, inside });
+      if (!inside) return '';
+    }
+    fd = opts.fs ? fsys.openSync(f, 'r') : platform.openNoFollow(f, fs.constants.O_RDONLY);
+    const fst = fsys.fstatSync(fd, { bigint: true });
+    if (!fst.isFile() || fst.size > BigInt(max)) return '';
+    if (lst.ino !== 0n && (fst.dev !== lst.dev || fst.ino !== lst.ino)) return '';
+    const cap = Math.min(Number(fst.size) + 1, max + 1);
+    const buf = Buffer.allocUnsafe(cap);
+    let total = 0;
+    while (total < buf.length) {
+      const n = fsys.readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total > max) return '';
+    return buf.subarray(0, total).toString('utf8');
+  } catch { return ''; } finally {
+    if (fd !== undefined) try { fsys.closeSync(fd); } catch { /* 关闭已打开的文件描述符失败可忽略 */ }
+  }
+}
+function isPlainFile(f, fsys = fs) {
+  try { const st = fsys.lstatSync(f); return !st.isSymbolicLink() && st.isFile(); } catch { return false; }
 }
 // 按 markdown 标题切段：[{ head, body }]
 function sections(md) {
@@ -26,13 +69,15 @@ function sections(md) {
   }
   return out.map((s) => ({ ...s, body: s.body.join('\n').trim() }));
 }
-function rulesOf(repo, stopAt) {
+function rulesOf(repo, stopAt, opts = {}) {
   // 仓库根没有就往上找两级（例如规矩写在工作区根的 CLAUDE.md），到止步目录或家目录为止
   let md = '', dir = path.resolve(repo);
   const limit = stopAt ? path.resolve(stopAt) : require('os').homedir();
+  const hasStop = Boolean(stopAt);
   for (let i = 0; i < 3 && !md; i++) {
-    if (fs.existsSync(path.join(dir, 'AGENTS.md'))) return '';
-    md = read(path.join(dir, 'CLAUDE.md'));
+    if (isPlainFile(path.join(dir, 'AGENTS.md'), opts.fs)) return '';
+    const boundary = hasStop && isInsideDir(dir, limit, opts.platform) ? limit : '';
+    md = read(path.join(dir, 'CLAUDE.md'), 200e3, { ...opts, root: dir, boundary });
     const up = path.dirname(dir);
     if (dir === limit || up === dir) break;
     dir = up;
@@ -50,9 +95,12 @@ function grams(s) {
   return g;
 }
 const STOP = new Set(['一个', '这个', '可以', '需要', '然后', '如果', '没有', '时候', '我们', '用户', '现在', '已经', '进行', '问题', '功能', '修改', '文件']);
-function nextOf(repo, prompt, stopAt) {
-  let md = read(path.join(repo, 'NEXT_STEPS.md'));
-  if (!md && stopAt && path.resolve(repo) !== path.resolve(stopAt)) md = read(path.join(stopAt, 'NEXT_STEPS.md'));
+function nextOf(repo, prompt, stopAt, opts = {}) {
+  const repoDir = path.resolve(repo);
+  const stopDir = stopAt ? path.resolve(stopAt) : '';
+  const boundary = stopDir && isInsideDir(repoDir, stopDir, opts.platform) ? stopDir : '';
+  let md = read(path.join(repoDir, 'NEXT_STEPS.md'), 200e3, { ...opts, root: repoDir, boundary });
+  if (!md && stopDir && repoDir !== stopDir) md = read(path.join(stopDir, 'NEXT_STEPS.md'), 200e3, { ...opts, root: stopDir });
   if (!md) return '';
   const want = grams(prompt);
   for (const w of STOP) want.delete(w);
@@ -134,4 +182,4 @@ function attach(basePrompt, options) {
   return { prompt: text + PREFIX + block, parts };
 }
 
-module.exports = { build, attach, commandRule, rulesOf, nextOf, sections, grams };
+module.exports = { build, attach, commandRule, rulesOf, nextOf, sections, grams, readSafe: read, isInsideDir };

@@ -77,9 +77,9 @@ test('找不到测试：只做基础检查、标「未自动检查」，电脑�
 
 test('回环版：主控派的写单找不到测试也不拦（个人版照旧要先有验收）', async t => {
   const personal = await fixture(t);
-  await assert.rejects(personal.f._t.create({ node: 'worker', project: 'plain', executor: 'opencode', mode: 'write', prompt: '改说明', from: 'claude' }), /写单要先有验收/);
+  await assert.rejects(personal.f._t.create({ node: 'worker', project: 'plain', executor: 'opencode', mode: 'write', prompt: '改说明' }, { trustedFrom: 'claude' }), /写单要先有验收/);
   const loop = await fixture(t, 'loop');
-  const j = loop.find((await loop.f._t.create({ node: 'worker', project: 'plain', executor: 'opencode', mode: 'write', prompt: '改说明', from: 'claude' })).id);
+  const j = loop.find((await loop.f._t.create({ node: 'worker', project: 'plain', executor: 'opencode', mode: 'write', prompt: '改说明' }, { trustedFrom: 'claude' })).id);
   assert.equal(j.noVerify, true);
 });
 

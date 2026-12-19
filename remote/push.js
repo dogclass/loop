@@ -6,6 +6,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
+const { writeJson } = require('./jsonfile.js');
 
 const KINDS = {
   Flow: ['AI 工作流', '派单等批准 / 失败 / 完成 / 冲突、定时任务停用', true],
@@ -27,13 +28,14 @@ module.exports = function push({ CONF_DIR, events }) {
 
   async function saveCfg() {
     await fsp.mkdir(CONF_DIR, { recursive: true });
-    await fsp.writeFile(FILE + '.tmp', JSON.stringify(cfg), { mode: 0o600 });
-    await fsp.rename(FILE + '.tmp', FILE);
+    if (!writeJson(FILE, cfg)) throw new Error('手机提醒设置保存失败');
   }
   const mask = (u) => (u ? u.replace(/(hook\/|key=)([\w-]{4})[\w-]*([\w-]{4})$/, '$1$2…$3') : '');
   const title = (e) => (e.ev === 'Notify' ? e.title || 'VPS 提醒' : (KINDS[e.ev] || [e.ev])[0]);
   const line = (e) => {
-    if (e.ev === 'Flow' || e.ev === 'Chat' || e.ev === 'Notify') return `${title(e)}：${e.msg || ''}`;
+    // 存量 Chat 消息可能带会话标题、回复或错误正文，转群时不读取这些字段。
+    if (e.ev === 'Chat') return `${title(e)}：本轮已结束，请到控制台查看`;
+    if (e.ev === 'Flow' || e.ev === 'Notify') return `${title(e)}：${e.msg || ''}`;
     return `${title(e)}：${e.sess ? '终端 ' + e.sess : '工作台'}${e.cwd ? ' · ' + String(e.cwd).replace(/^\/home\/[^/]+/, '~') : ''}`;
   };
 

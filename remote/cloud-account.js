@@ -29,6 +29,33 @@ function policyOf(x) {
   return { version, url, summary: typeof x.summary === 'string' ? x.summary.slice(0, 500) : '' };
 }
 
+const liveClouds = new Map();
+const cloudDirKey = (dir) => {
+  const r = path.resolve(dir);
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+};
+function tokensFor(dir, platform = require('./platform/index.js')) {
+  if (!dir) return [];
+  const key = cloudDirKey(dir);
+  const live = liveClouds.get(key);
+  if (live) {
+    const out = [];
+    try { const t = live.token?.(); if (t) out.push(t); } catch { /* 忽略令牌读取异常 */ }
+    try { const r = live.relayToken?.(); if (r) out.push(r); } catch { /* 忽略中继令牌读取异常 */ }
+    return [...new Set(out)];
+  }
+  const out = [];
+  try {
+    const t = String(platform.privateRead(path.join(dir, 'cloud-device.token'), 0o600) || '').trim();
+    if (t && !/\s/.test(t)) out.push(t);
+  } catch { /* 没有设备令牌 */ }
+  try {
+    const saved = JSON.parse(platform.privateRead(path.join(dir, 'cloud-relay.token'), 0o600));
+    if (typeof saved?.token === 'string' && /^lr1_[\w-]{43}$/.test(saved.token)) out.push(saved.token);
+  } catch { /* 没有中继令牌 */ }
+  return [...new Set(out)];
+}
+
 module.exports = function cloudAccount({ dir, platform = require('./platform/index.js'), fetchImpl = (...a) => fetch(...a), now = Date.now,
   version = readVersion(), timeout = 15000, autoPoll = true, wait = (ms) => new Promise((r) => setTimeout(r, ms)), quota = () => null,
   policyEvery = 6 * 3600e3 }) {
@@ -182,6 +209,7 @@ module.exports = function cloudAccount({ dir, platform = require('./platform/ind
     }
     if (!r.ok) {
       if (auth === true && r.status === 401) dropLogin('这台电脑的云端登录已失效（可能在网页上让它退出了），重新点「登录云端」');
+      else if (typeof auth === 'string' && r.status === 401) relayExpired(bearerToken, data.error === 'device_revoked' ? 'device_revoked' : 'relay_expired');
       if (r.status === 428) policyRequired(data);
       const msg = typeof data.message === 'string' ? data.message.slice(0, 200) : '回环云端返回 HTTP ' + r.status;
       throw Object.assign(Error(msg), { status: [400, 401, 403, 404, 409, 428].includes(r.status) ? r.status : 502, code: data.error, extra: data });
@@ -276,9 +304,11 @@ module.exports = function cloudAccount({ dir, platform = require('./platform/ind
   function setBase(raw) {
     if (loggedIn() || pending) throw Object.assign(Error('先退出云端再改地址'), { status: 409 });
     const next = { ...st }, b = raw ? checkBase(raw) : DEFAULT_BASE;
+    const changed = b !== base();
     if (b === DEFAULT_BASE) delete next.base; else next.base = b;
+    if (changed) { delete next.policy; delete next.policyLater; }
     save(next);
-    if (b !== base()) { forgetRelay(); delete next.policy; delete next.policyLater; }
+    if (changed) forgetRelay();
     st = next;
     generation++;
   }
@@ -348,6 +378,12 @@ module.exports = function cloudAccount({ dir, platform = require('./platform/ind
     if (!r) throw Object.assign(Error('回环云端找不到这张单的信号'), { status: 404 });
     return r.watch;
   }
+  // 回复只认签名时那张单对应的一个问题。过期或找不到时不能改投到同指纹的旧问题。
+  async function reply({ problem, text, mode }) {
+    if (!loggedIn()) throw Object.assign(Error('请先登录回环云端'), { status: 401 });
+    if (policyBlocked()) throw blockedError();
+    return call('POST', '/v1/problems/reply', { problem, text, mode });
+  }
 
   function status() {
     return { base: base(), defaultBase: DEFAULT_BASE, custom: Boolean(st.base), loggedIn: loggedIn(), email: loggedIn() ? st.email : '', at: st.at || null,
@@ -381,12 +417,15 @@ module.exports = function cloudAccount({ dir, platform = require('./platform/ind
   }
 
   // 待同意新版政策时 feedUrl 给空：看板当作没接云端清单，不去撞 428
-  return { handle, status, token: () => (loggedIn() ? token() : ''), feedUrl: () => (loggedIn() && !policyBlocked() ? new URL('/v1/feed' + (st.space ? '?space=' + st.space : ''), base()).href : ''),
-    loggedIn, base, relayToken, ensureRelay, relayExpired, start, pollOnce, cancel, logout, setBase, live, needs, seen, fixed, markLive,
+  const api = { handle, status, token: () => (loggedIn() ? token() : ''), feedUrl: () => (loggedIn() && !policyBlocked() ? new URL('/v1/feed' + (st.space ? '?space=' + st.space : ''), base()).href : ''),
+    loggedIn, base, relayToken, ensureRelay, relayExpired, start, pollOnce, cancel, logout, setBase, live, needs, seen, fixed, markLive, reply,
     policyRequired, policyBlocked, policyAgree, policyLater, checkPolicy };
+  if (dir) liveClouds.set(cloudDirKey(dir), api);
+  return api;
 };
 module.exports.DEFAULT_BASE = DEFAULT_BASE;
 module.exports.OFFICIAL_BASE = OFFICIAL_BASE;
 module.exports.defaultBase = defaultBase;
 module.exports.checkBase = checkBase;
 module.exports.quotaText = quotaText;
+module.exports.tokensFor = tokensFor;

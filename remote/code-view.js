@@ -31,7 +31,6 @@ const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'out', '.ven
 const FILE_LIMIT_MAX = 2000;
 const FILE_TOTAL_CAP = 20000;
 const FILE_WALK_TIMEOUT_MS = 5000;
-const PATCH_PREVIEW_LIMIT = 300000;
 
 const fault = (status, message, extra) => Object.assign(new Error(message), { status, ...extra });
 
@@ -846,43 +845,47 @@ function parseRawAndNumstat(headerBuf, prefix = '') {
   return result;
 }
 
+// 文件清单来自 Git -z，不按空格拆路径。只回传与公开文本文件唯一对应的 Git 块。
+// 节点升级前可能只过滤了清单、没有过滤正文，因此控制面收回结果时也要做同样的核对。
+function visibleCodeView(view, { prefix = '', redact = String, sensitive = () => false } = {}) {
+  const visible = p => !actions.isPrivatePath(p) && (!prefix || !actions.isPrivatePath(toRepoRel(p, prefix)));
+  const { fileList: shown, headers } = flowFile.selectPatch(view.fileList || [], visible);
+  const fileList = shown.map(f => ({ ...f, path: redact(f.path), ...(f.from && { from: redact(f.from) }) }));
+  const blocks = [];
+  // 只有 LF 后的 diff --git 是新块。正文里的 +diff、CR、Unicode 换行符都不是边界。
+  for (const block of String(view.patch || '').split(/(?<=\n)(?=diff --git )/)) {
+    const end = block.indexOf('\n');
+    if (end < 0 || !headers.get(block.slice(0, end)) || /\nGIT binary patch(?:\n|$)/.test(block)) continue;
+    blocks.push(block);
+  }
+  const text = blocks.join('');
+  if (/-----BEGIN [^-]*PRIVATE KEY-----/.test(text) || sensitive(text)) throw fault(403, '项目差异含私密字段');
+  const { patch, previewCut } = flowView.preview(text);
+  return {
+    ...view, fileList, patch: redact(patch), previewCut: Boolean(view.previewCut || previewCut),
+    ...(Array.isArray(view.untracked) && { untracked: view.untracked.filter(visible).map(p => redact(p)) }),
+  };
+}
+
+// 一次取清单和正文，避免读工作区的两次 Git 之间发生改名。子目录的文件头与清单同样用相对路径。
+async function readCodeDiff(git, prefix, refs, redact, sensitive) {
+  const bytes = await git([
+    '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short', '-M',
+    '--raw', '--no-abbrev', '--numstat', '-z', '-p', '--binary', '--src-prefix=a/', '--dst-prefix=b/',
+    ...(prefix ? ['--relative=' + prefix + '/'] : []), ...refs, '--', ...(prefix ? [prefix] : []),
+  ]);
+  const end = bytes.indexOf('\0\0');
+  if (end < 0 && bytes.length) throw fault(409, '无法核对项目差异');
+  const patch = end < 0 ? bytes : bytes.subarray(end + 2);
+  const fileList = end < 0 ? [] : parseRawAndNumstat(bytes.subarray(0, end));
+  const sha256 = crypto.createHash('sha256').update(patch).digest('hex');
+  return visibleCodeView({ patch, fileList, sha256 }, { prefix, redact, sensitive });
+}
+
 async function diffBetween(root, fromObj, toObj, { bin = 'git', env, redact = redactStyle, sensitive = () => false } = {}) {
   const ctx = await resolveGitRoot(root, { bin, env });
   if (!ctx.isGit) throw fault(400, '不是 git 仓库');
-  const { gitTop, prefix } = ctx;
-  const git = makeGit(gitTop, { bin, env });
-  const scopeArgs = prefix ? ['--', prefix] : ['--'];
-  const header = await git([
-    '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M',
-    '--raw', '--no-abbrev', '--numstat', '-z', '--src-prefix=a/', '--dst-prefix=b/',
-    fromObj, toObj, ...scopeArgs,
-  ]);
-  const rawFiles = parseRawAndNumstat(header, prefix);
-  const patchBuf = await git([
-    '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M',
-    '--binary', '--src-prefix=a/', '--dst-prefix=b/',
-    fromObj, toObj, ...scopeArgs,
-  ]);
-  const fullText = patchBuf.toString('utf8');
-  if (/-----BEGIN [^-]*PRIVATE KEY-----/.test(fullText) || sensitive(fullText)) {
-    throw fault(403, '项目差异含私密字段');
-  }
-  const sha256 = crypto.createHash('sha256').update(patchBuf).digest('hex');
-  const sliced = fullText.slice(0, PATCH_PREVIEW_LIMIT);
-  const previewCut = sliced.length < fullText.length || sliced.split('\n', 3001).length > 3000;
-  const fileList = rawFiles
-    .filter((f) => !actions.isPrivatePath(f.path))
-    .map((f) => ({
-      ...f,
-      path: redact(f.path),
-      ...(f.from && { from: redact(f.from) }),
-    }));
-  return {
-    patch: redact(sliced),
-    previewCut,
-    fileList,
-    sha256,
-  };
+  return readCodeDiff(makeGit(ctx.gitTop, { bin, env }), ctx.prefix, [fromObj, toObj], redact, sensitive);
 }
 
 function sessionTrackedFiles(session, turnN = null) {
@@ -918,43 +921,13 @@ async function readSubdirWorkView(ctx, { bin = 'git', env, redact = redactStyle,
   const head = await git(['rev-parse', '--verify', 'HEAD']).then((b) => b.toString('utf8').trim(), () => '');
   const base = head || await emptyTreeHash(git);
   const scopeArgs = prefix ? ['--', prefix] : ['--'];
-  const header = await git([
-    '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M',
-    '--raw', '--no-abbrev', '--numstat', '-z', '--src-prefix=a/', '--dst-prefix=b/',
-    base, ...scopeArgs,
-  ]);
-  const rawFiles = parseRawAndNumstat(header, prefix);
-  const patchBuf = await git([
-    '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M',
-    '--binary', '--src-prefix=a/', '--dst-prefix=b/',
-    base, ...scopeArgs,
-  ]);
-  const fullText = patchBuf.toString('utf8');
-  if (/-----BEGIN [^-]*PRIVATE KEY-----/.test(fullText) || sensitive(fullText)) {
-    throw fault(403, '项目差异含私密字段');
-  }
-  const sha256 = crypto.createHash('sha256').update(patchBuf).digest('hex');
-  const sliced = fullText.slice(0, PATCH_PREVIEW_LIMIT);
-  const previewCut = sliced.length < fullText.length || sliced.split('\n', 3001).length > 3000;
+  const view = await readCodeDiff(git, prefix, [base], redact, sensitive);
   const untrackedRaw = (await git(['ls-files', '--others', '--exclude-standard', '-z', ...scopeArgs]))
     .toString('utf8').split('\0').filter(Boolean);
   const untracked = untrackedRaw
-    .map((p) => fromRepoRel(p, prefix))
-    .filter((p) => p && !actions.isPrivatePath(p))
-    .map((p) => redact(p));
-  return {
-    scope: 'work',
-    isGit: true,
-    canRevert: true,
-    patch: redact(sliced),
-    previewCut,
-    fileList: rawFiles.filter((f) => !actions.isPrivatePath(f.path)).map((f) => ({
-      ...f, path: redact(f.path), ...(f.from && { from: redact(f.from) }),
-    })),
-    untracked,
-    sha256,
-    commits: [],
-  };
+    .filter(p => !actions.isPrivatePath(p))
+    .map(p => fromRepoRel(p, prefix)).filter(Boolean).map(p => redact(p));
+  return { scope: 'work', isGit: true, canRevert: true, ...view, untracked, commits: [] };
 }
 
 async function readSessionView(root, session, { scope = 'session', turn, bin = 'git', env, redact = redactStyle, sensitive = () => false } = {}) {
@@ -980,14 +953,15 @@ async function readSessionView(root, session, { scope = 'session', turn, bin = '
       hint: '不是 git 仓库，git init 后才能撤销',
       patch: '',
       previewCut: false,
-      fileList: sessionTrackedFiles(session, turnNum),
+      fileList: visibleCodeView({ fileList: sessionTrackedFiles(session, turnNum) }, { redact }).fileList,
       sha256: '',
       commits: [],
     };
   }
   if (scope === 'work') {
     if (!ctx.prefix && typeof bin === 'string') {
-      const view = await flowView.readView(realRoot, 'work', null, { bin, env, redact, sensitive });
+      const view = await flowView.readView(realRoot, 'work', null, { bin, env, redact, sensitive,
+        visible: p => !actions.isPrivatePath(p) });
       return { ...view, isGit: true, canRevert: true };
     }
     return readSubdirWorkView(ctx, { bin, env, redact, sensitive });
@@ -3467,6 +3441,7 @@ module.exports = {
   cleanupTurnRefs,
   diffBetween,
   readSessionView,
+  visibleCodeView,
   restoreToCommit,
   previewRestore,
   revertTurn,

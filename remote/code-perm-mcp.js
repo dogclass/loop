@@ -29,8 +29,9 @@ function postCallback(callbackUrl, token, payload) {
     const u = new URL(callbackUrl);
     const body = Buffer.from(JSON.stringify(payload));
     const req = http.request({
-      host: u.hostname,
-      port: Number(u.port),
+      ...(callbackUrl === 'http://unix/code-perm'
+        ? { socketPath: '/run/vpsc-code-perm.sock' }
+        : { host: u.hostname, port: Number(u.port) }),
       path: u.pathname + u.search,
       method: 'POST',
       headers: {
@@ -138,7 +139,8 @@ function runServer({
 }
 
 if (require.main === module) {
-  runServer();
+  runServer(process.argv[2] === '--box'
+    ? JSON.parse(require('node:fs').readFileSync('/run/vpsc-code-perm.json', 'utf8')) : {});
 }
 
 module.exports = { TOOL_NAME, TOOLS, buildDecision, postCallback, runServer };

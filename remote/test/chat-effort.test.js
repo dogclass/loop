@@ -9,8 +9,8 @@ const cp = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const flowChat = require('../flow-chat.js');
 const { ID: AGY_ID } = require('../flow-chat-agy.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function rmDir(dir) {
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
 }
@@ -86,15 +86,10 @@ function claudeHarness(t) {
   });
   const post = (b) => chat.handle('/flow/chat', 'POST', new URLSearchParams(), async () => b, 'console');
   const get = async (id) => (await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id }), null, 'console'))[1];
-  const waitDone = async (id) => {
-    const end = Date.now() + 5000;
-    while (Date.now() < end) {
-      const d = await get(id);
-      if (!d.running) return d;
-      await sleep(15);
-    }
-    assert.fail('等待 Claude 轮次超时');
-  };
+  const waitDone = (id) => waitFor(async () => {
+    const d = await get(id);
+    return !d.running ? d : null;
+  }, { timeout: 5000, step: 15, message: '等待 Claude 轮次超时' });
   return { chat, runs, post, get, waitDone, proj };
 }
 
@@ -171,15 +166,10 @@ test('A7：反重力主控先 set_model 后 set_config_option(thought_level)，�
   });
   const post = (b) => chat.handle('/flow/chat', 'POST', new URLSearchParams(), async () => b, 'console');
   const get = async (id) => (await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id }), null, 'console'))[1];
-  const waitDone = async (id) => {
-    const end = Date.now() + 8000;
-    while (Date.now() < end) {
-      const d = await get(id);
-      if (!d.running) return d;
-      await sleep(20);
-    }
-    assert.fail('等待反重力轮次超时');
-  };
+  const waitDone = (id) => waitFor(async () => {
+    const d = await get(id);
+    return !d.running ? d : null;
+  }, { timeout: 8000, step: 20, message: '等待反重力轮次超时' });
   const readTrace = (i) => fs.readFileSync(traces[i], 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
 
   // 非法值 400

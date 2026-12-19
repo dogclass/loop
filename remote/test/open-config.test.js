@@ -70,7 +70,8 @@ test('敏感目录：默认空表（不带任何业务目录名），在 cfg.aut
   assert.deepEqual(picker.sensitiveList(), ['secret-repo', 'corp/private']);
   assert.equal(picker.isSensitive('/home/me/secret-repo/src'), true, '目录名按整段匹配');
   assert.equal(picker.isSensitive('D:\\work\\secret-repo'), true, 'Windows 路径也认');
-  assert.equal(picker.isSensitive('/home/me/corp/private-x'), true, '带斜杠的按路径片段匹配');
+  assert.equal(picker.isSensitive('/home/me/corp/private/x'), true, '带斜杠的按路径段匹配');
+  assert.equal(picker.isSensitive('/home/me/corp/private-x'), false, '前缀相似不同路径段不匹配');
   assert.equal(picker.isSensitive('/home/me/secret-repo2'), false);
 });
 

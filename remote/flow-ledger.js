@@ -206,8 +206,44 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     }
     if (activeMonth && activeMonth !== month && fs.existsSync(file)) {
       const archive = path.join(DIR, 'ledger-' + activeMonth + '.jsonl');
-      if (fs.existsSync(archive)) throw Error('归档月份冲突');
-      platform.rename(file, archive);
+      if (fs.existsSync(archive)) {
+        const srcStat = fs.statSync(file);
+        if (srcStat.size > 0) {
+          let needNl = false;
+          const rfd = fs.openSync(archive, 'r');
+          try {
+            const st = fs.fstatSync(rfd);
+            if (st.size) {
+              const last = Buffer.alloc(1);
+              fs.readSync(rfd, last, 0, 1, st.size - 1);
+              needNl = last[0] !== 10;
+            }
+          } finally { fs.closeSync(rfd); }
+          const sfd = fs.openSync(file, 'r');
+          try {
+            const fd = platform.privateAppendFd(archive);
+            try {
+              if (needNl) fs.appendFileSync(fd, '\n');
+              const chunk = Buffer.alloc(65536);
+              let lastByte = 10;
+              while (true) {
+                const n = fs.readSync(sfd, chunk, 0, chunk.length, null);
+                if (n <= 0) break;
+                fs.appendFileSync(fd, chunk.subarray(0, n));
+                lastByte = chunk[n - 1];
+              }
+              if (lastByte !== 10) fs.appendFileSync(fd, '\n');
+            } finally {
+              fs.closeSync(fd);
+            }
+          } finally {
+            fs.closeSync(sfd);
+          }
+        }
+        fs.unlinkSync(file);
+      } else {
+        platform.rename(file, archive);
+      }
       needsNewline = false;
     }
     const d = bj(t), oldest = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 5, 1)).toISOString().slice(0, 7);
@@ -221,7 +257,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
     if (!optionState(getCfg()).ledger) return;
     try {
       const t = now();
-      rotate(t);
+      try { rotate(t); } catch (e) { console.warn('[flow-ledger] 归档轮转失败，不影响读取：', e.message); }
       const row = make(t);
       const fd = platform.privateAppendFd(file);
       try { fs.appendFileSync(fd, (needsNewline ? '\n' : '') + JSON.stringify({ t, ...row }) + '\n'); }
@@ -277,7 +313,7 @@ module.exports = function ledger({ DIR, getCfg, price, beat, observe, now = Date
   async function readRows(t, since, visit, eventsOnly = false, includeExam = false) {
     let damaged = false;
     try {
-      rotate(t);
+      try { rotate(t); } catch (e) { console.warn('[flow-ledger] 归档轮转失败，不影响读取：', e.message); }
       const oldest = since && 'ledger-' + ymd(since).slice(0, 7);
       const files = (await fs.promises.readdir(DIR)).filter(f => /^ledger-\d{4}-\d\d\.jsonl$/.test(f) && (!oldest || f >= oldest)).sort().concat('ledger.jsonl');
       for (const f of files) {

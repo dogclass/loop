@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const orphan = require('../flow-orphan.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 const linux = process.platform === 'linux';
 const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
@@ -37,10 +38,10 @@ test('扫副本：工作目录在临时副本里的进程都找出来；副本�
   } finally { for (const p of [inside, outside]) try { process.kill(-p.pid, 'SIGKILL'); } catch { /* 已退出 */ } }
 });
 test('SIGTERM 不理的进程：宽限期过了用 SIGKILL', { skip: !linux }, async () => {
-  const wt = tmp('vpsc-or-');
-  const p = spawn('bash', ['-c', 'trap "" TERM; sleep 300 & wait'], { cwd: wt, detached: true, stdio: 'ignore' }); p.unref();
-  await new Promise((r) => setTimeout(r, 200));
+  const wt = tmp('vpsc-or-'), ready = path.join(wt, 'ready');
+  const p = spawn('bash', ['-c', 'trap "" TERM; sleep 300 & : > "$1"; wait', '_', ready], { cwd: wt, detached: true, stdio: 'ignore' }); p.unref();
   try {
+    await waitFor(() => fs.existsSync(ready) && orphan.findGroups({ wt }).includes(p.pid), { timeout: 5000, step: 10, message: '等待忽略 SIGTERM 的子进程就绪超时' });
     const left = await orphan.stopGroups(orphan.findGroups({ wt }), { grace: 500 });
     assert.deepStrictEqual(left, []);
     assert.strictEqual(orphan.groupAlive(p.pid), false);

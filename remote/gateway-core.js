@@ -50,6 +50,12 @@ function parseConfig(raw) {
       if (plan && p.plan.account !== undefined) {
         if (typeof p.plan.account !== 'string' || !p.plan.account.trim() || p.plan.account.length > 256) throw Error();
         plan.account = require('./gateway-sync.js').accountId(id, p.plan.account);
+        // 可选：控制面只让这些节点参与合账（不写 = 已登记节点都可以，与原来一样）。
+        // 格式不对按空名单处理（谁都不收），本机照常使用套餐。
+        if (p.plan.nodes !== undefined) {
+          plan.nodes = Array.isArray(p.plan.nodes) && p.plan.nodes.every(n => typeof n === 'string' && /^[\w.-]{1,40}$/.test(n))
+            ? p.plan.nodes : [];
+        }
       }
       if (p.maxJobsTotal !== undefined && !(plan?.account && Number.isSafeInteger(p.maxJobsTotal) && p.maxJobsTotal > 0 && p.maxJobsTotal <= 1024)) throw Error();
       ids.add(id);
@@ -255,6 +261,7 @@ function responseBuffer(limit) {
 function sseUsage(usage, kind, plan) {
   const pending = responseBuffer(4 * 1024 * 1024);
   let failure = null, resetAt, seen = false, lines = 0;
+  let reply = false, finalUsage = false, stopped = false;
   function frame(raw) {
     if (failure) return '';
     const lines = raw.split(/\r?\n/);
@@ -268,6 +275,16 @@ function sseUsage(usage, kind, plan) {
       const error = { type: 'gateway_error', message: '上游回复中断' };
       return (kind === 'anthropic' ? 'event: error\ndata: ' + JSON.stringify({ type: 'error', error })
         : 'data: ' + JSON.stringify({ error })) + '\n\n';
+    }
+    const u = event?.message?.usage || event?.usage;
+    if (data === '[DONE]' || event?.type === 'message_stop') stopped = true;
+    else if (data && event?.type !== 'message_start' && event?.type !== 'ping') {
+      // 有的兼容上游先报一次零用量，随后才发正文。旧用量不能替后来的输出结账。
+      if (!u || event.choices?.length || event.delta || event.content) {
+        reply = true;
+        finalUsage = false;
+      }
+      if (finite(u?.completion_tokens ?? u?.output_tokens)) finalUsage = true;
     }
     return raw;
   }
@@ -287,7 +304,14 @@ function sseUsage(usage, kind, plan) {
     }
     return send;
   }
-  return { push, end() {
+  // 仅断流且已交付回复、没等到最终用量时兜底。缓存读写已计入输入，不能重复扣。
+  function estimate(inputBytes, sentBytes, interrupted) {
+    if (!sentBytes || !reply || finalUsage || (stopped && !interrupted)) return false;
+    usage.input = Math.max(usage.input, Math.ceil(inputBytes / 4) - usage.cacheRead - usage.cacheWrite);
+    usage.output = Math.max(usage.output, Math.ceil(sentBytes / 4));
+    return true;
+  }
+  return { push, estimate, end() {
     const rest = pending.take();
     const tail = rest.length ? frame(rest.toString('utf8')) : '';
     return { failure, resetAt, seen, tail };

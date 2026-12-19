@@ -223,6 +223,11 @@ module.exports = function memory({ DIR, HOME, products, rules, lessons, rootCaus
     const repo = repoKey(target);
     return { repo, locks: loadLocks()[repo] || [], verify: savedVerify(repo) };
   }
+  // 本机单跳同时有节点项目号和真实目录，旧登记可能用其中任一写法。
+  function locksFor(targets) {
+    const locks = loadLocks();
+    return [...new Set(targets.flatMap(target => locks[repoKey(target)] || []))];
+  }
   function snapshot(requested, refresh = false) {
     const locks = loadLocks();
     // 导出、预览和确认只读原有数据，不顺带触发打回规则的维护写入。
@@ -335,6 +340,6 @@ module.exports = function memory({ DIR, HOME, products, rules, lessons, rootCaus
     if (cmd) saveVerify(id, cmd);
     return { written: selected.length };
   }
-  return { page, applied, last, act };
+  return { page, applied, last, locksFor, act };
 };
 module.exports.LIMIT = LIMIT;

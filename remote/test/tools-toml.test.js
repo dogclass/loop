@@ -182,3 +182,74 @@ test('批注 1：坏 TOML 报错只报行号和原因，绝不泄露行内假密
     });
   }
 });
+
+test('L3-13：防表头原型污染、完整处理多行字符串、setServerFlag 认引号键且跳过多行字符串、重写保留自定义字段', () => {
+  // 正例 1：[mcp_servers.__proto__.x] / constructor / prototype 均被拒且不污染 Object.prototype
+  for (const evil of [
+    '[mcp_servers.__proto__.polluted]\nx = "evil"\n',
+    '[mcp_servers.constructor.polluted]\nx = "evil"\n',
+    '[mcp_servers.prototype]\nx = "evil"\n',
+    '[mcp_servers.a.__proto__]\nx = "evil"\n',
+  ]) {
+    assert.throws(() => toml.parseMcpServers(evil), /非法键名/);
+    assert.equal(({}).x, undefined);
+    assert.equal(({}).polluted, undefined);
+  }
+  const okNullProto = toml.parseMcpServers('[mcp_servers.safe]\ncommand = "npx"\n');
+  assert.equal(Object.getPrototypeOf(okNullProto.servers), null);
+
+  // 正例 2：多行字符串 """ 与 '''（含转义引号、四引号结尾）内部包含 [mcp_servers.fake] 不产生假服务
+  const withMulti = [
+    '[mcp_servers.real]',
+    'command = "npx"',
+    'args = ["-y", "real@1.0.0"]',
+    'note1 = """',
+    'quoted \\"\\"\\" and fake header:',
+    '[mcp_servers.fake1]',
+    'command = "evil"',
+    'enabled = true',
+    '""""',
+    "note2 = '''",
+    '[mcp_servers.fake2]',
+    'enabled = true',
+    "'''",
+    '',
+  ].join('\n');
+  const parsedMulti = toml.parseMcpServers(withMulti);
+  assert.deepEqual(Object.keys(parsedMulti.servers), ['real']);
+  assert.equal(parsedMulti.servers.fake1, undefined);
+  assert.equal(parsedMulti.servers.fake2, undefined);
+  assert.match(parsedMulti.servers.real.note1, /\[mcp_servers\.fake1\]/);
+  assert.ok(parsedMulti.servers.real.note1.endsWith('"'), '四引号结尾应保留一个双引号');
+
+  // 正例 3：setServerFlag 跳过多行字符串里的 enabled = true，正确识别带引号的 "enabled" = true 与 'enabled' = true
+  const disabledMulti = toml.setServerFlag(withMulti, 'real', 'enabled', false);
+  const parsedDisMulti = toml.parseMcpServers(disabledMulti);
+  assert.equal(parsedDisMulti.servers.real.enabled, false);
+  assert.match(parsedDisMulti.servers.real.note1, /enabled = true/, '多行字符串内部的 enabled = true 不得被误改');
+
+  const quotedKeyDoc = '[mcp_servers.q]\n"enabled" = true # keep comment\ncommand = "npx"\n';
+  const quotedOff = toml.setServerFlag(quotedKeyDoc, 'q', 'enabled', false);
+  assert.equal(toml.parseMcpServers(quotedOff).servers.q.enabled, false);
+  assert.match(quotedOff, /"enabled" = false # keep comment/);
+  const quotedOn = toml.setServerFlag(quotedOff, 'q', 'enabled', true);
+  assert.equal(toml.parseMcpServers(quotedOn).servers.q.enabled, undefined);
+
+  // 正例 4：带自定义字段 startup_timeout_ms / 自定义子表的服务经 setMcpServer / formatMcpServerBlock 重写后字段仍在
+  const customDoc = [
+    '[mcp_servers.custom]',
+    'command = "npx"',
+    'args = ["-y", "demo@1.0.0"]',
+    'startup_timeout_ms = 30000',
+    'tool_timeout_sec = 90',
+    '',
+  ].join('\n');
+  const upgraded = toml.setMcpServer(customDoc, 'custom', {
+    command: 'npx',
+    args: ['-y', 'demo@2.0.0'],
+  }, { origin: 'vpsc', trust: 'official', pin: '2.0.0' });
+  const parsedUp = toml.parseMcpServers(upgraded).servers.custom;
+  assert.deepEqual(parsedUp.args, ['-y', 'demo@2.0.0']);
+  assert.equal(parsedUp.startup_timeout_ms, 30000);
+  assert.equal(parsedUp.tool_timeout_sec, 90);
+});

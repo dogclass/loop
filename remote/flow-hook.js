@@ -4,7 +4,7 @@
 // Claude Code 钩子（UserPromptSubmit）：用户每发一条消息，把「上次以来」工作流的新进展附给 Claude。
 //   - 终端里的 claude 和工作台（CloudCLI）都读各账号的 settings.json，所以两边都生效
 //   - 直接读 ~/.config/vpsc/flow/jobs.json（不走 HTTP，控制台服务没起也不卡）
-//   - 每个 Claude 会话记一个游标（flow/seen/<会话 ID>）；新会话第一条只报在跑和等批准的
+//   - 游标按会话、账号、对话和项目隔离，新会话第一条只报在跑和等批准的
 //   - 没有新进展就什么都不输出，不占 Claude 的上下文
 //   - 这个 Claude 账号额度紧（≥70% 或照速度一小时内用完）时再附一行「你的额度」，数据来自 quota-watch.js 写的 quota-now.json
 // 注册见 ops.js flowLink（和工作流 MCP 一起开关）。
@@ -25,23 +25,34 @@ const QUOTA_NOW = path.join(os.homedir(), '.config', 'vpsc', 'quota-now.json');
 
 // 当前这个 Claude 用的是哪个账号：CLAUDE_CONFIG_DIR=~/.claude-<名字>，没设就是默认账号
 function mySlot() {
-  const d = process.env.CLAUDE_CONFIG_DIR ? path.basename(process.env.CLAUDE_CONFIG_DIR) : '';
-  return d.startsWith('.claude-') ? d.slice(8) : 'default';
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  if (!dir) return 'default';
+  // 与 agent.slotPaths 一致。仅凭末段同名无法判断账号，陌生目录也不回退到默认号。
+  if (!path.isAbsolute(dir) || path.dirname(path.resolve(dir)) !== path.resolve(os.homedir())) return '';
+  const name = path.basename(dir);
+  if (name === '.claude') return 'default';
+  const slot = /^\.claude-([\w-]{1,40})$/.exec(name)?.[1];
+  return slot && !['default', 'test', 'tmp', 'code-ui'].includes(slot) ? slot : '';
 }
-// 新会话第一条：上一位主控 48 小时内留的交接（flow 的 handoff 工具写的）
+// 交接本没有项目和账号归属。只提醒有交接，由用户决定是否主动查看。
 function handoffLine(now) {
-  let notes; try { notes = JSON.parse(fs.readFileSync(path.join(DIR, 'handoff.json'), 'utf8')); } catch { return ''; }
-  const xs = (Array.isArray(notes) ? notes : []).filter((n) => n && n.t > now - 48 * 3600e3).slice(-3);
-  if (!xs.length) return '';
-  const hm = bjt.hhmm;
-  return '【交接】上一位主控留的话（完整的用 flow 的 handoff 工具 action=read 看）：\n' + xs.map((n) => `- ${hm(n.t)}${n.who ? '（' + n.who + '）' : ''} ${String(n.text).slice(0, 600)}`).join('\n');
+  const notes = readJson(path.join(DIR, 'handoff.json'), []);
+  return Array.isArray(notes) && notes.some(n => n?.t > now - 48 * 3600e3) ? '【交接】有近期全局留言，仅在用户要求时查看。' : '';
 }
-function quotaLine(now) {
+function projectPath(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return '';
+  try {
+    const real = fs.realpathSync(cwd);
+    return fs.statSync(real).isDirectory() ? real : '';
+  } catch { return ''; }
+}
+function quotaLine(now, slot) {
+  if (!slot) return '';
   const flags = require('./features.js').enabled();
   if (!flags.accounts || !flags.acctPick || !flags.quotaProbe) return '';
   let q; try { q = JSON.parse(fs.readFileSync(QUOTA_NOW, 'utf8')); } catch { return ''; }
   if (!q || now - q.at > 20 * 60e3) return ''; // 太旧的不报
-  const me = q.claude && q.claude[mySlot()];
+  const me = q.claude && q.claude[slot];
   if (!me || !Array.isArray(me.wins)) return '';
   const hm = bjt.hhmm;
   const tight = me.wins.filter((w) => w.pct >= 70 || (w.eta && w.eta - now <= 60 * 60e3));
@@ -52,7 +63,7 @@ function quotaLine(now) {
 }
 
 // 只读已完整追加的行。轮转后的首行快照带评论时间线，用 seq 补回两次提示之间的状态变化。
-function boardProgress(dir, cursor, since) {
+function boardProgress(dir, cursor, since, project) {
   const file = path.join(dir, 'events.jsonl');
   let fd;
   try { fd = fs.openSync(file, 'r'); } catch (e) { if (e.code === 'ENOENT') return { lines: [], cursor }; throw e; }
@@ -68,22 +79,33 @@ function boardProgress(dir, cursor, since) {
     }
     let seq = cursor?.seq || 0, end = 0;
     const lines = [], first = !cursor && !since, current = new Map(), titles = new Map();
+    // 后续状态事件没有 cwd。游标只留本项目的单号，轮转快照重新确定归属。
+    const ids = new Set(cursor?.ids || []);
+    function scope(id, cwd) {
+      // 建单时已保存真实路径，不能在每次提示时跟随其他目录后来更换的链接。
+      if (cwd === project) ids.add(id);
+      else ids.delete(id);
+    }
+    function add(id, key, text) {
+      const row = { id, text };
+      if (first) current.set(key, row); else lines.push(row);
+    }
     function assignment(id, assignee, finished) {
       const key = id + '/master', line = id + ' 指派给主控：请拆子单或指派执行者';
       if (assignee?.kind === 'master' && !finished) {
-        if (first) current.set(key, line); else lines.push(line);
+        add(id, key, line);
       } else if (first) current.delete(key);
     }
     function wakeLine(id, c) {
       if (c.target !== 'master' || c.source !== 'wake') return;
       const line = id + ' 唤醒：' + summary(c.text).replace(/^唤醒（([^）]+)）/, '$1') + '，请处理';
-      if (first) current.set(id + '/' + c.wakeId, line); else lines.push(line);
+      add(id, id + '/' + c.wakeId, line);
     }
     function entry(id, title, status, c) {
       if (!['review', 'blocked'].includes(status)) { if (first) current.delete(id); return; }
       const reason = c?.type === 'status' ? (c.by === 'person' ? '人工移入' : '主控移入') : summary(c?.text);
       const line = id + ' ' + summary(title) + '：' + (status === 'review' ? '待审' : '卡住') + (reason ? '（' + reason + '）' : '');
-      if (first) current.set(id, line); else lines.push(line);
+      add(id, id, line);
     }
     for (let nl; (nl = buf.indexOf(10, end)) >= 0 && nl < read;) {
       const line = buf.toString('utf8', end, nl); end = nl + 1;
@@ -91,8 +113,11 @@ function boardProgress(dir, cursor, since) {
       try { e = JSON.parse(line); } catch { continue; }
       if (!Number.isSafeInteger(e.seq) || e.seq <= seq) continue;
       if (e.type === 'snapshot') {
+        ids.clear();
         const missed = [];
         for (const t of Object.values(e.data?.state?.tickets || {})) {
+          scope(t.id, t.cwd);
+          if (!ids.has(t.id)) continue;
           titles.set(t.id, t.title);
           if (first || t.assignedSeq > seq && (cursor || t.assignedAt >= since))
             assignment(t.id, t.assignee, ['done', 'cancelled'].includes(t.status));
@@ -107,6 +132,9 @@ function boardProgress(dir, cursor, since) {
           wakeLine(c.id, c);
         }
       } else {
+        if (e.changes && Object.hasOwn(e.changes, 'cwd')) scope(e.id, e.changes.cwd);
+        else if (e.fields) scope(e.id, e.fields.cwd);
+        if (!ids.has(e.id)) { seq = e.seq; continue; }
         const title = e.fields?.title || e.changes?.title;
         if (!cursor && title) titles.set(e.id, title);
         const status = e.changes?.status;
@@ -119,7 +147,8 @@ function boardProgress(dir, cursor, since) {
       }
       seq = e.seq;
     }
-    return { lines: first ? [...current.values()] : lines, cursor: { ino, offset: start + end, seq } };
+    const visible = (first ? [...current.values()] : lines).filter(row => ids.has(row.id)).map(row => row.text);
+    return { lines: visible, cursor: { ino, offset: start + end, seq, ids: [...ids] } };
   } finally { fs.closeSync(fd); }
 }
 
@@ -139,18 +168,23 @@ function advanceCursor(cur, saved, now, next) {
 function main(input) {
   let ev = {};
   try { ev = JSON.parse(input); } catch { return; }
-  const sid = String(ev.session_id || '').replace(/[^\w-]/g, '').slice(0, 80);
-  let jobs;
-  try { jobs = JSON.parse(fs.readFileSync(path.join(DIR, 'jobs.json'), 'utf8')); } catch { jobs = []; }
+  const project = projectPath(ev?.cwd);
+  // 账号是启动主控时记录的，切换 CLAUDE_CONFIG_DIR 后不能沿用旧对话的正文权限。
+  const slot = mySlot();
+  const session = typeof ev?.session_id === 'string' && ev.session_id.trim();
+  const chat = slot && session && process.env.VPSC_FLOW_CHAT_SLOT === slot ? process.env.VPSC_FLOW_CHAT || '' : '';
+  const sid = project && slot && session && require('crypto').createHash('sha256')
+    .update(JSON.stringify([ev.session_id, slot, chat, project])).digest('hex');
+  const jobs = project ? readJson(path.join(DIR, 'jobs.json'), []) : [];
   const now = Date.now();
   const out = (text) => process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } }));
   const cur = sid ? path.join(SEEN, sid) : '';
   const saved = cur ? readJson(cur, 0) : 0;
   const since = (typeof saved === 'number' ? saved : saved?.at) || 0;
   let board = { lines: [], cursor: saved?.board };
-  try { board = boardProgress(path.join(DIR, '..', 'board'), board.cursor, since); }
+  try { if (sid) board = boardProgress(path.join(DIR, '..', 'board'), board.cursor, since, project); }
   catch { /* 看板暂不可读：保留其游标，已有任务和额度提示照常发 */ }
-  const extra = [quotaLine(now), since ? '' : handoffLine(now), ...board.lines].filter(Boolean);
+  const extra = [quotaLine(now, slot), sid && !since ? handoffLine(now) : '', ...board.lines].filter(Boolean);
   if (cur) {
     try {
       fs.mkdirSync(SEEN, { recursive: true, mode: 0o700 });
@@ -162,23 +196,27 @@ function main(input) {
     return;
   }
   const upd = (j) => j.upd || j.endedAt || j.createdAt || 0;
-  const recent = jobs.filter((j) => upd(j) > now - 7 * 86400e3 && !j.reviewOf); // 自动预审单不单列，结论挂在原单那行
+  // account 是执行者账号，不能当主控身份。对话派的单只回到该对话，节点目录不与本机同名目录混用。
+  const recent = jobs.filter(j => j && typeof j.id === 'string' && /^[\w-]+$/.test(j.id) && upd(j) > now - 7 * 86400e3 && !j.reviewOf &&
+    (!j.node || j.node === 'vps') && (!j.chat || j.chat === chat && (!j.chatSlot || j.chatSlot === slot)) && j.cwd === project);
   const pick = since
     ? recent.filter((j) => upd(j) > since)
     : recent.filter((j) => LIVE.has(j.status) || j.status === 'awaiting');
   if (cur && Math.random() < 0.05) prune();
   if (!pick.length) { if (extra.length) out(extra.join('\n')); return; }
-  const last = (j) => ((j.log || '').trim().split('\n').pop() || '').replace(/^\[[\d:]+\] /, '').slice(0, 120);
+  const last = j => summary((String(j.log || '').trim().split('\n').pop() || '').replace(/^\[[\d:]+\] /, '')).slice(0, 120);
   const L = pick.slice(-12).map((j) => {
+    const status = ST[j.status] || '状态有变化';
+    if (!j.chat || !j.chatSlot) return `- ${j.id}：${status}`;
     const live = LIVE.has(j.status);
     const files = (j.files || []).length;
-    return `- ${j.id} ${j.executor}「${j.title}」${FROM[j.from] ? '（' + FROM[j.from] + '）' : ''}：${ST[j.status] || j.status}${j.idle && j.status === 'queued' ? '（闲时单，等闲时再跑）' : ''}`
+    return `- ${j.id} ${j.executor}「${summary(j.title)}」${FROM[j.from] ? '（' + FROM[j.from] + '）' : ''}：${status}${j.idle && j.status === 'queued' ? '（闲时单，等闲时再跑）' : ''}`
       + (live ? `；最近：${last(j)}` : '')
-      + (j.status === 'awaiting' && j.risk && j.risk.length ? `；原因：${j.risk[0]}` : '')
+      + (j.status === 'awaiting' && j.risk && j.risk.length ? `；原因：${summary(j.risk[0])}` : '')
       + (files && !live ? `；改了 ${files} 个文件` : '')
       + (j.verifyResult && j.verifyResult.code !== 0 && !live ? '；验收没过' : '')
-      + (j.review ? (j.review.verdict ? `；预审${j.review.verdict === '通过' ? '通过' : '：' + j.review.verdict}` : j.review.dropped ? '；预审已取消' : '；预审中') : '')
-      + (j.error && (['failed', 'conflict'].includes(j.status) || j.status === 'cancelled' && j.waitFor?.length) ? `；${String(j.error).slice(0, 120)}` : '');
+      + (j.review ? (j.review.verdict ? `；预审${j.review.verdict === '通过' ? '通过' : '：' + summary(j.review.verdict)}` : j.review.dropped ? '；预审已取消' : '；预审中') : '')
+      + (j.error && (['failed', 'conflict'].includes(j.status) || j.status === 'cancelled' && j.waitFor?.length) ? `；${summary(j.error).slice(0, 120)}` : '');
   });
   const nLive = recent.filter((j) => LIVE.has(j.status)).length;
   const nWait = recent.filter((j) => j.status === 'awaiting').length;

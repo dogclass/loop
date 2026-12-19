@@ -2,6 +2,7 @@
 const path = require('node:path');
 const { canonical } = require('./platform/paths.js');
 const { TOOLS } = require('./flow-mcp.js');
+const { isPrivatePath } = require('./actions.js');
 const { redactStyle } = require('./flow-private-output.js');
 const names = new Set(TOOLS.map(tool => tool.name));
 // 反重力调工作流 MCP 工具的权限请求有两种写法：旧版 kind=other、标题「Run mcp_flow_<名>」；
@@ -48,9 +49,11 @@ function decide(call, { roots, denied, resolve = canonical }) {
       if (process.platform === 'win32' && (!/^[a-z]:[\\/]/i.test(file) || file.slice(2).includes(':') || file.split(/[\\/]/).some(p => /[. ]$/.test(p)))) return result(false, 1);
       const real = resolve(file);
       const root = roots.filter(Boolean).map(d => resolve(d)).find(dir => contains(dir, real));
+      const relFromRoot = root ? path.relative(root, real).split(path.sep).join('/') : '';
       const location = root ? redactStyle(path.relative(root, real) || '.').replace(/[\r\n]/g, ' ') : '项目外';
       if ([file, real].some(p => p.split(/[\\/]/).some(part => part.toLowerCase() === '.git')) ||
-          denied.filter(Boolean).some(dir => contains(dir, file) || contains(resolve(dir), real))) return result(false, 2, location);
+          denied.filter(Boolean).some(dir => contains(dir, file) || contains(resolve(dir), real)) ||
+          (relFromRoot && (isPrivatePath(relFromRoot) || isPrivatePath(path.basename(file))))) return result(false, 2, location);
       if (!root) return result(false, 1);
       relative.push(location);
     }

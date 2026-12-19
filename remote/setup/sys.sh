@@ -172,8 +172,12 @@ desktop)
   say "Chrome"
   if command -v google-chrome >/dev/null; then google-chrome --version
   elif [ "$(dpkg --print-architecture)" = amd64 ]; then
-    curl -fsSL --retry 3 -o /tmp/vpsc-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-    "${APT[@]}" install /tmp/vpsc-chrome.deb; rm -f /tmp/vpsc-chrome.deb
+    (
+      T=$(mktemp -d)
+      trap 'rm -rf -- "$T"' EXIT
+      curl -fsSL --retry 3 -o "$T/vpsc-chrome.deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+      "${APT[@]}" install "$T/vpsc-chrome.deb"
+    )
     google-chrome --version
   else
     echo "!! Chrome 没有 $(dpkg --print-architecture) 版，远程桌面里的浏览器要自己装 chromium，并把 desktop.sh 里的 google-chrome 改掉"
@@ -190,16 +194,21 @@ desktop)
     esac
     SK_DEB="selkies-$SK_VER-$SK_OS-$(dpkg --print-architecture).deb"
     if [ -z "$SK_OS" ]; then echo "!! Selkies 没有 $PRETTY_NAME 的安装包：远程桌面用兼容模式（noVNC）"
-    elif curl -fsSL --retry 3 -o "/tmp/$SK_DEB" "https://github.com/selkies-project/selkies/releases/download/$SK_VER/$SK_DEB"; then
-      case "$SK_DEB" in
-        selkies-2.2.1-ubuntu24.04-amd64.deb) WANT=4bc87969acf45951fbf6148b9d7e23717df58411e5a47d361b99b78842caaa8c ;;
-        *) WANT=$(curl -fsSL "https://api.github.com/repos/selkies-project/selkies/releases/tags/$SK_VER" | tr ',' '\n' | grep -A30 "\"name\": *\"$SK_DEB\"" | grep -m1 -o 'sha256:[0-9a-f]\{64\}' | cut -d: -f2 || true) ;;
-      esac
-      if [ -n "$WANT" ] && [ "$(sha256sum "/tmp/$SK_DEB" | cut -d' ' -f1)" = "$WANT" ]; then
-        "${APT[@]}" install "/tmp/$SK_DEB" || echo "!! Selkies 没装上：远程桌面用兼容模式"
-      else echo "!! Selkies 安装包校验不通过，没有安装"; fi
-      rm -f "/tmp/$SK_DEB"
-    else echo "!! Selkies 下载失败：远程桌面用兼容模式"; fi
+    else
+      (
+        T=$(mktemp -d)
+        trap 'rm -rf -- "$T"' EXIT
+        if curl -fsSL --retry 3 -o "$T/$SK_DEB" "https://github.com/selkies-project/selkies/releases/download/$SK_VER/$SK_DEB"; then
+          case "$SK_DEB" in
+            selkies-2.2.1-ubuntu24.04-amd64.deb) WANT=4bc87969acf45951fbf6148b9d7e23717df58411e5a47d361b99b78842caaa8c ;;
+            *) WANT=$(curl -fsSL "https://api.github.com/repos/selkies-project/selkies/releases/tags/$SK_VER" | tr ',' '\n' | grep -A30 "\"name\": *\"$SK_DEB\"" | grep -m1 -o 'sha256:[0-9a-f]\{64\}' | cut -d: -f2 || true) ;;
+          esac
+          if [ -n "$WANT" ] && [ "$(sha256sum "$T/$SK_DEB" | cut -d' ' -f1)" = "$WANT" ]; then
+            "${APT[@]}" install "$T/$SK_DEB" || echo "!! Selkies 没装上：远程桌面用兼容模式"
+          else echo "!! Selkies 安装包校验不通过，没有安装"; fi
+        else echo "!! Selkies 下载失败：远程桌面用兼容模式"; fi
+      )
+    fi
   fi
   if ufw status 2>/dev/null | grep -q 'Status: active' && ! ufw status | grep -qE '^60996/udp'; then
     ufw allow 60996/udp comment 'vps-console desktop video' >/dev/null && echo "防火墙已放行 UDP 60996（远程桌面视频）"

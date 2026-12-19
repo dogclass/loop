@@ -14,6 +14,7 @@ const { spawn } = require('node:child_process');
 const { capsOf, executorIds } = require('./executor-caps.js');
 const proto = require('./node-proto.js');
 const toml = require('./tools-toml.js');
+const { editConfig } = require('./file-update.js');
 const { writeText, writeJson } = require('./jsonfile.js');
 const bjt = require('./time.js');
 const platform = require('./platform/index.js');
@@ -28,8 +29,8 @@ const SKILL_DIR_RE = NAME_RE;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const NPM_PKG_RE = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}$/;
 const PYPI_PKG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
-// 完整三段版本号（拒绝 1.2、>=1.0、^1.0.0、latest 等）
-const EXACT_VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+// 完整三段版本号（拒绝 1.2、>=1.0、^1.0.0、latest 等；兼容 v 前缀和 +build）
+const EXACT_VERSION_RE = /^[vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const FLOATING_TAGS = new Set(['latest', 'next', 'canary', 'beta', 'alpha', 'nightly', 'main', 'master', 'dev', 'develop', 'head', 'edge', 'trunk']);
 
@@ -86,6 +87,33 @@ function redactStyleToStars(text) {
   return redactStyle(s).replace(/\[已打码\]/g, '***');
 }
 
+const URL_SECRET_PARAM_RE = /(?:key|token|secret|pass(?:word|wd)?|pwd|auth|credential|sig|signature|jwt|bearer|pat)/i;
+
+function extractUrlSecrets(rawUrl) {
+  const out = [];
+  const s = String(rawUrl || '').trim();
+  if (!s) return out;
+  try {
+    const u = new URL(s);
+    if (u.username) {
+      try { out.push(decodeURIComponent(u.username)); } catch { /* 保留原文 */ }
+      out.push(u.username);
+    }
+    if (u.password) {
+      try { out.push(decodeURIComponent(u.password)); } catch { /* 保留原文 */ }
+      out.push(u.password);
+    }
+    for (const [k, v] of u.searchParams.entries()) {
+      if (v && URL_SECRET_PARAM_RE.test(k)) {
+        out.push(v);
+        const enc = encodeURIComponent(v);
+        if (enc !== v) out.push(enc);
+      }
+    }
+  } catch { /* 非法 URL 时由 maskEmbeddedUrls 兜底 */ }
+  return [...new Set(out.filter(v => typeof v === 'string' && v.length > 0))];
+}
+
 function scrubSecrets(text, secretValues = []) {
   let out = String(text ?? '');
   for (const val of secretValues) {
@@ -94,7 +122,7 @@ function scrubSecrets(text, secretValues = []) {
     const escaped = JSON.stringify(val).slice(1, -1);
     if (escaped && escaped !== val) out = out.split(escaped).join('***');
   }
-  return redactStyleToStars(out);
+  return redactStyleToStars(maskEmbeddedUrls(out));
 }
 
 function maskEmbeddedUrls(text) {
@@ -194,6 +222,26 @@ function isValidNpmPackageName(name) {
 function isValidPypiPackageName(name) {
   const s = String(name || '');
   return PYPI_PKG_RE.test(s) && !s.includes('..');
+}
+
+function normalizePypiName(name) {
+  return String(name || '').trim().toLowerCase().replace(/[-_.]+/g, '-');
+}
+
+function normalizePinnedVersion(v) {
+  const s = String(v || '').trim();
+  return /^v(?=\d)/i.test(s) ? s.slice(1) : s;
+}
+
+function semverComparePin(v) {
+  const norm = normalizePinnedVersion(v);
+  const plus = norm.indexOf('+');
+  return plus >= 0 ? norm.slice(0, plus) : norm;
+}
+
+function samePinnedVersion(a, b) {
+  const sa = semverComparePin(a), sb = semverComparePin(b);
+  return Boolean(sa && sb && sa === sb);
 }
 
 function isExactVersion(v) {
@@ -367,7 +415,7 @@ function parsePinnedInstallSpec(spec) {
       packageName: pkg,
       command,
       args,
-      pin: ver,
+      pin: normalizePinnedVersion(ver),
       canonicalKey: `mcp:stdio:npx:${pkg.toLowerCase()}`,
     };
   }
@@ -402,11 +450,11 @@ function parsePinnedInstallSpec(spec) {
       name,
       transport: 'stdio',
       runner: 'uvx',
-      packageName: pkg,
+      packageName: normalizePypiName(pkg),
       command,
       args,
-      pin: ver,
-      canonicalKey: `mcp:stdio:uvx:${pkg.toLowerCase()}`,
+      pin: normalizePinnedVersion(ver),
+      canonicalKey: `mcp:stdio:uvx:${normalizePypiName(pkg)}`,
     };
   }
 
@@ -446,6 +494,16 @@ function skillFileBuffer(f) {
   if (Buffer.isBuffer(f.buffer)) return f.buffer;
   if (typeof f.contentBase64 === 'string') return Buffer.from(f.contentBase64, 'base64');
   return Buffer.from(String(f.content ?? ''), 'utf8');
+}
+
+// 用与实际落盘相同的解码规则重建 Git blob 标识。路径保留原始大小写与分隔符。
+function skillManifest(files) {
+  validateSkillFilesList(files);
+  return files.map(f => {
+    const bytes = skillFileBuffer(f);
+    const blob = crypto.createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
+    return [f.path, blob];
+  });
 }
 
 // 节点端和控制面共用的 apply payload 独立校验
@@ -585,17 +643,17 @@ function parsePackageSpec(spec) {
   const s = String(spec || '').trim();
   if (!s) return { pkg: '', pin: '' };
   const pyMatch = /^([A-Za-z0-9_.-]+)(?:==|===|>=|<=|~=|!=)(.+)$/.exec(s);
-  if (pyMatch) return { pkg: pyMatch[1], pin: pyMatch[2].trim() };
+  if (pyMatch) return { pkg: pyMatch[1], pin: normalizePinnedVersion(pyMatch[2]) };
   if (s.startsWith('@')) {
     const slash = s.indexOf('/');
     if (slash > 0) {
       const at = s.indexOf('@', slash + 1);
-      if (at > slash) return { pkg: s.slice(0, at), pin: s.slice(at + 1).trim() };
+      if (at > slash) return { pkg: s.slice(0, at), pin: normalizePinnedVersion(s.slice(at + 1)) };
     }
     return { pkg: s, pin: '' };
   }
   const at = s.indexOf('@');
-  if (at > 0) return { pkg: s.slice(0, at), pin: s.slice(at + 1).trim() };
+  if (at > 0) return { pkg: s.slice(0, at), pin: normalizePinnedVersion(s.slice(at + 1)) };
   return { pkg: s, pin: '' };
 }
 
@@ -636,7 +694,7 @@ function canonicalMcpIdentity({ transport, command, args, url, name }) {
       break;
     }
     const { pkg, pin } = parsePackageSpec(spec);
-    if (pkg) return { key: `mcp:stdio:uvx:${pkg.toLowerCase()}`, pin };
+    if (pkg) return { key: `mcp:stdio:uvx:${normalizePypiName(pkg)}`, pin };
   }
 
   if (bin === 'docker') {
@@ -905,20 +963,14 @@ function patchJsonKeyPath(raw, style, keyPath, nextObj) {
       return insertMemberIntoObject(raw, node, seg, nested, style);
     }
     if (i === keyPath.length - 1) {
+      if (nextObj && typeof nextObj === 'object' && !Array.isArray(nextObj) && member.value.type !== 'object')
+        throw fault(400, UNREADABLE_MSG);
       const baseIndent = lineIndentAt(raw, member.keyStart);
       const replacement = indentFragment(nextObj, style, baseIndent);
       return raw.slice(0, member.value.start) + replacement + raw.slice(member.value.end);
     }
-    if (member.value.type !== 'object') {
-      // 中间节点不是对象，原地替换该键
-      let nested = nextObj;
-      for (let j = keyPath.length - 1; j > i; j--) {
-        nested = { [keyPath[j]]: nested };
-      }
-      const baseIndent = lineIndentAt(raw, member.keyStart);
-      const replacement = indentFragment(nested, style, baseIndent);
-      return raw.slice(0, member.value.start) + replacement + raw.slice(member.value.end);
-    }
+    // 正在被编辑或格式未知的 projects、mcpServers 等段落不能当作空对象整段覆盖。
+    if (member.value.type !== 'object') throw fault(400, UNREADABLE_MSG);
     node = member.value;
   }
   return raw;
@@ -927,6 +979,7 @@ function patchJsonKeyPath(raw, style, keyPath, nextObj) {
 function readJsonStrict(file) {
   if (!fs.existsSync(file)) return { exists: false, raw: '', doc: {}, style: { indent: '  ', eol: '\n', trailingNewline: true } };
   const raw = fs.readFileSync(file, 'utf8');
+  // 反重力首次运行会先建一个 0 字节的 mcp_config.json；空文件里没有可丢的配置，按空对象处理。
   if (!raw.trim()) return { exists: true, raw, doc: {}, style: { indent: '  ', eol: '\n', trailingNewline: raw.endsWith('\n') } };
   let doc;
   try {
@@ -1450,7 +1503,7 @@ function backupFile(file) {
   const base = path.basename(file);
   const prefix = base + '.vpsc-bak-';
   const stamp = `${bjt.stamp(Date.now())}-${String(++backupSeq).padStart(4, '0')}`;
-  const bak = path.join(dir, prefix + stamp);
+  const bak = path.join(dir, prefix + stamp + '-' + process.pid);
   if (!writeText(bak, raw)) throw fault(500, '备份配置文件失败');
   try {
     const all = fs.readdirSync(dir)
@@ -1530,34 +1583,49 @@ function readRawServerEntry(home, tool, slot, serverName, projectPath, hostPlatf
   return parsed.doc[t.serversKey]?.[serverName] || null;
 }
 
+// 用桥接页同一把锁保护读取、局部替换和核验。保留文件的缩进、换行和非目标段落。
+function editToolConfig(file, edit) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  return editConfig(file, publish => {
+    function write(text) {
+      if (text === undefined) return publish(null); // 没有旧文件，核验失败时撤销首次创建
+      publish(tmp => {
+        if (!writeText(tmp, text)) throw fault(500, '写配置失败');
+      });
+    }
+    return edit(write);
+  });
+}
+
 // 恢复只从本机备份取原段，保留用户在停用后对其他段落的编辑。
-function restoreRaw(home,r,hostPlatform) {
-  const {tool,slot,name,project,backup}=r, t=capsOf(tool).tools;
-  if (readRawServerEntry(home,tool,slot,name,project,hostPlatform)) throw fault(409,'目标已有同名配置');
-  const file=configFilePath(home,tool,slot,true);
-  let text;
-  if (t.format==='toml') {
-    const {meta,...entry}=backup;
-    text=toml.setMcpServer(readTomlStrict(file,t.serversKey).raw,name,entry,meta,t.serversKey);
-  } else {
-    const cur=readJsonStrict(file);
-    const keys=project?[t.projectScope.projectsKey,resolveProjectKey(cur.doc[t.projectScope.projectsKey] || {},project,hostPlatform),t.projectScope.serversKey]:[t.serversKey];
-    const servers=keys.reduce((v,k)=>v?.[k],cur.doc);
-    text=patchJsonKeyPath(cur.raw,cur.style,keys,{...servers,[name]:backup});
-    JSON.parse(text);
-  }
-  const old=backupFile(file);
-  if (!writeText(file,text)) throw fault(500,'恢复配置失败');
-  try { verifyWrittenEntry(readRawServerEntry(home,tool,slot,name,project,hostPlatform),backup); }
-  catch (e) { if (old) writeText(file,old.raw); throw e; }
+function restoreRaw(home, r, hostPlatform) {
+  const { tool, slot, name, project, backup } = r, t = capsOf(tool).tools;
+  const file = configFilePath(home, tool, slot, true);
+  return editToolConfig(file, write => {
+    if (readRawServerEntry(home, tool, slot, name, project, hostPlatform)) throw fault(409, '目标已有同名配置');
+    let text;
+    if (t.format === 'toml') {
+      const { meta, ...entry } = backup;
+      text = toml.setMcpServer(readTomlStrict(file, t.serversKey).raw, name, entry, meta, t.serversKey);
+    } else {
+      const cur = readJsonStrict(file), keys = serversKeyPath(t, cur.doc, project, hostPlatform);
+      const servers = keys.reduce((v, k) => v?.[k], cur.doc);
+      text = patchJsonKeyPath(cur.raw, cur.style, keys, { ...servers, [name]: backup });
+      JSON.parse(text);
+    }
+    writeChecked(file, write, text, () => verifyWrittenEntry(readRawServerEntry(home, tool, slot, name, project, hostPlatform), backup));
+  });
 }
 
 // ---------------------------------------------------------------- 单条开关的配置写入（tools-switch.js 调）
-// 都是局部改写 + 先备份 + 写后核对，核对不过就写回原文
-function writeChecked(file, text, verify) {
+function writeChecked(file, write, text, verify) {
   const old = backupFile(file);
-  if (!writeText(file, text)) throw fault(500, '写配置失败');
-  try { verify(); } catch (e) { if (old) writeText(file, old.raw); throw fault(500, e.message || '写后核对失败'); }
+  write(text);
+  try { verify(); }
+  catch (e) {
+    write(old?.raw);
+    throw fault(500, e.message || '写后核对失败');
+  }
 }
 
 function serversKeyPath(t, doc, project, hostPlatform) {
@@ -1570,43 +1638,62 @@ function serversKeyPath(t, doc, project, hostPlatform) {
 function takeRawEntry(home, tool, slot, name, project, hostPlatform = process.platform) {
   const t = capsOf(tool).tools;
   const file = configFilePath(home, tool, slot, true);
-  let text;
-  if (t.format === 'toml') {
-    text = toml.deleteMcpServer(readTomlStrict(file, t.serversKey).raw, name, t.serversKey);
-  } else {
-    const cur = readJsonStrict(file);
-    const keys = serversKeyPath(t, cur.doc, project, hostPlatform);
-    const servers = keys.reduce((v, k) => v?.[k], cur.doc);
-    if (!servers || typeof servers !== 'object' || !Object.hasOwn(servers, name)) throw fault(404, '配置里没有这一条');
-    const next = { ...servers };
-    delete next[name];
-    text = patchJsonKeyPath(cur.raw, cur.style, keys, next);
-    JSON.parse(text);
-  }
-  writeChecked(file, text, () => {
-    if (readRawServerEntry(home, tool, slot, name, project, hostPlatform)) throw new Error('摘除后配置里还有这一条');
+  return editToolConfig(file, write => {
+    let text;
+    if (t.format === 'toml') {
+      text = toml.deleteMcpServer(readTomlStrict(file, t.serversKey).raw, name, t.serversKey);
+    } else {
+      const cur = readJsonStrict(file);
+      const keys = serversKeyPath(t, cur.doc, project, hostPlatform);
+      const servers = keys.reduce((v, k) => v?.[k], cur.doc);
+      if (!servers || typeof servers !== 'object' || !Object.hasOwn(servers, name)) throw fault(404, '配置里没有这一条');
+      const next = { ...servers };
+      delete next[name];
+      text = patchJsonKeyPath(cur.raw, cur.style, keys, next);
+      JSON.parse(text);
+    }
+    writeChecked(file, write, text, () => {
+      if (readRawServerEntry(home, tool, slot, name, project, hostPlatform)) throw new Error('摘除后配置里还有这一条');
+    });
   });
 }
 
-// 原生开关（Codex enabled = false / 反重力 disabled: true），只动这一个字段
-function setServerEnabled(home, tool, slot, name, enabled, hostPlatform = process.platform) {
+function fileContentHash(file) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(file, 'utf8')).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+// 原生开关（Codex enabled = false / 反重力 disabled: true），只动这一个字段；支持按读取时 contentHash 乐观并发核对
+function setServerEnabled(home, tool, slot, name, enabled, hostPlatform = process.platform, opts = {}) {
   const t = capsOf(tool).tools, off = t?.nativeOff;
   if (!off) throw fault(400, '这家没有原生开关');
-  const before = readRawServerEntry(home, tool, slot, name, undefined, hostPlatform);
-  if (!before) throw fault(404, '配置里没有这一条');
   const file = configFilePath(home, tool, slot, true);
-  let text;
-  if (t.format === 'toml') {
-    text = toml.setServerFlag(readTomlStrict(file, t.serversKey).raw, name, off.key, enabled, t.serversKey);
-  } else {
-    const cur = readJsonStrict(file);
-    text = patchJsonKeyPath(cur.raw, cur.style, [t.serversKey, name], { ...cur.doc[t.serversKey][name], [off.key]: enabled ? !off.value : off.value });
-    JSON.parse(text);
-  }
-  writeChecked(file, text, () => {
-    const after = readRawServerEntry(home, tool, slot, name, undefined, hostPlatform);
-    verifyWrittenEntry(after, before);
-    if ((after[off.key] === off.value) === enabled) throw new Error('写入后开关状态不符');
+  return editToolConfig(file, write => {
+    const rawFile = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    if (opts && opts.contentHash !== undefined) {
+      const actualHash = crypto.createHash('sha256').update(rawFile).digest('hex');
+      if (actualHash !== opts.contentHash) {
+        throw fault(409, '配置文件已被修改，请刷新后重试');
+      }
+    }
+    const before = readRawServerEntry(home, tool, slot, name, undefined, hostPlatform);
+    if (!before) throw fault(404, '配置里没有这一条');
+    let text;
+    if (t.format === 'toml') {
+      text = toml.setServerFlag(readTomlStrict(file, t.serversKey).raw, name, off.key, enabled, t.serversKey);
+    } else {
+      const cur = readJsonStrict(file);
+      text = patchJsonKeyPath(cur.raw, cur.style, [t.serversKey, name], { ...cur.doc[t.serversKey][name], [off.key]: enabled ? !off.value : off.value });
+      JSON.parse(text);
+    }
+    writeChecked(file, write, text, () => {
+      const after = readRawServerEntry(home, tool, slot, name, undefined, hostPlatform);
+      verifyWrittenEntry(after, before);
+      if ((after[off.key] === off.value) === enabled) throw new Error('写入后开关状态不符');
+    });
   });
 }
 
@@ -1615,21 +1702,23 @@ function setRepoMcpEnabled(home, tool, slot, project, name, enabled, hostPlatfor
   const t = capsOf(tool).tools, ps = t?.projectScope;
   if (ps?.kind !== 'json-projects' || !ps.repoFile) throw fault(400, '这家没有仓库级 MCP');
   const file = configFilePath(home, tool, slot, true);
-  let cur = readJsonStrict(file);
-  const projects = cur.doc[ps.projectsKey];
-  const pk = resolveProjectKey(projects, project, hostPlatform);
-  if (!projects?.[pk] || typeof projects[pk] !== 'object') throw fault(409, '这个项目还没在 Claude Code 里打开过：先在项目里开一次 Claude Code 再来开关');
-  const list = (k) => (Array.isArray(projects[pk][k]) ? projects[pk][k].filter(x => typeof x === 'string' && x !== name) : []);
-  const dis = list('disabledMcpjsonServers'), en = list('enabledMcpjsonServers');
-  let text = patchJsonKeyPath(cur.raw, cur.style, [ps.projectsKey, pk, 'disabledMcpjsonServers'], enabled ? dis : [...dis, name]);
-  if (enabled || Array.isArray(projects[pk].enabledMcpjsonServers)) {
-    text = patchJsonKeyPath(text, cur.style, [ps.projectsKey, pk, 'enabledMcpjsonServers'], enabled ? [...en, name] : en);
-  }
-  JSON.parse(text);
-  writeChecked(file, text, () => {
-    cur = readJsonStrict(file);
-    const p = cur.doc[ps.projectsKey]?.[pk];
-    if ((Array.isArray(p?.disabledMcpjsonServers) && p.disabledMcpjsonServers.includes(name)) === enabled) throw new Error('写入后开关状态不符');
+  return editToolConfig(file, write => {
+    let cur = readJsonStrict(file);
+    const projects = cur.doc[ps.projectsKey];
+    const pk = resolveProjectKey(projects, project, hostPlatform);
+    if (!projects?.[pk] || typeof projects[pk] !== 'object') throw fault(409, '这个项目还没在 Claude Code 里打开过：先在项目里开一次 Claude Code 再来开关');
+    const list = (k) => (Array.isArray(projects[pk][k]) ? projects[pk][k].filter(x => typeof x === 'string' && x !== name) : []);
+    const dis = list('disabledMcpjsonServers'), en = list('enabledMcpjsonServers');
+    let text = patchJsonKeyPath(cur.raw, cur.style, [ps.projectsKey, pk, 'disabledMcpjsonServers'], enabled ? dis : [...dis, name]);
+    if (enabled || Array.isArray(projects[pk].enabledMcpjsonServers)) {
+      text = patchJsonKeyPath(text, cur.style, [ps.projectsKey, pk, 'enabledMcpjsonServers'], enabled ? [...en, name] : en);
+    }
+    JSON.parse(text);
+    writeChecked(file, write, text, () => {
+      cur = readJsonStrict(file);
+      const p = cur.doc[ps.projectsKey]?.[pk];
+      if ((Array.isArray(p?.disabledMcpjsonServers) && p.disabledMcpjsonServers.includes(name)) === enabled) throw new Error('写入后开关状态不符');
+    });
   });
 }
 
@@ -1637,14 +1726,16 @@ function setRepoMcpEnabled(home, tool, slot, project, name, enabled, hostPlatfor
 function setPluginEnabled(home, tool, slot, id, enabled, hostPlatform = process.platform) {
   const file = pluginSettingsPath(home, tool, slot, hostPlatform);
   if (!file) throw fault(400, '这家没有插件');
-  const key = capsOf(tool).tools.plugins.key;
-  const cur = readJsonStrict(file);
-  const map = cur.doc[key];
-  if (!map || typeof map !== 'object' || Array.isArray(map) || typeof map[id] !== 'boolean') throw fault(404, '没装这个插件');
-  const text = patchJsonKeyPath(cur.raw, cur.style, [key, id], enabled);
-  JSON.parse(text);
-  writeChecked(file, text, () => {
-    if (readJsonStrict(file).doc[key]?.[id] !== enabled) throw new Error('写入后开关状态不符');
+  return editToolConfig(file, write => {
+    const key = capsOf(tool).tools.plugins.key;
+    const cur = readJsonStrict(file);
+    const map = cur.doc[key];
+    if (!map || typeof map !== 'object' || Array.isArray(map) || typeof map[id] !== 'boolean') throw fault(404, '没装这个插件');
+    const text = patchJsonKeyPath(cur.raw, cur.style, [key, id], enabled);
+    JSON.parse(text);
+    writeChecked(file, write, text, () => {
+      if (readJsonStrict(file).doc[key]?.[id] !== enabled) throw new Error('写入后开关状态不符');
+    });
   });
 }
 
@@ -1695,7 +1786,7 @@ function verifyWrittenEntry(afterRaw, expectedEntry) {
   }
 }
 
-function writeToolSingleSlot(tool, { home = os.homedir(), slot = 'default', action = 'install', name, spec, project, env, meta, overwrite = false, hostPlatform = process.platform, verifyHook }) {
+function writeToolSingleSlot(tool, write, { home = os.homedir(), slot = 'default', action = 'install', name, spec, project, env, meta, overwrite = false, hostPlatform = process.platform, verifyHook }) {
   const t = capsOf(tool).tools;
   if (!t) throw fault(400, '不支持这个执行者：' + tool);
   const serverName = String(name || spec?.name || '').trim();
@@ -1828,14 +1919,9 @@ function writeToolSingleSlot(tool, { home = os.homedir(), slot = 'default', acti
     }
   }
 
-  // 4. 写前备份
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  // 4–5. 写前备份，原子写入
   const backup = backupFile(file);
-
-  // 5. 原子写入
-  if (!writeText(file, nextText)) {
-    throw fault(500, '写入配置文件失败');
-  }
+  write(nextText);
 
   // 6. 写后整条核对，不对则用备份还原并报错
   try {
@@ -1872,10 +1958,7 @@ function writeToolSingleSlot(tool, { home = os.homedir(), slot = 'default', acti
     }
     return { ok: true, file, slot, backup: backup?.bak || null };
   } catch (verifyErr) {
-    try {
-      if (backup) writeText(file, backup.raw);
-      else fs.rmSync(file, { force: true });
-    } catch { /* 回滚尽力完成 */ }
+    write(backup?.raw);
     throw fault(500, '写入后核对失败，已用备份还原：' + scrubSecrets(verifyErr.message, secretValues));
   }
 }
@@ -1893,7 +1976,8 @@ function writeTool(tool, opts = {}) {
 
   for (const slot of slots) {
     try {
-      const r = writeToolSingleSlot(tool, { ...opts, home, slot });
+      const file = configFilePath(home, tool, slot, true);
+      const r = editToolConfig(file, write => writeToolSingleSlot(tool, write, { ...opts, home, slot }));
       results.push(r);
       if (r.conflict) {
         conflicts.push({ tool, slot, status: 'conflict', why: r.why });
@@ -1953,6 +2037,33 @@ function writeBinaryAtomic(filePath, buf) {
   }
 }
 
+function replaceDirAtomic(destRoot, destDir, populateFn) {
+  fs.mkdirSync(destRoot, { recursive: true });
+  const tag = `${process.pid}.${++backupSeq}.${crypto.randomBytes(4).toString('hex')}`;
+  const stageDir = path.join(destRoot, `.vpsc-stage-${tag}`);
+  const oldBackup = path.join(destRoot, `.vpsc-old-${tag}`);
+  fs.mkdirSync(stageDir, { recursive: true });
+  try {
+    populateFn(stageDir);
+    const hadOld = fs.existsSync(destDir);
+    if (hadOld) platform.rename(destDir, oldBackup);
+    try {
+      platform.rename(stageDir, destDir);
+    } catch (e) {
+      if (hadOld) {
+        try { platform.rename(oldBackup, destDir); } catch { /* 回滚失败时保留旧备份 */ }
+      }
+      throw e;
+    }
+    if (hadOld) {
+      try { fs.rmSync(oldBackup, { recursive: true, force: true }); } catch { /* 清理旧备份失败不影响新版本 */ }
+    }
+  } catch (e) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* 清理暂存目录 */ }
+    throw e;
+  }
+}
+
 function syncSkill({ home = os.homedir(), fromTool, toTool, dirName, accounts, catalogId, overwrite = false }) {
   const targetCaps = capsOf(toTool).tools;
   if (!targetCaps?.skills?.supported) {
@@ -1992,17 +2103,19 @@ function syncSkill({ home = os.homedir(), fromTool, toTool, dirName, accounts, c
         conflicts.push({ slot, destDir, why: '目标已有同名 Skill 且内容不同，请确认是否覆盖' });
         continue;
       }
-      fs.rmSync(destDir, { recursive: true, force: true });
     }
-    copyDirRecursive(srcDir, destDir);
-    writeJson(path.join(destDir, SKILL_META_FILE), {
-      origin: 'vpsc',
-      trust: srcMeta.trust || 'local',
-      ...(srcMeta.repo && { repo: srcMeta.repo }),
-      ...(srcMeta.commit && { commit: srcMeta.commit }),
-      ...(srcMeta.subdir && { subdir: srcMeta.subdir }),
-      syncedFrom: fromTool,
-    }, 2);
+    replaceDirAtomic(destRoot, destDir, (stageDir) => {
+      copyDirRecursive(srcDir, stageDir);
+      if (hashDirectory(stageDir) !== srcHash) throw fault(500, '同步后 Skill 内容校验不一致');
+      if (!writeJson(path.join(stageDir, SKILL_META_FILE), {
+        origin: 'vpsc',
+        trust: srcMeta.trust || 'local',
+        ...(srcMeta.repo && { repo: srcMeta.repo }),
+        ...(srcMeta.commit && { commit: srcMeta.commit }),
+        ...(srcMeta.subdir && { subdir: srcMeta.subdir }),
+        syncedFrom: fromTool,
+      }, 2)) throw fault(500, '写入 Skill 元数据失败');
+    });
     skillHashCache.delete(destDir);
     if (catalogId && srcMeta.commit) {
       const receipt = require('./tools-quarantine.js');
@@ -2039,35 +2152,31 @@ function installSkillFiles({ home = os.homedir(), toTool, dirName, files, accoun
         continue;
       }
     }
-    const fresh = !fs.existsSync(destDir);
-    fs.mkdirSync(destDir, { recursive: true });
-    const realDestDir = fs.realpathSync(destDir);
-    try {
+    replaceDirAtomic(destRoot, destDir, (stageDir) => {
+      const realStageDir = fs.realpathSync(stageDir);
       for (const f of files) {
         const norm = String(f.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
-        const outPath = path.join(realDestDir, ...norm.split('/'));
+        const outPath = path.join(realStageDir, ...norm.split('/'));
         const resolvedOut = path.resolve(outPath);
-        if (!resolvedOut.startsWith(realDestDir + path.sep)) throw fault(400, 'Skill 文件路径越界');
+        if (!resolvedOut.startsWith(realStageDir + path.sep)) throw fault(400, 'Skill 文件路径越界');
         fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
         const realParent = fs.realpathSync(path.dirname(resolvedOut));
-        if (realParent !== realDestDir && !realParent.startsWith(realDestDir + path.sep)) {
+        if (realParent !== realStageDir && !realParent.startsWith(realStageDir + path.sep)) {
           throw fault(400, 'Skill 文件路径越界');
         }
         const buf = skillFileBuffer(f);
         if (!writeBinaryAtomic(resolvedOut, buf)) throw fault(500, '写入 Skill 文件失败');
       }
-    } catch (e) {
-      // 装到一半失败：这次新建的目录整个删掉。留着半个目录没有来源标记，会被当成手装的，之后重试只会报「已有手装同名 Skill」
-      if (fresh) { try { fs.rmSync(realDestDir, { recursive: true, force: true }); } catch { /* 删不掉就留着，报原来的错 */ } }
-      throw e;
-    }
-    writeJson(path.join(realDestDir, SKILL_META_FILE), {
-      origin: 'vpsc',
-      trust: meta.trust || 'community',
-      ...(meta.repo && { repo: meta.repo }),
-      ...(meta.commit && { commit: meta.commit }),
-      ...(meta.subdir && { subdir: meta.subdir }),
-    }, 2);
+      if (!writeJson(path.join(realStageDir, SKILL_META_FILE), {
+        origin: 'vpsc',
+        trust: meta.trust || 'community',
+        ...(meta.repo && { repo: meta.repo }),
+        ...(meta.commit && { commit: meta.commit }),
+        ...(meta.subdir && { subdir: meta.subdir }),
+      }, 2)) throw fault(500, '写入 Skill 元数据失败');
+    });
+    const realDestDir = fs.realpathSync(destDir);
+    skillHashCache.delete(destDir);
     skillHashCache.delete(realDestDir);
     if (meta.catalogId) {
       const receipt=require('./tools-quarantine.js');
@@ -2276,7 +2385,8 @@ async function checkStdioServer(entry, {
   const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
   if (!cmd) return { ok: false, status: 'error', error: '缺少启动命令', checkedAt };
 
-  const allSecrets = [...secretValues, ...Object.values(entry.env || {}).map(String)].filter(Boolean);
+  const argUrlSecrets = args.flatMap(a => /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(a) ? extractUrlSecrets(a) : []);
+  const allSecrets = [...secretValues, ...Object.values(entry.env || {}).map(String), ...extractUrlSecrets(entry.url), ...argUrlSecrets].filter(Boolean);
   const env = minimalSpawnEnv(entry.env, hostPlatform);
   const plat = platformImpl(hostPlatform);
   const effectiveKillTree = killTree || plat.killTree;
@@ -2542,7 +2652,7 @@ async function checkHttpServer(entry, { tool, timeoutMs = DEFAULT_CHECK_TIMEOUT_
   const checkedAt = Date.now();
   const url = String(entry.url || '').trim();
   if (!url) return { ok: false, status: 'error', error: '缺少服务地址', checkedAt };
-  const allSecrets = [...secretValues, ...Object.values(entry.headers || {}).map(String)].filter(Boolean);
+  const allSecrets = [...secretValues, ...Object.values(entry.headers || {}).map(String), ...extractUrlSecrets(url)].filter(Boolean);
   const headers = {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
@@ -2562,6 +2672,7 @@ async function checkHttpServer(entry, { tool, timeoutMs = DEFAULT_CHECK_TIMEOUT_
     const initRes = await fetchFn(url, {
       method: 'POST',
       headers,
+      redirect: 'manual',
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
@@ -2574,6 +2685,10 @@ async function checkHttpServer(entry, { tool, timeoutMs = DEFAULT_CHECK_TIMEOUT_
       }),
       signal: ac.signal,
     });
+    if ((initRes.status >= 300 && initRes.status < 400) || initRes.type === 'opaqueredirect') {
+      try { await initRes.body?.cancel?.(); } catch { /* 取消响应体 */ }
+      return { ok: false, status: 'error', httpStatus: initRes.status, error: '检测地址发生重定向，已拒绝跟随', checkedAt };
+    }
     if (initRes.status === 401 || initRes.status === 403) {
       try { await initRes.body?.cancel?.(); } catch { /* ignore */ }
       const hint = (tool && capsOf(tool).tools?.loginHint) || '请在该工具中完成登录授权';
@@ -2607,9 +2722,14 @@ async function checkHttpServer(entry, { tool, timeoutMs = DEFAULT_CHECK_TIMEOUT_
     const listRes = await fetchFn(url, {
       method: 'POST',
       headers: listHeaders,
+      redirect: 'manual',
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
       signal: ac.signal,
     });
+    if ((listRes.status >= 300 && listRes.status < 400) || listRes.type === 'opaqueredirect') {
+      try { await listRes.body?.cancel?.(); } catch { /* 取消响应体 */ }
+      return { ok: false, status: 'error', httpStatus: listRes.status, error: '检测地址发生重定向，已拒绝跟随', checkedAt };
+    }
     if (listRes.status === 401 || listRes.status === 403) {
       try { await listRes.body?.cancel?.(); } catch { /* ignore */ }
       const hint = (tool && capsOf(tool).tools?.loginHint) || '请在该工具中完成登录授权';
@@ -2989,12 +3109,17 @@ module.exports = {
   isSupportedTool,
   isValidNpmPackageName,
   isValidPypiPackageName,
+  normalizePypiName,
+  normalizePinnedVersion,
+  samePinnedVersion,
   isExactVersion,
+  extractUrlSecrets,
+  fileContentHash,
   isSafeRepoName,
   isSafeSubdir,
   isSafeSkillDirName,
   parsePinnedInstallSpec,
-  validateSkillFilesList,
+  validateSkillFilesList, skillManifest,
   validateApplyPayload,
   validateCheckPayload,
   validateCatalogProbe,

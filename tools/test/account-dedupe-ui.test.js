@@ -45,12 +45,12 @@ test('三家卡片的重复标记、单个和批量移除确认，以及批量�
     assert.match(context.bulkAccountRemove(tool), /移除全部重复（2 个）/);
   }
   await context.ACTS['ai-remove']({ dataset: { tool: 'codex', slot: 'copy' } });
-  assert.match(dialogs[0].text, /copy.*登录.*回收站.*30 天/);
+  assert.match(dialogs[0].text, /copy[^]*登录.*回收站.*30 天/);
   assert.deepEqual(calls, []);
   confirmed = true;
   await context.ACTS['ai-remove']({ dataset: { tool: 'agy', slot: 'unique' } });
   await context.ACTS['ai-remove-all']({ dataset: { tool: 'claude' } });
-  assert.match(dialogs[2].text, /copy.*busy.*登录.*回收站.*30 天/);
+  assert.match(dialogs[2].text, /copy.*busy[^]*登录.*回收站.*30 天/);
   assert.deepEqual(calls.map((b) => [b.action, b.id, b.duplicateOf]), [
     ['account-remove', 'agy:unique', null], ['account-remove', 'claude:copy', 'current'], ['account-remove', 'claude:busy', 'current'],
   ]);

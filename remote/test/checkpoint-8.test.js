@@ -14,6 +14,7 @@ const flow = require('../flow.js');
 const view = require('../flow-view.js');
 const proto = require('../node-proto.js');
 const { runJob, git } = require('../../local/node-work.js');
+const { systemClock } = require('../node-protection.js');
 const { remember, applyJob, revertJob, pruneJobs } = require('../../local/node-apply.js');
 const hash = b => crypto.createHash('sha256').update(b).digest('hex');
 const bytes = b => Buffer.from(b, 'base64');
@@ -38,7 +39,7 @@ if (process.platform === 'linux') {
         inputs.push(fs.readFileSync(path.join(wt, 'text'), 'utf8'));
         write(wt, 'text', 'version ' + n + '\n');
         write(wt, 'node_modules/example/x', 'excluded');
-        await delay(35);
+        await delay(35); // guard:ok 测 flow.js 真实 Date.now() 计 execMs 只算执行不算验收，无假时钟注入点
         executorMs += Date.now() - started;
       },
       async verify(wt, n) {
@@ -50,7 +51,7 @@ if (process.platform === 'linux') {
             previous: n === 1 ? j.base : gitAt(wt, [...args, 'rev-parse','refs/vpsc/rounds/1']),
           });
         }
-        await delay(130);
+        await delay(130); // guard:ok 拉开验收耗时与执行耗时差距以验证 execMs 排除验收，flow.js 无假时钟注入点
         return { code: Number(n === 1), out: n === 1 ? 'first check failed' : '' };
       },
     });
@@ -149,7 +150,9 @@ async function nodeRounds(t, windows, secret) {
     t.mock.method(module('win-box/account.js'), 'grantWork', async () => grants.push('work'));
   } else t.mock.method(module('linux-box.js'), 'prepare', async () => ({ kind:'bwrap' }));
   let n = 0;
-  const r = await runJob({ ...a, spec: { ...a.spec, id: windows ? 'win' : 'worker', redSha256: hash(policy), redVerify: [] }, bwrapMode:!windows, accountMode:windows,
+  let fakeNow = Date.now();
+  const clock = { ...systemClock, now: () => fakeNow };
+  const r = await runJob({ ...a, spec: { ...a.spec, id: windows ? 'win' : 'worker', redSha256: hash(policy), redVerify: [] }, bwrapMode:!windows, accountMode:windows, clock,
     host:{windows}, emit: e => times.push(e), execute:async ({cwd,state}) => {
       n++; if (n === 1) metaIndex.push(fs.readFileSync(cwd + '.gitmeta/index'));
       write(cwd, 'output.txt', n === 1 ? (secret || 'first') : 'last');
@@ -158,10 +161,10 @@ async function nodeRounds(t, windows, secret) {
       else fs.unlinkSync(path.join(cwd, 'package.json'));
       write(cwd, 'node_modules/foo/bar','excluded');
       state.answer = (n === 1 ? '提交信息：English\n' : '') + '回复 ' + n + ' ' + 'x'.repeat(1550) + ' ' + 'test' + '@example.invalid';
-      const started = Date.now(); await delay(35); snapshots.push(Date.now() - started);
+      const started = clock.now(); fakeNow += 35; snapshots.push(clock.now() - started);
     }, verifyRun:async (_cmd,_args,{cwd}) => {
       if (n) metaIndex.push(fs.readFileSync(cwd + '.gitmeta/index'));
-      await delay(110); return {code:Number(n === 1),stdout:Buffer.from(Array.from({length:100}, (_,i) => i + ' 验收摘要 ' + 'x'.repeat(80)).join('\n')),stderr:Buffer.alloc(0)};
+      fakeNow += 110; return {code:Number(n === 1),stdout:Buffer.from(Array.from({length:100}, (_,i) => i + ' 验收摘要 ' + 'x'.repeat(80)).join('\n')),stderr:Buffer.alloc(0)};
     } });
   assert.equal(r.status,'ok',r.error); proto.checkResult(r);
   assert.ok(Math.abs(r.execMs - snapshots.reduce((a,b) => a+b,0)) < 90);

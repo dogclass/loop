@@ -280,15 +280,21 @@ test('签发、吊销分别出心跳；吊销暂时失败下次补办，无须�
   assert.ok(warnings.some(x => x.id === 'gateway-revoke'));
 });
 
-test('管理口签发失败可回退，已签 key 的预算和吊销决定不能绕过', async t => {
+test('管理口签发 5xx 可回退，401/403/429 与已签 key 的预算/吊销决定不能绕过', async t => {
   const f = fixture(t), request = global.fetch, { g, job, beats } = manager(t, f);
-  let blocked = 'POST', status = 429;
+  let blocked = 'POST', status = 503;
   t.mock.method(global, 'fetch', (url, opts) => (opts.method === blocked || url.endsWith(blocked))
     ? new Response(null, { status }) : request(url, opts));
   const first = job('vpsc/group/mid');
   await g.start(first);
   assert.ok(!usesGateway(first));
   assert.match(first.log, /网关不可用/);
+  for (status of [403, 401, 429]) {
+    const denied = job('vpsc/group/mid');
+    await assert.rejects(g.start(denied), new RegExp(String(status)));
+    assert.ok(usesGateway(denied), `签发 ${status} 不应回退直连`);
+    assert.ok(!denied.gatewayLease);
+  }
   blocked = '/v1/models';
   for (status of [429, 401]) {
     const j = job('vpsc/group/mid');
@@ -296,7 +302,21 @@ test('管理口签发失败可回退，已签 key 的预算和吊销决定不能
     assert.ok(usesGateway(j) && !j.gatewayLease);
     assert.ok([...f.keys.values()].every(k => k.revoked));
   }
-  assert.deepEqual(beats.filter(([id]) => id === 'gateway-key').map(([, ok]) => ok), [false, true, true]);
+  assert.deepEqual(beats.filter(([id]) => id === 'gateway-key').map(([, ok]) => ok), [false, false, false, false, true, true]);
+});
+
+test('L1-04 网关签发网络错误 ECONNRESET 照旧回退，403 不回退并带 403 原因', async t => {
+  const f = fixture(t), { g, job } = manager(t, f);
+  t.mock.method(global, 'fetch', () => Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } })));
+  const netJob = job('vpsc/group/mid');
+  await g.start(netJob);
+  assert.ok(!usesGateway(netJob));
+  assert.match(netJob.log, /网关不可用/);
+
+  t.mock.method(global, 'fetch', () => Promise.resolve(new Response(null, { status: 403 })));
+  const denied = job('vpsc/group/mid');
+  await assert.rejects(g.start(denied), /403/);
+  assert.ok(usesGateway(denied));
 });
 
 // writeText 是「写临时文件再改名」，失败只回 false。Windows 上目标正被打开（模块启动时的异步清理读、杀毒扫描）时改名会 EPERM，

@@ -186,7 +186,8 @@ function nodeRig(t) {
   fs.writeFileSync(path.join(root, 'b.md'), 'b 本单\n');
   git('commit', '-qam', '本单');
   const commit = git('rev-parse', 'HEAD');
-  const bytes = execFileSync('git', ['diff-tree', '--root', '--no-commit-id', '-r', '-p', '--binary', '-M', commit], { cwd: root });
+  const bytes = execFileSync('git', ['diff-tree', '--root', '--no-commit-id', '-r', '-p', '--binary', '-M', commit],
+    { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
   const hash = sha(bytes);
   const project = { id: 'demo', path: root, label: '项目' }, cfg = { projects: [project] };
   remember(dir, { id: 'one', attempt: 1 }, project, { files: [{ path: 'notes.md' }, { path: 'b.md' }], sha256: hash });
@@ -195,8 +196,30 @@ function nodeRig(t) {
   const check = (o) => ({ job: 'one', attempt: 1, project: 'demo', projectPath: root, path: 'notes.md', entry: entry('notes.md'), commit, hash, ...o });
   const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
   const spec = (o) => ({ id: 'rv-' + Math.random(), job: 'one', project: 'demo', attempt: 1, commit, sha256: hash, msg: 'Revert 本单', ...o });
-  return { dir, cfg, root, git, check, read, rf, spec, edit: (c) => fileEdit(dir, cfg, c, () => false), undo: (s) => revertJob(dir, s, cfg) };
+  return { dir, cfg, root, git, check, read, rf, spec, edit: (c) => fileEdit(dir, cfg, c, () => false, { unattended: true }), undo: (s) => revertJob(dir, s, cfg) };
 }
+
+test('逐单批准节点按原始路径和内容验微调签名，拒绝改包、过期和重放', async t => {
+  const r = nodeRig(t);
+  const signer = require('../../local/window-sign.js').windowSigner(r.dir);
+  const { fileEdit } = require('../../local/node-agent.js');
+  const original = r.read('notes.md'), text = '窗口确认的内容\r\n';
+  const c = r.check({ sha: sha(original), text });
+  const proof = signer.sign({ action: 'file-edit', id: c.job, path: c.path, sha256: c.sha, text });
+  const edit = (patch = {}, now) => fileEdit(r.dir, r.cfg, { ...c, windowProof: proof, ...patch },
+    () => false, { publicKey: signer.publicKey, now });
+  for (const patch of [{ windowProof: undefined }, { text: '另一份内容' }, { job: 'other' },
+    { path: 'b.md' }, { path: 'NOTES.md' }, { path: '.\\notes.md' }, { sha: sha('') }]) {
+    const reply = await edit(patch);
+    assert.equal(reply.status, 403);
+    assert.match(reply.error, /窗口签名/);
+  }
+  assert.match((await edit({}, () => proof.at + 120001)).error, /批准时间/);
+  assert.equal(r.read('notes.md'), original);
+  assert.equal((await edit()).ok, true);
+  assert.equal(r.read('notes.md'), text);
+  assert.match((await edit()).error, /重放/);
+});
 
 test('节点：按合并记录核对后写，记下微调过的文件；记录对不上 / 已撤销的拒', async (t) => {
   const r = nodeRig(t);
@@ -265,7 +288,11 @@ test('节点往返：控制端发微调 → 节点轮询领到、按记录核对
   f._t.jobs().push(j);
   const post = (route, b) => f.nodes.handle('worker', '/node/' + route, b);
   const hello = (caps) => post('hello', { v: 1, node: 'worker', platform: 'linux', version: 'fixture', concurrency: 1, fileCheck: true, requiresApproval: false, ...caps, projects: [project], executors: [{ id: 'codex' }] });
-  const edit = (b) => f.handle('/flow/file-edit', 'POST', new URLSearchParams(), () => ({ id: 'rt', path: 'notes.md', sha256: sha('本单\n'), ...b }), 'console');
+  const signer = require('../../local/window-sign.js').windowSigner(dir);
+  const edit = (b) => f.handle('/flow/file-edit', 'POST', new URLSearchParams(), () => {
+    const body = { id: 'rt', path: 'notes.md', sha256: sha('本单\n'), ...b };
+    return { ...body, windowProof: signer.sign({ ...body, action: 'file-edit' }) };
+  }, 'console');
   const detail = async () => (await f.handle('/flow/job', 'GET', new URLSearchParams({ id: 'rt' }), () => ({}), 'console'))[1];
   // 老节点：没声明 fileEdit
   await hello({});
@@ -273,14 +300,14 @@ test('节点往返：控制端发微调 → 节点轮询领到、按记录核对
   const [c0, r0] = await edit({ text: '改\n' });
   assert.deepEqual([c0, /太旧/.test(r0.error)], [409, true]);
   // 新节点
-  await hello({ fileEdit: true });
+  await hello({ fileEdit: true, requiresApproval: true });
   assert.equal((await detail()).fileEdit, true);
   const result = edit({ text: '本单，人工改过\n' });
   let req;
   for (let n = 0; n < 100 && !req; n++) { await tick(); req = (await post('poll', { v: 1, running: [] })).fileEdits?.[0]; }
   assert.ok(req, '节点领到微调');
   assert.equal(req.text, '本单，人工改过\n');
-  const reply = await fileEdit(dir, { projects: [project] }, req, () => false);
+  const reply = await fileEdit(dir, { projects: [project] }, req, () => false, signer);
   assert.equal(reply.ok, true, reply.error);
   await post('file-edit', { id: req.id, ...reply });
   const [c1, r1] = await result;
@@ -302,7 +329,7 @@ test('节点往返：控制端发微调 → 节点轮询领到、按记录核对
   const again = edit({ text: '再改\n' });
   let req2;
   for (let n = 0; n < 100 && !req2; n++) { await tick(); req2 = (await post('poll', { v: 1, running: [] })).fileEdits?.[0]; }
-  await post('file-edit', { id: req2.id, ...(await fileEdit(dir, { projects: [project] }, req2, () => false)) });
+  await post('file-edit', { id: req2.id, ...(await fileEdit(dir, { projects: [project] }, req2, () => false, signer)) });
   const [c2, r2] = await again;
   assert.deepEqual([c2, /变了/.test(r2.error)], [409, true]);
   assert.equal(j.edits.length, 1);

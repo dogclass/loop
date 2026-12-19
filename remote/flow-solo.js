@@ -13,6 +13,8 @@ const { spawn, execFileSync } = require('node:child_process');
 const redlines = require('./redlines.js');
 const codeView = require('./code-view.js');
 const codeFork = require('./code-fork.js');
+const { mergeFileRisks } = require('./flow-allow.js');
+const { fileList } = require('./flow-view.js');
 const actions = require('./actions.js');
 const { logLines } = require('./jsonfile.js');
 const platform = require('./platform/index.js');
@@ -62,13 +64,13 @@ const SOLO_TOOL = {
       action: { type: 'string', enum: ['open', 'wait'], description: 'open 开跑，wait 等结果' },
       executor: { type: 'string', enum: SOLO_EXECS, description: 'open 必填：Code 会话执行者（claude / codex / agy）' },
       prompt: { type: 'string', description: 'open 必填：完整要求（≤ 20000 字）' },
-      cwd: { type: 'string', description: 'open 时目标目录（写法同 schedule kind=code，也可填 project + subdir）' },
+      cwd: { type: 'string', description: 'open 时目标目录，也可填 project + subdir' },
       project: { type: 'string', description: '可选，本机节点上已登记的项目编号' },
       subdir: { type: 'string', description: '可选，项目内相对子目录' },
       title: { type: 'string', description: '可选，简短标题（自动加「单跳：」前缀）' },
       model: { type: 'string', description: '可选，指定模型' },
       effort: { type: 'string', description: '可选，推理力度' },
-      perm_mode: { type: 'string', enum: SOLO_PERMS, description: '权限档（同 schedule kind=code，默认 auto，不许比它松）' },
+      perm_mode: { type: 'string', enum: SOLO_PERMS, description: '副本里的权限档，默认 auto' },
       verify: { type: 'string', maxLength: 500, description: '可选，做完后要过的验收命令（留空不跑验收）' },
       id: { type: 'string', description: 'wait 必填：单跳会话号' },
       seconds: { type: 'integer', minimum: WAIT_MIN_SECS, maximum: WAIT_MAX_SECS, description: 'wait 最多等多少秒（0–1500，默认 300；0 表示只看一眼）' },
@@ -275,7 +277,7 @@ function safeRelPath(rel) {
   if (typeof rel !== 'string' || !rel || rel.includes('\0') || rel.includes('\\')) {
     throw fault(400, '文件路径无效');
   }
-  if (rel.startsWith('/') || rel.endsWith('/')) throw fault(400, '文件路径无效');
+  if (rel.startsWith('/') || rel.endsWith('/') || /^[a-z]:/i.test(rel)) throw fault(400, '文件路径无效');
   const segs = rel.split('/');
   for (const seg of segs) {
     if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') {
@@ -529,20 +531,9 @@ function makeGitOps({ gitBin = 'git', env } = {}) {
       if (!snap?.isGit || !SHA_RE.test(String(snap.commit || ''))) throw fault(409, '副本拍不了快照');
       const ctx = await codeView.resolveGitRoot(forkRoot, { bin: gitBin, env });
       const git = codeView.makeGit(ctx.gitTop, { bin: gitBin, env, timeout: 60000 });
-      const diffArgs = ['--no-renames', '--no-ext-diff', '--no-textconv', '-z', baseCommit, snap.commit];
-      const statusTok = (await git(['diff', '--name-status', ...diffArgs])).toString('utf8').split('\0');
-      const stOf = new Map();
-      for (let i = 0; i + 1 < statusTok.length; i += 2) {
-        if (statusTok[i] && statusTok[i + 1]) stOf.set(statusTok[i + 1], statusTok[i].charAt(0));
-      }
-      const files = (await git(['diff', '--numstat', ...diffArgs])).toString('utf8').split('\0').filter(Boolean)
-        .map((l) => {
-          const [a, d, ...p] = l.split('\t');
-          const filePath = p.join('\t');
-          const st = stOf.get(filePath) || 'M';
-          return { st: st === 'T' ? 'M' : st, path: filePath, add: a === '-' ? 0 : Number(a) || 0, del: d === '-' ? 0 : Number(d) || 0, bin: a === '-' };
-        });
-      return { commit: snap.commit, files };
+      const header = await git(['diff', '--no-renames', '--no-ext-diff', '--no-textconv',
+        '--raw', '--no-abbrev', '--numstat', '-z', baseCommit, snap.commit, '--']);
+      return { commit: snap.commit, files: fileList(header, true).fileList };
     },
     async lsTreeBlobs(gitTop, baseCommit, relPaths) {
       const result = new Map();
@@ -586,7 +577,6 @@ function makeGitOps({ gitBin = 'git', env } = {}) {
 // 带回的内容一律从检查时拍的快照提交（snapCommit）里取，不读副本磁盘；只删快照差异里标成删除（D）的文件
 async function bringBackFiles({
   origGitTop,
-  forkRoot,
   baseCommit,
   snapCommit,
   files,
@@ -624,15 +614,8 @@ async function bringBackFiles({
       conflicts.push(relPath);
       continue;
     }
-    if (copyState.kind === 'symlink') {
-      const fullCopy = path.join(forkRoot, ...relPath.split('/'));
-      const resolved = path.resolve(path.dirname(fullCopy), copyState.target);
-      if (path.isAbsolute(copyState.target) || !platform.inside(resolved, forkRoot)) {
-        conflicts.push(relPath);
-        continue;
-      }
-    }
-    if (!['file', 'symlink', 'absent'].includes(copyState.kind)) {
+    // 即使清单漏报 mode，最终写入也不接受链接。链接在副本和原目录可能指向不同的对象。
+    if (!['file', 'absent'].includes(copyState.kind)) {
       conflicts.push(relPath);
       continue;
     }
@@ -800,7 +783,7 @@ function checkRedlines({
   });
 
   const vpscHit = repoFiles.some((f) =>
-    [f.from, f.path].some((p) => typeof p === 'string' && /^\.vpsc(?:\/|$)/i.test(p)),
+    [f.from, f.path].some((p) => typeof p === 'string' && /(?:^|\/)\.vpsc(?:\/|$)/i.test(p)),
   );
   if (vpscHit) {
     return { hit: true, reason: '碰了红线：改了 .vpsc/ 规则文件', prefix, repoFiles };
@@ -857,6 +840,16 @@ function checkRedlines({
     }
   }
   return { hit: false, prefix, repoFiles };
+}
+
+function soloRisk(files, platformName, options) {
+  for (const f of files) {
+    for (const p of [f.path, f.from].filter(Boolean)) {
+      try { safeRelPath(p); } catch { return '改动里有不安全的文件路径'; }
+    }
+  }
+  // 原因还会写进下一单的提示词，只报类别，不带私密文件名。
+  return mergeFileRisks(files, { ...options, platformName, hidePaths: true })[0] || '';
 }
 
 function checkSize(files = []) {
@@ -1263,6 +1256,7 @@ function makeSolo({
   HOME = '',
   now = Date.now,
   normCode,
+  mergeOptions = () => ({}),
   isLocalNode,
   resolveProject,
   canVerify,
@@ -1642,9 +1636,12 @@ function makeSolo({
       try {
         const snap = await gitOps.snapshotFork({ forkRoot, baseCommit, sessionId: s.id });
         if (!snap || !SHA_RE.test(String(snap.commit || '')) || !Array.isArray(snap.files)) return null;
-        const files = snap.files.filter((f) => f && f.path).map((f) => ({
+        if (snap.files.some(f => !f || typeof f.path !== 'string' || !f.path)) return null;
+        const files = snap.files.map((f) => ({
           st: ['A', 'D', 'M'].includes(f.st) ? f.st : 'M',
           path: f.path,
+          ...(f.from && { from: f.from }),
+          ...(f.mode && { mode: f.mode }),
           add: Number(f.add) || 0,
           del: Number(f.del) || 0,
           bin: Boolean(f.bin),
@@ -1741,6 +1738,14 @@ function makeSolo({
         }
       }
 
+      // 与普通写单共用完整的文件风险表。验收可能耗时数分钟，带回前再读一次测试锁。
+      const checkFiles = () => {
+        if (checkFail || !fullFiles.length) return;
+        const risk = soloRisk(fullFiles, platformName, mergeOptions(s.solo, fullFiles));
+        if (risk) checkFail = { reasonCode: 'redline', reason: risk };
+      };
+      checkFiles();
+
       // 6. 带了 verify：在独立副本里跑，最长 10 分钟
       if (!checkFail && s.solo.verify) {
         s.solo.stage = 'verifying';
@@ -1806,6 +1811,7 @@ function makeSolo({
               : (Number.isInteger(vr?.code) ? `验收没过（退出码 ${vr.code}）` : '验收没过'),
           };
         }
+        checkFiles();
       }
 
       if (!(await ensureAlive())) return;
@@ -1866,6 +1872,12 @@ function makeSolo({
           return;
         }
 
+        checkFiles();
+        if (checkFail) {
+          s.solo.bringFiles = null;
+          await finish('stuck', checkFail);
+          return;
+        }
         if (!holdBusy('bringing')) {
           s.solo.bringFiles = null;
           await busyRefused();
@@ -1873,7 +1885,6 @@ function makeSolo({
         }
         const bringRes = await bringBackFiles({
             origGitTop: idAfterSave.gitCtx.gitTop,
-            forkRoot,
             baseCommit,
             snapCommit: checkSnap.commit,
             files: fullFiles,

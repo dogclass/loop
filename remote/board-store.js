@@ -17,7 +17,7 @@ module.exports = function open(options) {
   if (!writers.has(dir)) writers.set(dir, make({ ...options, dir }));
   return writers.get(dir);
 };
-function make({ dir, initial, reduce, valid = () => true, now = Date.now, maxBytes = 50 << 20 }) {
+function make({ dir, initial, reduce, valid = () => true, now = Date.now, maxBytes = 50 << 20, retainDays = 90 }) {
   const file = path.join(dir, 'events.jsonl'), snapshot = path.join(dir, 'snapshot.json');
   let closed = false, state = initial(), seq = 0, bytes = 0, lastDay, firstDay, rollback, queue = Promise.resolve();
   let rotateAt = maxBytes;
@@ -80,6 +80,17 @@ function make({ dir, initial, reduce, valid = () => true, now = Date.now, maxByt
     fs.appendFileSync(fd, line);
     fs.fsyncSync(fd);
   }
+  function pruneArchives() {
+    if (!(retainDays > 0) || !fs.existsSync(dir)) return 0;
+    const cutoff = ymd(now() - retainDays * 86400e3);
+    let removed = 0;
+    for (const f of fs.readdirSync(dir)) {
+      const m = /^events-(\d{4}-\d\d-\d\d)(?:-\d+)?\.jsonl$/.exec(f);
+      if (!m || m[1] >= cutoff) continue;
+      try { fs.rmSync(path.join(dir, f), { force: true }); removed++; } catch { /* 清理旧归档失败不影响主流程 */ }
+    }
+    return removed;
+  }
   // 先准备可独立重放的新日志。用硬链接留住旧日志，然后一次 rename 切换活动文件。
   function rotate() {
     const t = now(), data = checkpoint(lastDay ?? firstDay);
@@ -100,6 +111,7 @@ function make({ dir, initial, reduce, valid = () => true, now = Date.now, maxByt
       bytes = Buffer.byteLength(line);
       rotateAt = bytes >= maxBytes ? bytes + maxBytes : maxBytes;
       syncDir();
+      pruneArchives();
     } finally { fs.rmSync(tmp, { force: true }); }
   }
   function append(fields) {
@@ -147,6 +159,7 @@ function make({ dir, initial, reduce, valid = () => true, now = Date.now, maxByt
   if (independent && nl + 1 >= maxBytes) rotateAt = nl + 1 + maxBytes;
   bytes = replay(active, 'events.jsonl');
   for (const [damage, reason] of repairs) append({ type: 'system', by: 'system', damage, reason });
+  if (independent || intact(saved)) pruneArchives();
   function save() {
     if (!seq) return false;
     const s = checkpoint();
@@ -154,10 +167,12 @@ function make({ dir, initial, reduce, valid = () => true, now = Date.now, maxByt
     try { platform.privateWrite(snapshot, JSON.stringify(s), { state: true }); }
     catch { throw Error('看板快照写入失败'); }
     lastDay = s.day;
+    pruneArchives();
     return true;
   }
   // transaction 在同一队列中完成读版本、算编号、追加事件；同目录的所有调用者共享它。
   return { state: () => state, append: e => run(() => append(e)), transaction: fn => run(() => fn(append)),
     close: () => run(() => { writers.delete(dir); closed = true; }), snapshot: () => run(save),
+    prune: () => run(() => pruneArchives()),
     daily: () => run(() => Boolean(seq && day(now()) > (lastDay ?? firstDay) && save())) };
 }

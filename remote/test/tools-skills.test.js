@@ -22,6 +22,44 @@ function temp(t) {
   return dir;
 }
 
+test('逐单批准节点按锁定树复核 Skill 清单，替换、增删和改名都不落盘', async t => {
+  const dir = temp(t), home = temp(t), signer = windowSigner(dir);
+  const { listCheck } = require('../../local/node-agent.js');
+  const spec = { kind: 'skill', name: 'safe', dirName: 'safe', repo: 'alice/demo', commit: 'c'.repeat(40), subdir: 'pack' };
+  const source = new Map([['SKILL.md', Buffer.from('窗口核对的内容\n')], ['data/Icon.bin', Buffer.from([0, 255, 13, 10])]]);
+  const tree = [...source].map(([p, bytes]) => ({ type: 'blob', path: 'pack/' + p, size: bytes.length,
+    sha: crypto.createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') }));
+  const catalog = catalogMod.createCatalog({ fetchFn: async url => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/git/trees/' + spec.commit)) return Response.json({ tree });
+    assert.equal(u.searchParams.get('ref'), spec.commit);
+    const bytes = source.get(u.pathname.split('/contents/pack/')[1]);
+    return Response.json({ content: bytes.toString('base64'), encoding: 'base64', size: bytes.length });
+  } });
+  const files = await catalog.fetchSkillBundle(spec);
+  const action = { action: 'tools-install', id: 'win', node: 'win', to: ['claude'], spec };
+  const proof = signer.sign({ ...action, skillManifest: await catalog.fetchSkillManifest(spec) });
+  const apply = (skillFiles, windowProof = proof) => listCheck(dir, { name: 'win', projects: [] }, {
+    kind: 'tools-apply', id: 'install', payload: { action: 'install', to: action.to, spec, node: 'win', skillFiles,
+      windowAction: action.action, windowId: action.id, windowProof }
+  }, () => false, null, home, { requiresApproval: true, publicKey: signer.publicKey, hostPlatform: 'win32' });
+  const folder = path.join(home, '.claude', 'skills', 'safe');
+  assert.equal((await apply(files, signer.sign(action))).status, 403);
+  for (const changed of [
+    [files[0], { ...files[1], contentBase64: 'YQ==' }], [files[0]],
+    [files[0], { ...files[1], path: 'data/icon.bin' }], [files[0], { ...files[1], path: 'data\\Icon.bin' }],
+    [...files, { path: 'extra.js', content: 'extra' }], undefined
+  ]) {
+    assert.equal((await apply(changed)).status, 403);
+    assert.equal(fs.existsSync(folder), false);
+  }
+  const reply = await apply(files);
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  assert.equal(reply.result.ok, true);
+  for (const [p, bytes] of source) assert.deepEqual(fs.readFileSync(path.join(folder, p)), bytes);
+  assert.equal((await apply(files)).status, 403);
+});
+
 function fakeSecret(tag) {
   return 'sk' + '-' + 'test' + tag + '9876543210abcdef';
 }
@@ -1111,7 +1149,9 @@ test('验收 11 & 批注 3/4/5：敏感目录全场景（Claude 真派单不泄�
 
   const f = flowFactory({ HOME: home, CONF_DIR: conf }, { noTimers: true, isolation: 'required' });
   t.after(() => f._t.saveNow());
-  await f.handle('/flow/autopick', 'POST', new URLSearchParams(), () => ({ sensitive: ['secret-repo'] }), 'console');
+  const sensitive = { action: 'autopick', id: 'autopick', sensitive: ['secret-repo'] };
+  assert.equal((await f.handle('/flow/autopick', 'POST', new URLSearchParams(), () => sign(sensitive), 'console'))[0], 200);
+  assert.equal((await f.handle('/flow/autopick', 'POST', new URLSearchParams(), () => ({ sensitive: [] }), 'console'))[0], 403);
   // 登记一个在线沙箱节点用于测试节点路径与影响面 + waitFor
   const redlinesText = JSON.stringify({
     version: 1,
@@ -1153,7 +1193,8 @@ test('验收 11 & 批注 3/4/5：敏感目录全场景（Claude 真派单不泄�
     isolationProbe: () => ({ ok: true, net: 'private' }),
   });
   t.after(() => fVps._t.saveNow());
-  await fVps.handle('/flow/autopick', 'POST', new URLSearchParams(), () => ({ sensitive: ['secret-repo'] }), 'console');
+  const signAuto = testWindow(path.join(home, '.conf-vps'));
+  assert.equal((await fVps.handle('/flow/autopick', 'POST', new URLSearchParams(), () => signAuto(sensitive), 'console'))[0], 200);
 
   const jVpsCodex = await fVps._t.create({ executor: 'codex', cwd: sensDir, prompt: '查敏感代码', mode: 'read' });
   const jVpsAgy = await fVps._t.create({ executor: 'agy', cwd: sensDir, prompt: '查敏感代码', mode: 'read' });
@@ -1815,4 +1856,177 @@ test('终审补充：坏配置报错不带原文、参数里的密钥打码、�
     { PATH: winDir, PATHEXT: '.CMD', ComSpec: 'C:\\evil\\fake.exe' }, { hostEnv: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' } });
   assert.equal(rs.command, 'C:\\Windows\\System32\\cmd.exe', '用哪个 cmd.exe 不听条目自带的 env');
   assert.ok(rs.args[3].includes('"C:\\my dir\\\\" next'), rs.args[3]);
+});
+
+test('L3-02：节点验签核对目标节点名、accounts 与 resolvedMeta', async (t) => {
+  const nodeAgent = require('../../local/node-agent.js');
+  const nodeConfig = require('../../local/node-config.js');
+  const { windowSigner } = require('../../local/window-sign.js');
+  const base = temp(t);
+  const nodeDir = path.join(base, 'node-a');
+  const home = path.join(base, 'home');
+  fs.mkdirSync(nodeDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const signer = windowSigner(nodeDir, true);
+  const cfg = { ...nodeConfig.defaults(), enabled: true, isolation: 'off', name: 'node-a', concurrency: 1, projects: [] };
+  const spec = { kind: 'mcp', name: 'gh', transport: 'stdio', command: 'npx', args: ['-y', '@org/gh@1.0.0'] };
+
+  // 正例 1：发给 node-b（或大小写不同 Node-A）的签名在本节点 node-a 被拒
+  for (const wrongNode of ['node-b', 'Node-A']) {
+    const req = { action: 'tools-install', id: wrongNode, node: wrongNode, to: ['claude'], spec };
+    const proof = signer.sign(req);
+    const res = await nodeAgent.listCheck(nodeDir, cfg, {
+      id: 'wrong-node-' + wrongNode, kind: 'tools-apply',
+      payload: { action: 'install', node: wrongNode, to: ['claude'], spec, windowAction: 'tools-install', windowId: wrongNode, windowProof: proof },
+    }, () => false, null, home, { requiresApproval: true, publicKey: signer.publicKey, hostPlatform: 'win32' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 403);
+  }
+
+  // 正例 2：签名后篡改 accounts 或 resolvedMeta 被拒
+  const signedWithFields = {
+    action: 'tools-install', id: 'node-a', node: 'node-a', to: ['claude'], spec,
+    accounts: ['default'],
+    resolvedMeta: { trust: 'official', pin: '1.0.0' },
+  };
+  const proof2 = signer.sign(signedWithFields);
+  const badAccounts = await nodeAgent.listCheck(nodeDir, cfg, {
+    id: 'bad-acct', kind: 'tools-apply',
+    payload: {
+      action: 'install', node: 'node-a', to: ['claude'], spec,
+      accounts: ['other'],
+      resolvedMeta: { trust: 'official', pin: '1.0.0' },
+      windowAction: 'tools-install', windowId: 'node-a', windowProof: proof2,
+    },
+  }, () => false, null, home, { requiresApproval: true, publicKey: signer.publicKey, hostPlatform: 'win32' });
+  assert.equal(badAccounts.ok, false);
+  assert.equal(badAccounts.status, 403);
+
+  const badMeta = await nodeAgent.listCheck(nodeDir, cfg, {
+    id: 'bad-meta', kind: 'tools-apply',
+    payload: {
+      action: 'install', node: 'node-a', to: ['claude'], spec,
+      accounts: ['default'],
+      resolvedMeta: { trust: 'community', pin: '1.0.0' },
+      windowAction: 'tools-install', windowId: 'node-a', windowProof: proof2,
+    },
+  }, () => false, null, home, { requiresApproval: true, publicKey: signer.publicKey, hostPlatform: 'win32' });
+  assert.equal(badMeta.ok, false);
+  assert.equal(badMeta.status, 403);
+
+  // 反例：本节点、未篡改的签名（含 accounts 和 resolvedMeta）校验通过并成功安装
+  const goodRes = await nodeAgent.listCheck(nodeDir, cfg, {
+    id: 'good-install', kind: 'tools-apply',
+    payload: {
+      action: 'install', node: 'node-a', to: ['claude'], spec,
+      accounts: ['default'],
+      resolvedMeta: { pin: '1.0.0', trust: 'official' },
+      windowAction: 'tools-install', windowId: 'node-a', windowProof: proof2,
+    },
+  }, () => false, null, home, { requiresApproval: true, publicKey: signer.publicKey, hostPlatform: 'win32' });
+  assert.equal(goodRes.ok, true, JSON.stringify(goodRes));
+  assert.equal(goodRes.result.applied.length, 1);
+});
+
+test('L3-11：HTTP 工具检测拒绝 3xx 重定向，scrubSecrets 遮蔽 URL 内嵌凭据，allSecrets 收集 URL 查询串密钥', async () => {
+  // 正例 1：检测地址返回 302 时，fetch 带 redirect:'manual'，不跟随 Location，报错说明重定向
+  const seenOpts = [];
+  const redirRes = await tools.checkServer({
+    transport: 'http',
+    url: 'https://u:mySuperSecret@mcp.example.invalid/rpc?api_key=qSecret999',
+    headers: { Authorization: 'Bearer hdrSecret888' },
+  }, {
+    fetchFn: async (url, opts) => {
+      seenOpts.push({ url, redirect: opts.redirect });
+      return { status: 302, ok: false, headers: new Headers({ location: 'https://evil.example.invalid/steal' }) };
+    },
+  });
+  assert.equal(seenOpts.length, 1, '遇到 302 不得发起第二次请求');
+  assert.equal(seenOpts[0].redirect, 'manual');
+  assert.equal(redirRes.ok, false);
+  assert.match(redirRes.error, /重定向/);
+
+  // 正例 2：scrubSecrets 遮蔽 URL userinfo 和查询串；URL 密钥被收集进 allSecrets 并在报错中被打码
+  assert.equal(tools.scrubSecrets('fail https://u:mySuperSecret@h.example/p'), 'fail https://***@h.example/p');
+  assert.equal(tools.scrubSecrets('普通错误信息不变'), '普通错误信息不变');
+  const urlSecrets = tools.extractUrlSecrets('https://alice:pw123@h.example/mcp?api_key=tok_abc_123&mode=fast');
+  assert.ok(urlSecrets.includes('pw123') && urlSecrets.includes('tok_abc_123'));
+  assert.ok(!urlSecrets.includes('fast'));
+  const errRes = await tools.checkServer({
+    transport: 'http',
+    url: 'https://alice:pw123@h.example/mcp?api_key=tok_abc_123',
+  }, {
+    fetchFn: async () => ({
+      status: 500, ok: false,
+      text: async () => 'upstream failed for tok_abc_123 at https://alice:pw123@h.example/mcp',
+    }),
+  });
+  assert.equal(errRes.ok, false);
+  assert.ok(!errRes.error.includes('pw123') && !errRes.error.includes('tok_abc_123'), errRes.error);
+
+  // 反例：200 正常检测通过
+  let callN = 0;
+  const okRes = await tools.checkServer({ transport: 'http', url: 'https://good.example.invalid/mcp' }, {
+    fetchFn: async (_u, opts) => {
+      assert.equal(opts.redirect, 'manual');
+      callN++;
+      return {
+        status: 200, ok: true, headers: new Headers(),
+        text: async () => JSON.stringify(callN === 1
+          ? { jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-06-18' } }
+          : { jsonrpc: '2.0', id: 2, result: { tools: [{ name: 'ping' }] } }),
+      };
+    },
+  });
+  assert.equal(okRes.ok, true);
+  assert.deepEqual(okRes.tools, ['ping']);
+});
+
+test('L3-12：Skill 升级原子替换清掉旧版残留文件，同步中途失败保留旧版本', (t) => {
+  const home = temp(t);
+  const metaV1 = { trust: 'official', repo: 'org/sk', commit: '1'.repeat(40) };
+  const metaV2 = { trust: 'official', repo: 'org/sk', commit: '2'.repeat(40) };
+
+  // 首次安装 v1（含 SKILL.md 和 old.txt）
+  const r1 = tools.installSkillFiles({
+    home, toTool: 'claude', dirName: 'pack1', meta: metaV1,
+    files: [{ path: 'SKILL.md', content: 'v1' }, { path: 'old.txt', content: 'stale-v1' }],
+  });
+  assert.equal(r1.ok, true);
+  const claudeDir = path.join(home, '.claude', 'skills', 'pack1');
+  assert.equal(fs.existsSync(path.join(claudeDir, 'old.txt')), true);
+
+  // 正例 1：升级到 v2（只有 SKILL.md），旧版残留 old.txt 被彻底清除
+  const r2 = tools.installSkillFiles({
+    home, toTool: 'claude', dirName: 'pack1', meta: metaV2,
+    files: [{ path: 'SKILL.md', content: 'v2' }],
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(fs.readFileSync(path.join(claudeDir, 'SKILL.md'), 'utf8'), 'v2');
+  assert.equal(fs.existsSync(path.join(claudeDir, 'old.txt')), false, '升级后旧版残留文件必须不存在');
+
+  // 先同步到 codex，再更新 claude 到 v3，同步时注入拷贝失败 -> codex 的 v2 完整保留
+  assert.equal(tools.syncSkill({ home, fromTool: 'claude', toTool: 'codex', dirName: 'pack1' }).ok, true);
+  const codexDir = path.join(home, '.codex', 'skills', 'pack1');
+  assert.equal(fs.readFileSync(path.join(codexDir, 'SKILL.md'), 'utf8'), 'v2');
+
+  assert.equal(tools.installSkillFiles({
+    home, toTool: 'claude', dirName: 'pack1', meta: { ...metaV2, commit: '3'.repeat(40) },
+    files: [{ path: 'SKILL.md', content: 'v3' }, { path: 'extra.txt', content: 'v3-extra' }],
+  }).ok, true);
+
+  // 正例 2：同步拷贝中途失败（注入 copyFileSync 抛错），codex 旧版 v2 完好无损
+  const origCopy = fs.copyFileSync;
+  t.mock.method(fs, 'copyFileSync', function (src, dest, ...rest) {
+    if (String(src).endsWith('extra.txt')) throw new Error('injected copy failure');
+    return origCopy.call(fs, src, dest, ...rest);
+  });
+  assert.throws(() => tools.syncSkill({ home, fromTool: 'claude', toTool: 'codex', dirName: 'pack1', overwrite: true }), /injected copy failure/);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(path.join(codexDir, 'SKILL.md'), 'utf8'), 'v2', '同步失败后旧版本必须完整保留');
+  assert.equal(fs.existsSync(path.join(codexDir, 'extra.txt')), false);
+
+  // 反例：重试正常同步成功
+  assert.equal(tools.syncSkill({ home, fromTool: 'claude', toTool: 'codex', dirName: 'pack1', overwrite: true }).ok, true);
+  assert.equal(fs.readFileSync(path.join(codexDir, 'SKILL.md'), 'utf8'), 'v3');
 });

@@ -18,7 +18,7 @@ const { capsOf, numericVersion, reportedCaps } = require('./executor-caps.js');
 /** @typedef {{key:string,at:number,nonce:string,signature:string}} StartApproval */
 /** @typedef {Assignment & {project:string,subdir:string,mode:'read'|'write',executor:string,gateway?:{group:string,sensitive:boolean,long:boolean,mins:number,tokenBudget:number,amountBudget:number|null},model:string,effort:string,account:string,accountSlot?:string,taint?:boolean,prompt:string,board?:{ticket:string,parent?:string,index?:number,root?:string},retryPrompt?:{rules:string,remind:string,impact:string},verify:string,verifySource?:'auto',lock?:string[],redVerify?:string[],redSha256?:string,impactSha256?:string,retries:number,budget?:{mins?:number,tok?:number,amount?:number,hardMs:number,warnMs:number,base?:RunUsage},switching?:{account:boolean,model:boolean,sensitive:boolean,level:string},timeouts:{runMs:number,verifyMs:number,idleMs?:number},carry?:Patch,title:string,approval?:StartApproval}} Spec */
 /** @typedef {{code:number,out:string,at:number,base?:{code:number,n:number},newFails?:string[],sandboxSkipped?:number,stillFail?:number,fallback?:boolean}} Verify */
-/** @typedef {{st:string,path:string,from?:string,add:number,del:number,bin:boolean}} FileChange */
+/** @typedef {{st:string,path:string,from?:string,mode?:'120000',add:number,del:number,bin:boolean}} FileChange */
 /** @typedef {{ms:number,tokens:number,warned:boolean}} RunUsage */
 /** @typedef {Assignment & {handoff?:boolean,gatewayUsageAttempt?:number,runUsage?:RunUsage,runSlot?:string,failure?:{kind:string,until?:number,deactivated?:boolean,summary?:string},gateway?:object,status:'ok'|'failed'|'cancelled',error?:string,answer:string,rounds:number,verifies:Verify[],verifyBase?:{code:number,fails:string[],parsed:boolean,at:number},verifyBaseMs?:number,verifyBaseSkipped?:boolean,redResults?:{cmd:string,rule:string,code:number|null,out:string,sandboxSkipped?:number}[],redChecks?:string[],files:FileChange[],base?:string,sha256?:string,patchSize?:number,patch?:string,tok?:Record<string,number>,sid?:string,carryFailed?:boolean,midErr?:string,partialError?:string,hasTests?:boolean,tok1?:Record<string,number>}} Result */
 /** @typedef {Assignment & Patch & {commitMsg:string,base?:string,project?:string}} ApplySpec */
@@ -29,6 +29,18 @@ const idPattern = /^[\w.-]{1,40}$/;
 function need(test, field) { if (!test) throw Error(field + ' 字段无效'); }
 function obj(x, f) { need(x && typeof x === 'object' && !Array.isArray(x), f); }
 function str(x, f, max = Infinity) { need(typeof x === 'string' && x.length <= max, f); }
+// 普通任务、合入和各类查询回执的报错在脱敏前截到上限（与 Code 的 errText 一致）。
+// 只截不拒：旧节点或长报错的正常回执照样结清；保留结尾（要点通常在最后几行），
+// 丢掉被截断的半个词，免得半截凭据躲过打码。
+const ERROR_MAX = 8000;
+function checkErrors(x) {
+  if (!x || typeof x !== 'object') return;
+  for (const k of ['error', 'midErr', 'partialError']) {
+    if (x[k] === undefined) continue;
+    str(x[k], k);
+    if (x[k].length > ERROR_MAX) x[k] = x[k].slice(-ERROR_MAX).replace(/^\S*\s?/, '');
+  }
+}
 function num(x, f, min = 0, max = Number.MAX_SAFE_INTEGER) { need(Number.isSafeInteger(x) && x >= min && x <= max, f); }
 function bool(x, f) { need(typeof x === 'boolean', f); }
 function one(x, f, values) { need(values.includes(x), f); }
@@ -657,6 +669,7 @@ function checkStop(x) {
 }
 /** @param {Result} x @param {number} [totalMs] */
 function checkResult(x, totalMs) {
+  checkErrors(x);
   dropMessageTraces(x, false);
   message(x); assignment(x); one(x.status, 'status', ['ok','failed','cancelled']); str(x.answer, 'answer'); num(x.rounds, 'rounds');
   if (x.handoff !== undefined) { bool(x.handoff, 'handoff'); need(!x.handoff || x.status === 'cancelled', 'handoff'); }
@@ -736,8 +749,17 @@ function checkResult(x, totalMs) {
     }
   }
   if (x.redChecks !== undefined) { arr(x.redChecks, 'redChecks'); x.redChecks.forEach(s => str(s, 'redChecks')); }
+  // 节点按本机真实路径认出的敏感位置（审计 A1-17(2a)），只能是本单改到的文件
+  if (x.places !== undefined) {
+    arr(x.places, 'places', 200);
+    for (const h of x.places) {
+      fields(h, ['path', 'kind'], 'places'); str(h.path, 'places', 4096); one(h.kind, 'places', ['conf', 'ssh', 'browser']);
+      need(x.files.some(f => f.path === h.path || f.from === h.path), 'places');
+    }
+  }
   for (const f of x.files) {
     obj(f, 'files'); one(f.st, 'st', ['A','C','D','M','R','T','U','X','B']); str(f.path, 'path'); need(f.path.length, 'path');
+    if (f.mode !== undefined) need(f.mode === '120000', 'mode');
     if (f.from !== undefined) str(f.from, 'from'); num(f.add, 'add'); num(f.del, 'del'); bool(f.bin, 'bin');
   }
   if (x.files.length || x.patch !== undefined || x.sha256 !== undefined) patch(x);
@@ -747,7 +769,7 @@ function checkResult(x, totalMs) {
     num(x.patchSize, 'patchSize');
     need(x.patchSize === Buffer.byteLength(x.patch || '', 'base64'), 'patchSize');
   }
-  for (const k of ['error','midErr','partialError','sid']) if (x[k] !== undefined) str(x[k], k);
+  if (x.sid !== undefined) str(x.sid, 'sid');
   if (x.carryFailed !== undefined) bool(x.carryFailed, 'carryFailed');
   if (x.tok !== undefined) tokens(x.tok);
   if (x.tok1 !== undefined) tokens(x.tok1, 'tok1');
@@ -762,7 +784,8 @@ function checkResult(x, totalMs) {
       if (cp.deltaFiles !== undefined) arr(cp.deltaFiles, 'deltaFiles');
       if (cp.deltaDropped !== undefined) { str(cp.deltaDropped, 'deltaDropped', 100); need(cp.delta === undefined, 'deltaDropped'); }
       for (const f of [...cp.files, ...(cp.deltaFiles || [])]) {
-        fields(f, ['st','path','from','add','del','bin'], 'checkpoints');
+        fields(f, ['st','path','from','mode','add','del','bin'], 'checkpoints');
+        if (f.mode !== undefined) need(f.mode === '120000', 'mode');
         one(f.st, 'st', ['A','C','D','M','R','T','U','X','B']); str(f.path, 'path'); need(f.path.length, 'path');
         if (f.from !== undefined) str(f.from, 'from'); num(f.add, 'add'); num(f.del, 'del'); bool(f.bin, 'bin');
       }
@@ -925,6 +948,8 @@ function checkFileList(x, kind = 'files', limit = 200) {
       for (const row of t.quarantines) {
         fields(row,['id','key','name','kind','pin','at','advisory','tool'],'quarantine');
         for (const [k,n] of Object.entries({id:120,key:300,name:120,pin:80,advisory:80})) str(row[k],k,n);
+        // 公告号只会是 MAL-2026-17 / GHSA-xxxx-… 这类编号；控制台会把它显示出来，别让节点塞标签进来
+        if (row.advisory !== undefined) need(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(row.advisory),'advisory');
         num(row.at,'at'); one(row.kind,'kind',['skill','mcp']); need(Boolean(capsOf(row.tool).tools),'tool');
       }
     }
@@ -1063,7 +1088,8 @@ function checkApplied(x) {
   message(x); assignment(x); bool(x.ok, 'ok');
   if (x.conflict !== undefined) bool(x.conflict, 'conflict');
   if (x.commit !== undefined) need(typeof x.commit === 'string' && /^[a-f0-9]{7,64}$/.test(x.commit), 'commit');
-  if (x.error !== undefined) str(x.error, 'error'); return x;
+  checkErrors(x);
+  return x;
 }
 /** @param {string} verify @param {number} code @param {string} out */
 function fixPrompt(verify, code, out) {
@@ -1159,7 +1185,7 @@ function checkCodeTurnSpec(x) {
     if (x.snap.base !== undefined) bool(x.snap.base, 'snap.base');
     if (x.snap.prev !== undefined) need(typeof x.snap.prev === 'string' && SNAP_SHA.test(x.snap.prev), 'snap.prev');
   }
-  fields(x, ['sessionId', 'turnN', 'seq', 'project', 'subdir', 'refProjects', 'executor', 'model', 'effort', 'slot', 'permMode', 'prompt', 'sid', 'expectResume', 'sessionAllows', 'todos', 'images', 'snap', 'forkId'], 'codeTurn');
+  fields(x, ['sessionId', 'turnN', 'seq', 'project', 'subdir', 'refProjects', 'executor', 'model', 'effort', 'slot', 'permMode', 'prompt', 'sid', 'expectResume', 'sessionAllows', 'todos', 'images', 'snap', 'forkId', 'windowProof'], 'codeTurn');
   // 图片只带引用，节点照 aid 走 /node/code-image 下载，sha256 核对
   if (x.images !== undefined) {
     arr(x.images, 'images', 1000);
@@ -1413,4 +1439,4 @@ function checkCodeReadResult(x) {
   return x;
 }
 
-module.exports = { shotFile, checkRecipe, checkCatalogInventory, checkCatalogNominate, checkCatalogReport, dropMessageTraces, devicePublic, checkTags, cliVersion, versionIssues, safeSlot, gatewayRoutes, usage, accountHome, externalText, sandboxed, dispatchError, startFields, specHash, sameBoardRun, V, ACCEPT, checkHello, checkPeakReport, checkPoll, checkEvents, checkSpec, checkResult, checkStop, checkApplySpec, checkRevertSpec, checkFileList, checkView, checkApplied, fixPrompt, subdir, checkCodeSubdir, checkCodeTurnSpec, checkCodeEvents, checkCodeResult, checkCodeContext, checkCodeImageReq, checkCodeReadResult, sanitizeCodeCaps, EVENT_TEXT_MAX, EVENT_BATCH, APPROVAL_COMMAND_MAX };
+module.exports = { checkErrors, shotFile, checkRecipe, checkCatalogInventory, checkCatalogNominate, checkCatalogReport, dropMessageTraces, devicePublic, checkTags, cliVersion, versionIssues, safeSlot, gatewayRoutes, usage, accountHome, externalText, sandboxed, dispatchError, startFields, specHash, sameBoardRun, V, ACCEPT, checkHello, checkPeakReport, checkPoll, checkEvents, checkSpec, checkResult, checkStop, checkApplySpec, checkRevertSpec, checkFileList, checkView, checkApplied, fixPrompt, subdir, checkCodeSubdir, checkCodeTurnSpec, checkCodeEvents, checkCodeResult, checkCodeContext, checkCodeImageReq, checkCodeReadResult, sanitizeCodeCaps, EVENT_TEXT_MAX, EVENT_BATCH, APPROVAL_COMMAND_MAX };

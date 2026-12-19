@@ -6,6 +6,7 @@ const { fixture } = require('./helpers/loop-window.js');
 test('手机 api / vps 只用电脑通道，保留调用位置、正文、拒绝和吊销的错误码，电脑原路发 JSON', async () => {
   const calls = [], web = [];
   const h = fixture({
+    location: { hostname: '127.0.0.1' },
     LoopPhone: { async request(url, options) {
       calls.push({ url, options });
       if (url.includes('/config')) throw Object.assign(Error('这一步要到电脑上做'), { code: 'pc_only' });
@@ -61,6 +62,7 @@ test('六处直接请求和媒体 src 都进手机入口，测速、远程声音
     fmtBytes: String, ACTS: {}, Element: class {}, fmtDay: String, FL: { nodes: [] }, LPT: { page() {} },
   });
   h.add('dk-quality', { value: 'auto' });
+  h.part('app.js', 'async function api(', '// 页面轮询');
   h.part('app.js', 'async function measureLink(', 'function desktopUrl(');
   await h.ctx.measureLink(true);
   h.part('app.js', 'const audio = {', "$('#dk-mode').addEventListener");
@@ -72,7 +74,7 @@ test('六处直接请求和媒体 src 都进手机入口，测速、远程声音
   h.add('fs-uploads', { prepend() {} });
   h.add('.st');
   h.ctx.document.createElement = tag => h.add(tag, { querySelector: () => ({}), load() {} });
-  h.part('app.js', 'function upload(file,', "$('#fs-file').addEventListener");
+  h.part('app.js', 'async function upload(file,', "$('#fs-file').addEventListener");
   await h.ctx.upload(file, false);
   const code = h.load('code', 'addImg');
   code.addImg(file, 'unfocused');

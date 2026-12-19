@@ -6,9 +6,69 @@
 // - 严格锁版本白名单（npx -y pkg@X.Y.Z / uvx pkg==X.Y.Z / http(s) / Skill 40 位 commit）
 // - Skill 由服务端按锁定提交号自行拉取完整字节内容，超上限整包拒装
 
+const fs = require('node:fs');
 const path = require('node:path');
 const toml = require('./tools-toml.js');
 const tools = require('./tools.js');
+
+const DEFAULT_BLOCKLIST = (() => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(__dirname, 'tools-refresh', 'seeds.json'), 'utf8'));
+    return raw && typeof raw.blocklist === 'object' && !Array.isArray(raw.blocklist) ? raw.blocklist : {};
+  } catch {
+    return {};
+  }
+})();
+
+function normalizeBlocklistMap(blocklist) {
+  const out = new Map();
+  if (!blocklist || typeof blocklist !== 'object') return out;
+  for (const [rawKey, reason] of Object.entries(blocklist)) {
+    if (!rawKey || typeof reason !== 'string') continue;
+    const low = rawKey.trim().toLowerCase();
+    if (low.startsWith('pypi:')) out.set('pypi:' + tools.normalizePypiName(low.slice(5)), reason);
+    else if (low.startsWith('uvx:')) out.set('uvx:' + tools.normalizePypiName(low.slice(4)), reason);
+    else out.set(low, reason);
+  }
+  return out;
+}
+
+function findBlocklistReason(parsed, spec, entry, blocklist = DEFAULT_BLOCKLIST) {
+  const map = normalizeBlocklistMap(blocklist);
+  if (!map.size) return '';
+  const repos = [parsed?.repo, spec?.repo, entry?.repo]
+    .filter(r => typeof r === 'string' && r.trim())
+    .map(r => r.trim().toLowerCase());
+  const subdir = String(parsed?.subdir || spec?.subdir || entry?.subdir || '').replace(/^\/+|\/+$/g, '').toLowerCase();
+  for (const r of repos) {
+    if (map.has(r)) return map.get(r);
+    if (subdir) {
+      const full = r + '/' + subdir;
+      if (map.has(full)) return map.get(full);
+      for (const [k, reason] of map) {
+        if (k.startsWith(r + '/') && full.startsWith(k + '/')) return reason;
+      }
+    }
+  }
+  if (parsed?.kind === 'mcp') {
+    if (parsed.runner === 'npx' && parsed.packageName) {
+      const k = 'npm:' + parsed.packageName.toLowerCase();
+      if (map.has(k)) return map.get(k);
+    }
+    if (parsed.runner === 'uvx' && parsed.packageName) {
+      const norm = tools.normalizePypiName(parsed.packageName);
+      if (map.has('pypi:' + norm)) return map.get('pypi:' + norm);
+      if (map.has('uvx:' + norm)) return map.get('uvx:' + norm);
+    }
+    if (parsed.transport === 'http' && parsed.url) {
+      try {
+        const host = new URL(parsed.url).hostname.toLowerCase();
+        if (map.has('host:' + host)) return map.get('host:' + host);
+      } catch { /* 无效 URL 在前序解析阶段已拦截 */ }
+    }
+  }
+  return '';
+}
 
 const DEFAULT_REGISTRY_URL = 'https://registry.modelcontextprotocol.io/v0/servers?limit=100';
 const DEFAULT_GITHUB_API = 'https://api.github.com';
@@ -70,6 +130,7 @@ function validateInstallSpec(spec, {
   hasEnv = false,
   curated = directoryMod.seed,
   registryItems = [],
+  blocklist = DEFAULT_BLOCKLIST,
 } = {}) {
   // 1. 先过严格的锁版本与白名单校验（忽略请求自带的 pin / trust）
   let parsed;
@@ -77,8 +138,10 @@ function validateInstallSpec(spec, {
   catch (err) { throw Object.assign(err, { rules: ['H-PIN'] }); }
 
   const entry = directoryMod.match(curated,spec);
+  const blockReason = findBlocklistReason(parsed, spec, entry, blocklist);
+  if (blockReason) throw fault(409, '该工具已被列入封禁名单：' + blockReason, { rules: ['A-MAL'] });
   const pin = parsed.commit || parsed.pin;
-  const blocked = curated.find(e => hits(e).some(hit => hit.pin === pin) &&
+  const blocked = curated.find(e => hits(e).some(hit => tools.samePinnedVersion(hit.pin, pin)) &&
     (parsed.kind === 'mcp' ? e.kind === 'mcp' && catalogEntryKey(e) === parsed.canonicalKey :
       e.kind !== 'mcp' && e.repo?.toLowerCase() === parsed.repo.toLowerCase()));
   if (blocked) throw fault(409, blocked.reason || '锁定版本命中恶意公告', { rules: ['A-MAL'] });
@@ -539,7 +602,7 @@ function createCatalog({
   }
 
   // 批注 13：服务端按锁定的提交号自行列树并逐字节拉取，绝不信请求自带的 files，超上限整包拒装
-  async function fetchSkillBundle({ repo, commit, subdir = '' }) {
+  async function skillTargets({ repo, commit, subdir = '' }) {
     const cleanCommit = String(commit || '').trim();
     if (!SHA40_RE.test(cleanCommit)) throw fault(400, '要锁定版本：Skill 必须锁到 40 位提交号');
     if (!tools.isSafeRepoName(repo)) throw fault(400, 'GitHub 仓库名无效');
@@ -589,7 +652,20 @@ function createCatalog({
     if (!targets.some(t => t.rel === 'SKILL.md')) {
       throw fault(404, '仓库指定提交中未找到 SKILL.md');
     }
+    return { targets, owner, repoName, cleanCommit };
+  }
 
+  // 窗口独立向锁定提交查树，不信控制面或请求传来的清单，也不用再下载一遍文件。
+  async function fetchSkillManifest(spec) {
+    const { targets } = await skillTargets(spec);
+    return targets.map(({ rel, sha }) => {
+      if (!SHA40_RE.test(sha)) throw fault(502, '缺少 Skill 文件的 Git 对象标识');
+      return [rel, sha.toLowerCase()];
+    });
+  }
+
+  async function fetchSkillBundle(spec) {
+    const { targets, owner, repoName, cleanCommit } = await skillTargets(spec);
     const out = [];
     let actualTotal = 0;
     for (const t of targets) {
@@ -621,7 +697,7 @@ function createCatalog({
       return { ...entry, members: entry.members.map(({descriptionZh, ...member}) => member) };
     },
     inspectGithubRepo,
-    fetchSkillBundle,
+    fetchSkillBundle, fetchSkillManifest,
     resolveTrust,
     validateInstallSpec: validateSpec,
     curated,

@@ -6,6 +6,7 @@ const cp = require('node:child_process');
 const { ID } = require('../flow-chat-agy.js');
 const { capsOf } = require('../executor-caps.js');
 const flowChat = require('../flow-chat.js');
+const { waitFor } = require('./helpers/wait-for.js');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn) {
   const end = Date.now() + 8000;
@@ -39,7 +40,10 @@ function harness(t, extra = {}) {
   const get = async id => (await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id })))[1];
   const done = id => until(async () => { const c = await get(id); return !c.running && c; });
   const trace = i => fs.existsSync(runs[i].file) ? fs.readFileSync(runs[i].file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
-  t.after(async () => { await sleep(350); fs.rmSync(tmp, { recursive: true, force: true }); });
+  t.after(async () => {
+    await waitFor(() => runs.every(r => r.child.exitCode !== null || r.child.signalCode !== null), { timeout: 5000, step: 10, message: '等待 ACP 子进程退出超时' });
+    await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  });
   return { runs, state, usage, cleaned, jobs, project, slotHome, conf, post, get, done, trace, chat };
 }
 test('主控逐轮 new/resume、会话级 flow、槽位环境和空 cwd；删除只清对话目录', async t => {

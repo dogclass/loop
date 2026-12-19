@@ -108,10 +108,11 @@ async function setup(t, ai = true) {
     while (jobs().some(j => j.pendingConcat) && Date.now() < end) await delay(10);
     assert.equal(jobs().some(j => j.pendingConcat), false);
   };
-  const get = async (p, id, who = 'console') => ok(await f.handle(p, 'GET', new URLSearchParams(id ? { id } : {}), who === 'phone' ? undefined : () => ({}), who)); // 手机的读请求不许带正文
+  const app = { app: true }; // 按「用回环 App 扫码」配的手机算（浏览器配对的限制见 phone-tiers 审计 C4-1 用例）
+  const get = async (p, id, who = 'console') => ok(await f.handle(p, 'GET', new URLSearchParams(id ? { id } : {}), who === 'phone' ? undefined : () => ({}), who, null, app)); // 手机的读请求不许带正文
   const detail = (id, who) => get('/flow/job', id, who);
   const needs = async who => (await get('/flow/summary', null, who)).needs;
-  const post = (p, body, who = 'console') => f.handle(p, 'POST', new URLSearchParams(), () => body, who);
+  const post = (p, body, who = 'console') => f.handle(p, 'POST', new URLSearchParams(), () => body, who, null, app);
   const action = (id, action, args = {}, who) => post('/flow/action', { id, action, ...args }, who);
   const request = (recipe, extra) => post('/flow/jobs', { node, project: project.id, mode: 'write', executor: ai ? 'codex' : '',
     prompt: '处理选中的视频', needs_approval: true, recipe, ...extra });

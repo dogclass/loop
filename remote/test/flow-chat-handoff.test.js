@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 const { deferred } = require('./helpers/deferred.js');
+const { waitFor } = require('./helpers/wait-for.js');
 const cp = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -13,7 +14,7 @@ const { ID } = require('../flow-chat-agy.js');
 
 function fixture(t) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'chat-handoff-')));
-  const conf = path.join(home,'conf'), runs = [];
+  const conf = path.join(home,'conf'), runs = [], children = [];
   fs.mkdirSync(path.join(conf,'flow'),{recursive:true});
   const state = { loggedIn:true };
   const chat = flowChat({HOME:home,CONF_DIR:conf,NAME_RE:/^[\w-]+$/,platformName:'win32',bin:'fake-claude',
@@ -23,7 +24,11 @@ function fixture(t) {
       async finish() {},
     },
     spawn(cmd,args,opts) {
-      if (cmd === 'fake-agy') return cp.spawn(process.execPath,[path.join(__dirname,'helpers/acp-agent.js'),'agy-plain-reply','plain',path.join(home,'trace')],opts);
+      if (cmd === 'fake-agy') {
+        const child = cp.spawn(process.execPath,[path.join(__dirname,'helpers/acp-agent.js'),'agy-plain-reply','plain',path.join(home,'trace')],opts);
+        children.push(child);
+        return child;
+      }
       const child = new EventEmitter(); child.stderr = new EventEmitter(); child.stdout = new EventEmitter();
       runs.push({cmd,args,child});
       if (cmd === 'fake-claude') setImmediate(()=>{
@@ -39,7 +44,10 @@ function fixture(t) {
     while (Date.now()<end) { const c=await get(id); if (!c.running && predicate(c)) return c; await delay(10); }
     assert.fail('等待对话结束超时');
   }
-  t.after(async()=>{await delay(350);fs.rmSync(home,{recursive:true,force:true});});
+  t.after(async()=>{
+    await waitFor(()=>children.every(c=>c.exitCode!==null || c.signalCode!==null),{timeout:5000,step:10,message:'等待 ACP 子进程退出超时'});
+    await fs.promises.rm(home,{recursive:true,force:true,maxRetries:20,retryDelay:50});
+  });
   return {call,get,done,state,runs,home,chat};
 }
 for (const target of [ID,'claude']) test('跨家交给 '+target+'，摘要、排队和从旧对话发送',async t=>{

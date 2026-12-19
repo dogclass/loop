@@ -37,6 +37,67 @@ function fakeCode() {
 }
 const form = { action: 'save', kind: 'code', executor: 'claude', prompt: '体检一下', title: '每日体检', every_minutes: 60 };
 
+test('MCP 不得保存、改写、启用或手动运行 Code 定时任务，控制台仍能正常开会话', async t => {
+  const { f, root } = setup(t);
+  await nodesUp(f, root);
+  const code = fakeCode();
+  f.setCodeSched(code);
+  const mcp = data => f.handle('/flow/schedules', 'POST', new URLSearchParams(), () => ({ ...data, from: 'page', by: 'page' }), 'mcp');
+  assert.equal((await mcp({ ...form, cwd: root, permMode: 'auto' }))[0], 403);
+  assert.equal(f._t.scheds().length, 0);
+  const [status, saved] = await api(f, { ...form, cwd: root, on: false });
+  assert.equal(status, 200, saved.error);
+  for (const b of [{ ...form, cwd: root }, { ...form, kind: undefined, executor: 'codex', cwd: root },
+    { action: 'enable' }, { action: 'run', kind: 'read' }]) {
+    const [c, e] = await mcp({ ...b, id: saved.id });
+    assert.equal(c, 403);
+    assert.match(e.error, /Code 会话/);
+  }
+  assert.equal(f._t.scheds()[0].on, false);
+  assert.equal(code.calls.length, 0);
+  const [rc, result] = await api(f, { action: 'run', id: saved.id });
+  assert.equal(rc, 200, result.error);
+  assert.equal(result.code, 'cs1');
+  assert.equal(code.calls[0].permMode, 'auto');
+});
+
+test('旧版 MCP 创建的 Code 定时任务重启到点仍受限，在控制台重新确认保存后可以跑', async t => {
+  const { f, root } = setup(t, [{ id: 'sOld', by: 'claude', kind: 'code', when: { kind: 'every', mins: 60 },
+    on: true, next: Date.now() - 1, job: { node: 'local-pc', project: 'demo', executor: 'claude', prompt: '旧任务' } }]);
+  await nodesUp(f, root);
+  const code = fakeCode();
+  f.setCodeSched(code);
+  await f._t.tick();
+  assert.equal(code.calls.length, 0);
+  assert.match(f._t.scheds()[0].note, /控制台核对/);
+  assert.equal((await api(f, { action: 'run', id: 'sOld' }))[0], 403);
+  const [status, updated] = await api(f, { ...form, cwd: root, id: 'sOld' });
+  assert.equal(status, 200, updated.error);
+  assert.equal(updated.by, 'page');
+  assert.equal((await api(f, { action: 'run', id: 'sOld' }))[1].code, 'cs1');
+});
+
+test('反重力主控定时检查失败后派单仍有来源、终审和用户批准，普通控制台派单不加终审', async t => {
+  for (const source of ['mcp', 'console']) {
+    const { f, root } = setup(t);
+    await nodesUp(f, root);
+    const [c, saved] = await f.handle('/flow/schedules', 'POST', new URLSearchParams(), () => ({
+      ...form, kind: undefined, executor: 'codex', cwd: root, check: 'npm test', via: '反重力', mode: 'write', needs_approval: false,
+    }), source);
+    assert.equal(c, 200, saved.error);
+    const s = f._t.scheds()[0];
+    const running = f._t.runCheck(s, false);
+    const [v] = (await f.nodes.handle('local-pc', '/node/poll', { v: 1, running: [] })).verifyChecks;
+    await f.nodes.handle('local-pc', '/node/verify-check', { v: 1, id: v.id, code: 1, out: 'fixture failure' });
+    await running;
+    const [job] = f._t.jobs();
+    assert.ok(job, s.note);
+    assert.equal(job.via, source === 'mcp' ? '反重力' : '');
+    assert.equal(Boolean(job.finalWant), source === 'mcp');
+    if (source === 'mcp') assert.equal(job.needsApproval, true);
+  }
+});
+
 test('定时开 Code 会话：没接 Code 会话拒绝；本机项目按路径开，权限档默认自动，别的节点拒绝', async (t) => {
   const { f, root } = setup(t);
   await nodesUp(f, root);
@@ -167,8 +228,9 @@ test('定时任务、模板和配置保存失败，接口报错且原值不动',
     assert.deepEqual(list.list.map(x => x.name), ['模板']);
   }
   const original = structuredClone(f.cfg());
+  const sign = require('./fixtures/window.js').testWindow(path.join(root, 'conf'));
   disk.file = 'config.json';
-  assert.match((await post('autopick', { sensitive: ['abc'] }))[1].error, /配置没写进去/);
+  assert.match((await post('autopick', sign({ action: 'autopick', id: 'autopick', sensitive: ['abc'] })))[1].error, /配置没写进去/);
   assert.match((await post('config', { retries: 3, auto_retry: false, patrol_mins: 9, isolation: 'paused' }))[1].error, /配置没写进去/);
   assert.deepEqual(f.cfg(), original);
 });

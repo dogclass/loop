@@ -3,7 +3,11 @@
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 async function api(p, body) {
-  const r = await fetch(p, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  if (globalThis.LoopPhone || document.documentElement?.dataset?.phone === '1' ||
+      !/^(?:127\.0\.0\.1|localhost|vpsc-[a-f0-9]{32}\.localhost)$/.test(location.hostname) ||
+      !p.startsWith('/api/setup/')) throw Error('请从本机程序打开搭建向导。');
+  const opts = body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+  const r = await fetch(p, { ...opts, mode: 'same-origin', redirect: 'error' }); // guard:ok 发行版向导未加载主界面，只访问本机同源 /api/setup/ 接口，禁止重定向
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(j.error || 'HTTP ' + r.status); e.code = j.code; throw e; }
   return j;

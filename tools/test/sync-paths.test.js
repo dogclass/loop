@@ -13,15 +13,20 @@ function fixture(t) {
   for (const dir of [root, outside]) fs.mkdirSync(dir);
   const copy = 'file.sync-conflict-20261128-090000-ABCDEFG.md';
   const writes = [];
+  const pair = { local: 'l', remote: 'r', home: '/home/test' };
+  const folder = { id: 'id', path: root, paused: false, type: 'sendreceive', devices: [{ deviceID: 'l' }, { deviceID: 'r' }] };
+  const cfg = { sync: { folders: { id: { localPath: root, localDevice: 'l', remoteDevice: 'r' } } } };
   const api = syncFolders({
-    ids: () => ({ local: 'l', remote: 'r', home: '/home/test' }),
+    getCfg: () => cfg,
+    ids: () => ({ ...pair }),
     lrest: async (method, url) => {
       if (method !== 'GET') writes.push(url);
-      return url === '/rest/config/folders' ? [] : { path: root };
+      return url === '/rest/config/folders' ? [folder] : folder;
     },
     rrest: async () => [],
+    log: () => {},
   });
-  return { api, root, outside, copy, writes };
+  return { api, root, outside, copy, writes, pair, folder, cfg };
 }
 
 async function checkLink(t, type) {
@@ -56,4 +61,29 @@ test('冲突替换检查两端，普通副本能改名到不存在的正文', as
   fs.writeFileSync(path.join(root, copy), 'next');
   await api.resolveConflict({ folder: 'id', copy, keep: 'orig' });
   assert.equal(fs.existsSync(path.join(root, copy)), false);
+});
+
+test('冲突只列当前设备对，切换设备、目录改向或设置未完成时不能删改副本', async t => {
+  const { api, root, outside, copy, pair, folder, cfg } = fixture(t);
+  const resolve = keep => api.resolveConflict({ folder: folder.id, copy, keep });
+  for (const dir of [root, outside]) fs.writeFileSync(path.join(dir, copy), '保留');
+  assert.equal((await api.conflicts())[0].copy, copy);
+  pair.remote = 'other';
+  assert.deepEqual(await api.conflicts(), []);
+  await assert.rejects(resolve('orig'), /设备/);
+  pair.remote = 'r';
+  folder.path = outside;
+  assert.deepEqual(await api.conflicts(), [], '路径改向的文件夹不列冲突，也不让整页报错');
+  await assert.rejects(resolve('copy'), /路径/);
+  folder.path = root;
+  folder.type = 'sendonly';
+  await assert.rejects(resolve('orig'), /方向/);
+  folder.type = 'sendreceive';
+  cfg.sync.pending = { id: { items: [{ id: folder.id }] } };
+  assert.deepEqual(await api.conflicts(), []);
+  await assert.rejects(resolve('copy'), /未完成/);
+  for (const dir of [root, outside]) {
+    assert.equal(fs.readFileSync(path.join(dir, copy), 'utf8'), '保留');
+    assert.equal(fs.existsSync(path.join(dir, 'file.md')), false);
+  }
 });

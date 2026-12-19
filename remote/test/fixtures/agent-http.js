@@ -18,7 +18,8 @@ function agentServer(a) {
     './flow.js': () => ({ get nodes() { return a.f.nodes; }, handle: (...args) => a.f.handle(...args), setChatStats() {} }),
     './workbench.js': services, './notify.js': services, './push.js': services, './sessions.js': services,
     './flow-chat.js': services, './feishu-app.js': services, './shadow.js': services, './ai.js': services,
-    './quota-watch.js': services, './brief.js': services, './ops.js': services
+    './quota-watch.js': services, './brief.js': services, './ops.js': services,
+    ...a.mocks,
   };
   require('node:vm').compileFunction(fs.readFileSync(script, 'utf8').replace(/^#!.*\n/, ''), ['require', '__dirname'])(
     id => mocks[id] || load(id), path.dirname(script));

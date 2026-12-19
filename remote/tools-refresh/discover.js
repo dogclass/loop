@@ -81,7 +81,7 @@ function repoEntry(repo, kind, description, review) {
 }
 // 每个来源的分页游标独立落盘，搜索额度耗尽后继续未完成的页。
 async function discover(io, state, review, failures, reject = () => {}, existing) {
-  const cut = new Date(io.now() - params.activeDays * day).toISOString();
+  const cut = new Date(Math.floor((io.now() - params.activeDays * day) / 3600000) * 3600000).toISOString().replace(/\.\d{3}Z$/, 'Z');
   const tasks = [{
     type: 'registry'
   }, ...seeds.collections.map(c => ({

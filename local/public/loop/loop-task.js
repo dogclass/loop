@@ -347,7 +347,7 @@
   async function closeTab(id) {
     const j = jobOf(id), s = (FL.detail[id] && FL.detail[id].status) || (j && j.status) || '';
     if (live(s) && !UX.waiting(s)) {
-      const v = await ask('关掉这个标签？', { text: `「${esc((j && j.title) || id)}」还在做。`, ok: '关闭标签', cancel: '先不关',
+      const v = await ask('关掉这个标签？', { text: `「${(j && j.title) || id}」还在做。`, ok: '关闭标签', cancel: '先不关',
         fields: [{ name: 'how', label: '这一单', value: 'keep', options: [['keep', '后台继续跑（只关标签）'], ['stop', '停止任务并关闭']] }] });
       if (!v) return;
       if (v.how === 'stop') {
@@ -871,7 +871,7 @@
     const E = T.edit; if (!E) return true;
     if (E.saving) return false;
     if (E.text !== E.orig) {
-      const v = await ask('放弃这次修改？', { text: `「${esc(E.p)}」改的内容还没保存，放弃就没了。`, ok: '放弃修改', cancel: '继续改' });
+      const v = await ask('放弃这次修改？', { text: `「${E.p}」改的内容还没保存，放弃就没了。`, ok: '放弃修改', cancel: '继续改' });
       if (!v || T.edit !== E) return false;
     }
     T.edit = null; PV.key = ''; return true;
@@ -1336,7 +1336,7 @@
   // 单上「改」：先不带子项目问一次，服务端列出同一文件夹里别的子项目，点一个就取消原单（没跑完的话）在那里重做
   async function restoreJob() {
     const id = T.job, d = (FL.detail || {})[id] || {}, origin = flOrigin(id);
-    const ok = await ask('恢复原样？', { text: `这一单改过的脚本、字幕等小文件会撤回，<span class="mono">输出/${esc(id)}/</span> 整个文件夹会删掉。原片跑的时候是只读的，不受影响。`, ok: '恢复原样' });
+    const ok = await ask('恢复原样？', { html: `这一单改过的脚本、字幕等小文件会撤回，<span class="mono">输出/${esc(id)}/</span> 整个文件夹会删掉。原片跑的时候是只读的，不受影响。`, ok: '恢复原样' });
     if (!ok || !origin.valid()) return;
     await vps('/flow/action', { method: 'POST', body: { id, action: 'restore', ...(d.appliedHash || d.sha256 ? { sha256: d.appliedHash || d.sha256 } : {}) } });
     toast('正在恢复：删完输出会写在这一单的记录里', 'ok');
@@ -1755,7 +1755,7 @@
     if (!m) return null;
     const dir = m[1].trim();
     return (async () => {
-      const ok = await ask('这个文件夹还没开放给回环', { text: `<span class="mono">${esc(dir)}</span><br>请只添加要处理的工作文件夹，不要选系统、账号或配置目录。之后可以到「设置 → 这台电脑」移除。`, ok: '把它加成项目' });
+      const ok = await ask('这个文件夹还没开放给回环', { html: `<span class="mono">${esc(dir)}</span><br>请只添加要处理的工作文件夹，不要选系统、账号或配置目录。之后可以到「设置 → 这台电脑」移除。`, ok: '把它加成项目' });
       return !!(ok && await addLocalProject(dir).catch((err) => { toast(friendlyErr(err), 'err'); return ''; }));
     })();
   }
@@ -1774,7 +1774,7 @@
     let dir = typeof preset === 'string' ? UX.folderPath(preset) : ''; // 点按钮时会传进事件对象，只认字符串
     if (!dir) try { dir = (await nodeApi({ action: 'pick-dir' })).path || ''; if (!dir) return ''; }
     catch (e) {
-      const v = await ask('添加本地项目', { text: esc(friendlyErr(e)) + '<br>' + esc(UX.folderHelp),
+      const v = await ask('添加本地项目', { text: friendlyErr(e) + '\n' + UX.folderHelp,
         fields: [{ name: 'path', label: '文件夹路径', required: true }], ok: '添加' });
       dir = v && UX.folderPath(v.path); if (!dir) return '';
     }
@@ -1782,7 +1782,7 @@
     try { r = await nodeApi({ action: 'add-project', path: dir }); }
     catch (e) {
       const m = friendlyErr(e), help = (ADD_HELP.find(([re]) => re.test(m)) || [])[1];
-      await ask('没能添加这个文件夹', { text: `<span class="mono">${esc(dir)}</span><br>${help || esc(m)}`, ok: '知道了' });
+      await ask('没能添加这个文件夹', { html: `<span class="mono">${esc(dir)}</span><br>${help || esc(m)}`, ok: '知道了' }); // guard:ok help 是 ADD_HELP 里的常量 HTML，否则 esc(m)
       return '';
     }
     const p = r?.config?.projects?.find((x) => x.id === r.added);

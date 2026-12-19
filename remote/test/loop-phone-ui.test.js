@@ -1847,8 +1847,8 @@ test('E13 首屏右滑批准：确认框留着，只问一句人话和要改什�
   assert.equal(lbl.textContent, '等你确认…');
   assert.match(h.phone.slideHtml({ label: '批准', act: 'nd-approve', id: 'j1' }), /等你确认…/);
   assert.equal(asks[0].title, '确定让它改文件吗？');
-  assert.equal(asks[0].opts.text, '「改排版」改 2 个文件，合进 notes');
-  assert.doesNotMatch(asks[0].opts.text + asks[0].opts.title, /指纹|SHA-256|[0-9a-f]{64}/);
+  assert.equal(asks[0].opts.html, '「改排版」改 2 个文件，合进 notes');
+  assert.doesNotMatch(asks[0].opts.html + asks[0].opts.title, /指纹|SHA-256|[0-9a-f]{64}/);
   assert.equal(calls.filter((c) => c.url === '/flow/action').length, 0, '没点确定不发批准');
 
   // 2) 点确定：这时才换成「正在提交…」，请求带的还是确认前读到的那版指纹
@@ -1874,7 +1874,7 @@ test('E13 首屏右滑批准：确认框留着，只问一句人话和要改什�
   const desk = h.ctx.ACTS['nd-approve']({ dataset: { id: 'j1' } });
   await ticks();
   assert.equal(asks.at(-1).title, '把这版改动合并到真目录？');
-  assert.match(asks.at(-1).opts.text, new RegExp('SHA-256.*' + sha));
+  assert.match(asks.at(-1).opts.html, new RegExp('SHA-256.*' + sha));
   answer(false);
   await desk;
 });

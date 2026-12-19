@@ -118,3 +118,59 @@ test('定时任务还在用的流程不能删（防删了流程留下每次都�
   const [, l2] = await h.api.handle('/flow/pipes', 'GET', new URLSearchParams());
   assert.ok(!l2.list.some((x) => x.id === p.id));
 });
+
+test('L1-08 流水线终态补齐与 commit 步骤取消后不再提交', async (t) => {
+  // 正例 1：等批准的上游单变成 failed / cancelled / timeout 时，流水线进入 failed 终态而不是卡在 waiting
+  for (const [st, expectRe] of [['failed', /失败/], ['cancelled', /已取消/], ['timeout', /已超时/]]) {
+    const h = harness(t, 'npm test');
+    const [, r0] = await h.post('/flow/pipes', { action: 'run', name: '验收先行', prompt: '加函数', cwd: '/tmp/x' });
+    await h.api._tick();
+    const [tj] = h.created;
+    tj.status = 'awaiting'; tj.files = [{ st: 'A', path: 'test/a.test.js' }];
+    await h.api._tick();
+    assert.equal((await h.run(r0.id)).status, 'waiting');
+    tj.status = st; tj.error = 'boom';
+    await h.api._tick();
+    const ended = await h.run(r0.id);
+    assert.equal(ended.status, 'failed', `${st} 应让流水线结束`);
+    assert.match(ended.why, expectRe);
+  }
+
+  // 正例 2：commit 步骤 await 期间取消 run，最终不发生 commit
+  let releaseApprove, approveEntered;
+  const entered = new Promise((r) => { approveEntered = r; });
+  const h2 = harness(t, 'npm test', {
+    approve: async (j) => {
+      approveEntered();
+      await new Promise((r) => { releaseApprove = r; });
+      j.status = 'applied';
+      return true;
+    },
+  });
+  const [, r2] = await h2.post('/flow/runs', {
+    action: 'start', name: '写并提交', cwd: '/tmp/x', prompt: '改一点',
+    steps: [{ type: 'job', job: { executor: 'opencode', mode: 'write', needs_approval: false } }, { type: 'commit' }],
+  });
+  await h2.api._tick();
+  const [j2] = h2.created;
+  j2.status = 'awaiting'; j2.files = [{ st: 'M', path: 'src/a.js' }];
+  const tickP = h2.api._tick();
+  await entered;
+  await h2.post('/flow/runs', { action: 'stop', id: r2.id });
+  releaseApprove();
+  await tickP;
+  assert.equal((await h2.run(r2.id)).status, 'stopped');
+  assert.deepEqual(h2.commits, [], 'commit 期间取消 run 后不应执行 commitJob');
+
+  // 反例：rejected 照常标失败；applied 照常提交
+  const h3 = harness(t, 'npm test');
+  const [, r3] = await h3.post('/flow/pipes', { action: 'run', name: '验收先行', prompt: '拒绝测试', cwd: '/tmp/x' });
+  await h3.api._tick();
+  h3.created[0].status = 'awaiting'; h3.created[0].files = [{ st: 'A', path: 'test/a.test.js' }];
+  await h3.api._tick();
+  h3.created[0].status = 'rejected';
+  await h3.api._tick();
+  const r3End = await h3.run(r3.id);
+  assert.equal(r3End.status, 'failed');
+  assert.match(r3End.why, /被拒绝/);
+});

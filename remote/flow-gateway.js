@@ -242,7 +242,7 @@ function flowGateway({ dir, getCfg, picker, save, log, beat, openProxy, call = r
     return done;
   }
   async function issue(j) {
-    const sensitive = j.policy?.sensitive ?? picker().isSensitive(j.cwd), model = j.model.slice(5);
+    const sensitive = j.policy?.sensitive ?? (picker().resolveSensitive ? picker().resolveSensitive(j.cwd) : picker().isSensitive(j.cwd)), model = j.model.slice(5);
     const route = routes(sensitive, j.policy?.group || j.pick?.level).get(model);
     if (!route) throw Error();
     const { group, sensitive: restricted, mins, ...limits } = j.policy || gatewayPolicy(j, getCfg(), route.group, sensitive);
@@ -256,7 +256,10 @@ function flowGateway({ dir, getCfg, picker, save, log, beat, openProxy, call = r
     try { issued = await send('POST', '/_vpsc/keys', headers, policy); } catch (e) {
       // 明确拒绝或未连接时没有签出 key。其余断线保留签发记录，供恢复核对。
       if (e.status || e.cause?.code === 'ECONNREFUSED') { delete j.gatewayLease; save(); }
-      throw Error('网关签发失败');
+      const err = Error('网关签发失败' + (e.status ? `（HTTP ${e.status}）` : ''));
+      if (e.status) err.status = e.status;
+      if (e.cause) err.cause = e.cause;
+      throw err;
     }
     const { id, key } = issued;
     if (!id || typeof key !== 'string' || !key) throw Error();
@@ -301,7 +304,8 @@ function flowGateway({ dir, getCfg, picker, save, log, beat, openProxy, call = r
     if (j.exam) throw Error('重考指定的网关模型不可用');
     const level = j.model.match(/^vpsc\/group\/(light|mid|heavy)$/)?.[1] || j.pick?.level;
     const legacy = await picker().pick({ ...j, model: '', level }, { role: j.role, legacy: true });
-    if (!legacy.model && picker().isSensitive(j.cwd)) throw Error('网关不可用，敏感目录没有可用的付费备用模型');
+    const isSens = picker().resolveSensitive ? picker().resolveSensitive(j.cwd) : picker().isSensitive(j.cwd);
+    if (!legacy.model && isSens) throw Error('网关不可用，敏感目录没有可用的付费备用模型');
     j.model = legacy.model; j.effort = legacy.effort;
     if (j.segs?.length) cutSegment(j, 'unavailable');
     log(j, '网关不可用，沿用原选模型逻辑' + (j.model ? '：' + j.model : ''));
@@ -326,8 +330,8 @@ function flowGateway({ dir, getCfg, picker, save, log, beat, openProxy, call = r
     const pending = issue(j).catch(async e => {
       if (!j.cancelled && (!j.gatewayLease || j.gatewayLease === 'issuing')) beat('gateway-key', false, '网关签发失败');
       await settle(j);
-      if (e.status === 429) throw Error('网关预算已用完');
-      if (e.status === 401 || e.status === 403) throw Error('本单网关 key 已失效或未授权');
+      if (e.status === 429) throw Error('网关预算已用完（429）');
+      if (e.status === 401 || e.status === 403) throw Error(`本单网关 key 已失效或未授权（${e.status}）`);
       if (node) throw Error('本机网关无法签发本单');
       if (!j.cancelled) await fallback(j);
     }).finally(() => opening.delete(j));

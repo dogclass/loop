@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const proto = require('../node-proto.js');
 const { testWindow } = require('./fixtures/window.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 const clean = { from: 'page', executor: 'codex', model: 'demo', prompt: '检查项目', batch: false };
 const ticket = { id: 'BD-12', source: 'page' };
@@ -214,13 +215,11 @@ test('保存外部模板、定时任务和流程后，窗口再运行仍然被�
   ]) {
     const [code, run] = await f.post('/flow/' + route, action);
     assert.equal(code, 200, run.error);
-    const until = Date.now() + 5000;
     let result;
-    do {
+    await waitFor(async () => {
       [, result] = await f.flow.handle('/flow/runs', 'GET', new URLSearchParams({ id: run.id }), null, 'console');
-      if (result.status === 'failed') break;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    } while (Date.now() < until);
+      return result.status === 'failed';
+    }, { timeout: 5000, step: 20 }).catch(() => {});
     assert.equal(result.status, 'failed', result.log);
     assert.match(result.why, /没有沙箱的节点 pc/); assert.ok(result.why.includes(why));
   }

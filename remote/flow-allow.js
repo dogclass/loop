@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { writeJson } = require('./jsonfile.js');
 const { isPrivatePath } = require('./actions.js');
+const { CODE_SETTINGS, SETTINGS_RISK, mergeBlock } = require('./flow-view.js');
 const { APPROVAL_COMMAND_MAX } = require('./node-proto.js');
 
 const MAX_RULES = 50;
@@ -34,7 +35,7 @@ const PROTECTED = [
   'local/server.js', 'local/setup.js', 'local/update.js', 'local/public/wizard.js', 'local/public/flow.js', 'local/public/route.js',
   'remote/agent.js', 'remote/gate.js', 'remote/ai.js', 'remote/ops.js', 'remote/workbench.js',
   'remote/feishu-app.js', 'remote/feishu-frame.js', 'remote/ws-client.js', 'remote/flow-chat.js', 'remote/code-session.js', 'remote/code-driver.js', 'remote/code-view.js', 'remote/code-fork.js', 'remote/code-perm-mcp.js', 'remote/code-codex.js', 'local/public/app.js',
-  'remote/flow.js', 'remote/actions.js', 'remote/tools.js', 'remote/tools-toml.js', 'remote/tools-catalog.js', 'remote/tools-catalog.json', 'remote/tools-catalog-data.json', 'remote/tools-directory.js', 'remote/tools-policy.json', 'remote/tools-policy.js', 'remote/tools-overrides.js', 'remote/tools-own.js', 'remote/tools-nominate.js', 'remote/tools-icons.js', 'remote/tools-control.js', 'remote/tools-taxonomy.js', 'remote/tools-score.js', 'remote/tools-quarantine.js', 'remote/tools-refresh', 'remote/flow-view.js', 'remote/flow-file.js', 'remote/flow-private-output.js', 'remote/flow-recovery.js', 'remote/node-protection.js', 'remote/sandbox.js', 'remote/flow-nodes.js', 'remote/node-proto.js', 'remote/platform', 'remote/flow-idle-auto.js', 'remote/flow-pipe.js', 'remote/flow-mcp.js', 'remote/setup', 'remote/install.sh', 'remote/harden.sh',
+  'remote/flow.js', 'remote/flow-allow.js', 'remote/acp-policy.js', 'remote/flow-solo.js', 'remote/phone-tiers.js', 'remote/actions.js', 'remote/tools.js', 'remote/tools-toml.js', 'remote/tools-catalog.js', 'remote/tools-catalog.json', 'remote/tools-catalog-data.json', 'remote/tools-directory.js', 'remote/tools-policy.json', 'remote/tools-policy.js', 'remote/tools-overrides.js', 'remote/tools-own.js', 'remote/tools-nominate.js', 'remote/tools-icons.js', 'remote/tools-control.js', 'remote/tools-taxonomy.js', 'remote/tools-score.js', 'remote/tools-quarantine.js', 'remote/tools-refresh', 'remote/flow-view.js', 'remote/flow-file.js', 'remote/flow-private-output.js', 'remote/flow-recovery.js', 'remote/node-protection.js', 'remote/sandbox.js', 'remote/flow-nodes.js', 'remote/node-proto.js', 'remote/platform', 'remote/flow-idle-auto.js', 'remote/flow-pipe.js', 'remote/flow-mcp.js', 'remote/setup', 'remote/install.sh', 'remote/harden.sh',
   'product/window/src/main.rs', 'product/installer.nsi', 'product/update-pubkey.pem', 'tools/build-product.js', 'tools/publish-update.js',
 ];
 const PROTECTED_NAME = /(^|\/)(auth(?:entication|orization)?|login|gate|tokens?|setup|harden|install|update|askpass)([./_-]|$)/i;
@@ -42,7 +43,31 @@ const RISKY = [
   [/(^|\/)\.env($|\.)|secret|credential|password|token|\.pem$|\.key$|id_rsa|id_ed25519|(^|\/)\.ssh\//i, '动了密钥 / 凭证类文件'],
   [/(^|\/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml|Cargo\.(toml|lock)|go\.(mod|sum)|Gemfile(\.lock)?|composer\.(json|lock))$/i, '改了依赖清单'],
   [/(^|\/)(\.github|\.gitlab-ci\.yml|Dockerfile|docker-compose[^/]*|\.husky|\.gitignore)($|\/)|(^|\/)(deploy|install|release|publish)[^/]*$|\.(sh|bat|ps1|service)$/i, '改了部署 / 脚本 / CI 配置'],
+  [CODE_SETTINGS, SETTINGS_RISK],
 ];
+
+function mergeFileRisks(files, { protectedPaths = [], platformName = process.platform, block = mergeBlock(files), locked = [], hidePaths = false } = {}) {
+  const why = [];
+  const paths = files.flatMap(f => [f.from, f.path].filter(Boolean));
+  const key = p => {
+    const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+    return platformName === 'win32' ? s.toLowerCase() : s;
+  };
+  function report(label, hits) {
+    if (hits.length) why.push(hidePaths ? label : label + '：' + hits.slice(0, 3).join('、'));
+  }
+  if (locked.length) why.push('改了锁定的验收文件' + (hidePaths ? '' : '：' + locked.join('、')));
+  for (const [re, label] of RISKY) report(label, paths.filter(p => re.test(key(p))));
+  if (block && !why.some(item => item.startsWith(block))) why.push(block);
+  // 配置只追加仓库相对路径，不能移除内置保护。
+  const extra = Array.isArray(protectedPaths) ? protectedPaths : [];
+  const protectedKeys = [...PROTECTED, ...extra].filter(p => typeof p === 'string' && p).map(key);
+  report('改了受保护的文件', paths.filter(p => {
+    const name = key(p);
+    return PROTECTED_NAME.test(name) || protectedKeys.some(s => name === s || name.startsWith(s + '/'));
+  }));
+  return why;
+}
 const SUDO_FIREWALL = /\b(?:sudo|sudoers|iptables|ip6tables|nft|ufw|firewall-cmd)\b/;
 const PATCH_SUDO_FIREWALL = new RegExp('^(?:[+ -].*)?' + SUDO_FIREWALL.source, 'm');
 
@@ -230,7 +255,8 @@ function checkPhoneCommandRules(normalized) {
     const nm = /\b(?:npm|pnpm|yarn)\b/.exec(seg);
     if (nm) {
       const tail = seg.slice(nm.index + nm[0].length);
-      if (!/\srun\s/.test(tail) && /\s(?:pub(?:l(?:i(?:sh?)?)?)?|unpublish)(?=$|[\s;&|)<>])/.test(tail)) return PUBLISH_REASON;
+      // 只有紧跟在 npm 后面的 run（及别名）才是跑脚本；--tag run 之类选项值不能豁免 publish。
+      if (!/^\s+(?:run|run-script|rum|urn)\s/.test(tail) && /\s(?:pub(?:l(?:i(?:sh?)?)?)?|unpublish)(?=$|[\s;&|)<>])/.test(tail)) return PUBLISH_REASON;
     }
     if (matchChain(seg, /\bgh\b/, /\srelease\s+create\b/)) return PUBLISH_REASON;
     if (matchChain(seg, /\b(?:docker(?:-compose)?|podman)\b/, /\s(?:--?push\b|push(?=$|[\s;&|)<>])|(?:--output|-o)[\s=]+[^\s;&|\n]*type=registry\b)/)) return PUBLISH_REASON;
@@ -2126,7 +2152,7 @@ function tokenizeShell(raw, { isWin = false, cmdMode = false } = {}) {
     if (hasQuoteChar && !hasUnquotedPart && quoteCount === 1 && !hasEscapedQuote && !quote && rawText.length >= 2) {
       const q = rawText[0];
       const inner = rawText.slice(1, -1);
-      if (q === '"' && !/\$\(|`|%/.test(inner)) quotedOnly = true;
+      if (q === '"' && !/\$[({]|`|%/.test(inner)) quotedOnly = true;
       if (q === "'" && !/[&|;<>\r\n%]/.test(inner)) quotedOnly = true;
     }
     const hasPctVar = /%[A-Za-z_][A-Za-z0-9_]*%/.test(rawText);
@@ -2301,11 +2327,11 @@ function isExemptHeredocCmd(ev, nonRedir, firstIdx, inSubst, raw = '') {
 // - maskedRaw：掩去安全提交说明、纯打印引号字面量与干净分支名（用于规则表和递归替换扫描）
 // - uncMaskedRaw：额外掩去 grep/rg/findstr/sed/awk/jq 模式、node -e/python -c 代码、单独 echo 内容、免检 heredoc 正文与 4 个协议相对 URL 选项
 const CLEAN_REF_RE = /^[a-z0-9][a-z0-9._/-]*$/i;
-function markSafeLiterals(events, raw, { inSubst = false } = {}) {
+function markSafeLiterals(events, raw, { inSubst = false, hasFunction = false } = {}) {
   const ranges = [];
   const uncRanges = [];
   const markNonPath = tok => {
-    if (!tok || HAS_SUBST_RAW_RE.test(tok.raw)) return;
+    if (!tok || HAS_SUBST_RAW_RE.test(tok.raw) || tok.hasVarExpand && tok.raw.includes('${')) return;
     tok.skipPathCheck = true;
     uncRanges.push([tok.start, tok.end]);
   };
@@ -2322,7 +2348,7 @@ function markSafeLiterals(events, raw, { inSubst = false } = {}) {
 
     // L5：仅对白名单里的纯内容写入 / 代码正文免检 heredoc，且未加引号的 <<EOF 含 $ 或反引号时不免检。
     if (ev.heredocs && ev.heredocs.length) {
-      if (isExemptHeredocCmd(ev, toks, idx, inSubst, raw)) {
+      if (!hasFunction && isExemptHeredocCmd(ev, toks, idx, inSubst, raw)) {
         for (const hd of ev.heredocs) {
           if (hd.quotedDelim || (!HAS_SUBST_RAW_RE.test(hd.body) && !hd.body.includes('$'))) {
             uncRanges.push([hd.fullStart, hd.fullEnd]);
@@ -2717,7 +2743,7 @@ function markSafeLiterals(events, raw, { inSubst = false } = {}) {
         for (let k = j + 1; k < toks.length; k++) {
           const v = toks[k].value;
           if (v === '--') break;
-          if ((v === '-m' || v === '--message' || /^-[a-z]*m$/i.test(v)) && toks[k + 1] && (toks[k + 1].quotedOnly || toks[k + 1].safeHeredoc)) {
+          if ((v === '-m' || v === '--message' || /^-[a-z]*m$/i.test(v)) && toks[k + 1] && (toks[k + 1].quotedOnly || !hasFunction && toks[k + 1].safeHeredoc)) {
             toks[k + 1].skipPathCheck = true;
             toks[k + 1].skipSubstCheck = true;
             ranges.push([toks[k + 1].start, toks[k + 1].end]);
@@ -2726,9 +2752,9 @@ function markSafeLiterals(events, raw, { inSubst = false } = {}) {
           } else if (/^--message=/.test(toks[k].raw)) {
             const eq = toks[k].raw.indexOf('=');
             const valRaw = toks[k].raw.slice(eq + 1);
-            const hd = matchSafeHeredocSubst(raw, toks[k].start + eq + 1);
+            const hd = !hasFunction && matchSafeHeredocSubst(raw, toks[k].start + eq + 1);
             if ((hd && hd.end === toks[k].end) ||
-                (valRaw.length >= 2 && (valRaw[0] === '"' && valRaw.at(-1) === '"' && !/\\"|`"|\^"|\$\(|`|%/.test(valRaw.slice(1, -1)) ||
+                (valRaw.length >= 2 && (valRaw[0] === '"' && valRaw.at(-1) === '"' && !/\\"|`"|\^"|\$[({]|`|%/.test(valRaw.slice(1, -1)) ||
                 valRaw[0] === "'" && valRaw.at(-1) === "'" && !/\\'|`'|\^'|[&|;<>\r\n%]/.test(valRaw.slice(1, -1))))) {
               toks[k].skipPathCheck = true;
               toks[k].skipSubstCheck = true;
@@ -3724,7 +3750,7 @@ function extractNestedShellCommands(toks, raw) {
         const v = toks[j].value;
         if (v === '--') {
           if (sawC && toks[j + 1]) {
-            out.push({ cmd: toks[j + 1].winValue || toks[j + 1].value, cmdMode: false });
+            out.push({ cmd: toks[j + 1].winValue || toks[j + 1].value, shell: 'posix' });
           }
           break;
         }
@@ -3734,7 +3760,7 @@ function extractNestedShellCommands(toks, raw) {
           continue;
         }
         if (v.startsWith('-') || v.startsWith('+')) continue;
-        if (sawC) out.push({ cmd: toks[j].winValue || toks[j].value, cmdMode: false });
+        if (sawC) out.push({ cmd: toks[j].winValue || toks[j].value, shell: 'posix' });
         break;
       }
     } else if (name === 'cmd') {
@@ -3770,16 +3796,16 @@ function extractNestedShellCommands(toks, raw) {
         if (/^[-/](?:f|fi|fil|file)(?::.*)?$/i.test(v)) break;
         if (/^[-/](?:c|co|com|comm|comma|comman|command)$/i.test(v)) {
           const joined = toks.slice(j + 1).map(t => t.winValue || t.value).join(' ');
-          if (joined) out.push({ cmd: joined, cmdMode: false });
+          if (joined) out.push({ cmd: joined, shell: 'powershell' });
           break;
         }
         if (/^[-/](?:c|co|com|comm|comma|comman|command):(.+)$/i.test(v)) {
-          out.push({ cmd: [wv.slice(wv.indexOf(':') + 1), ...toks.slice(j + 1).map(t => t.winValue || t.value)].join(' '), cmdMode: false });
+          out.push({ cmd: [wv.slice(wv.indexOf(':') + 1), ...toks.slice(j + 1).map(t => t.winValue || t.value)].join(' '), shell: 'powershell' });
           break;
         }
         if (psValFlags.test(v)) { j++; continue; }
         if (v.startsWith('-') || v.startsWith('/')) continue;
-        out.push({ cmd: toks.slice(j).map(t => t.winValue || t.value).join(' '), cmdMode: false });
+        out.push({ cmd: toks.slice(j).map(t => t.winValue || t.value).join(' '), shell: 'powershell' });
         break;
       }
     } else if (name === 'eval' || name === 'iex' || name === 'invoke-expression') {
@@ -4069,6 +4095,18 @@ function needsImplicitCwdScan(cmd, gitSub, nonRedir, cmdIdx, isPlainListCmd) {
   return false;
 }
 
+// Bash 的反引号可以开始命令替换，不能按 PowerShell 续行删掉。成对转义符也不能吃掉下一行。
+const CONTINUATION = { posix: '\\', powershell: '`', cmd: '^' };
+function joinShellLines(command, shell) {
+  const escape = CONTINUATION[shell];
+  return command.replace(/[\\`^]\r?\n/g, (part, at) => {
+    if (part[0] !== escape) return part;
+    let p = at;
+    while (p > 0 && command[p - 1] === escape) p--;
+    return (at - p) % 2 ? part : '';
+  });
+}
+
 function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
   try {
     if (depth > MAX_NEST_DEPTH) return PARTIAL;
@@ -4078,12 +4116,29 @@ function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
     const inSubst = Boolean(scope._inSubst);
     const cmdMode = Boolean(scope._cmdMode);
     const fromQuotedArg = Boolean(scope._fromQuotedArg);
+    const shell = cmdMode ? 'cmd' : scope.shell;
+    // 通用执行卡没写壳名（包括 Windows 的 Git Bash）。只在有续行歧义时分别核对，共用预算。
+    if (!shell && /[\\`^]\r?\n/.test(command)) {
+      const views = new Set();
+      for (const target of Object.keys(CONTINUATION)) {
+        const view = joinShellLines(command, target);
+        if (views.has(view)) continue;
+        views.add(view);
+        const why = phoneCommandBlock(command, checkDir, { ...scope, fsCtx, shell: target }, depth);
+        if (why) return why;
+      }
+      return '';
+    }
     // PowerShell 也把弯引号当引号、把几种长横线当开关前缀。递归删除检查和规则表用同一份归一结果。
-    const raw = command.replace(/(?:\\|\x60|\^)\r?\n/g, '')
+    const raw = (shell ? joinShellLines(command, shell) : command)
       .replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/[\u2013-\u2015]/g, '-');
     const parsed = tokenizeShell(raw, { isWin: fsCtx.isWin, cmdMode });
     if (parsed.unclosed) return PARTIAL;
-    const { maskedRaw, uncMaskedRaw } = markSafeLiterals(parsed.events, raw, { inSubst });
+    // 只看命令词法层的 function name、name () 和 alias。提交说明、heredoc 正文里的示例不算定义。
+    const hasFunction = Boolean(scope._hasFunction) || raw.includes('<<') && parsed.events.some(ev =>
+      ev.type === 'cmd' && ev.tokens.some((t, i) => /^(?:function|alias)$/i.test(t.raw) && i + 1 < ev.tokens.length ||
+        t.raw.endsWith('(') && /^[ \t]*\)/.test(raw.slice(t.end))));
+    const { maskedRaw, uncMaskedRaw } = markSafeLiterals(parsed.events, raw, { inSubst, hasFunction });
     const text = maskedRaw.replace(/['"\x60^]/g, '').toLowerCase();
 
     // 1) 规则表（零磁盘，线性 O(N) 匹配）：Windows 路径反斜线是分隔符，POSIX 中可能是转义，两种读法都查。
@@ -4411,13 +4466,14 @@ function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
       const isShellRunner = SHELL_C_CMDS.has(cmd) || cmd === 'cmd' || cmd === 'powershell' || cmd === 'pwsh' ||
         cmd === 'eval' || cmd === 'iex' || cmd === 'invoke-expression';
 
-      const runNestedCmd = (subCmd, subCwd, { inSub = false, isCmd = false, fromQuoted = false } = {}) => {
+      const runNestedCmd = (subCmd, subCwd, { inSub = false, isCmd = false, fromQuoted = false, shell: target = shell } = {}) => {
         if (isTimeBudgetExceeded(fsCtx)) return PARTIAL;
-        const subKey = `${depth + 1}\0${subCwd || ''}\0${inSub ? '1' : '0'}\0${isCmd ? '1' : '0'}\0${fromQuoted ? '1' : '0'}\0${subCmd}`;
+        const subKey = `${depth + 1}\0${subCwd || ''}\0${inSub ? '1' : '0'}\0${isCmd ? '1' : '0'}\0${fromQuoted ? '1' : '0'}\0${target || ''}\0${hasFunction}\0${subCmd}`;
         if (fsCtx.subSeen.has(subKey)) return '';
         if (fsCtx.subBudget.count >= fsCtx.subBudget.limit) return PARTIAL;
         fsCtx.subBudget.count++;
-        const why = phoneCommandBlock(subCmd, checkDir, { ...scope, cwd: subCwd, fsCtx, _inSubst: inSub, _cmdMode: isCmd, _fromQuotedArg: fromQuoted }, depth + 1);
+        const why = phoneCommandBlock(subCmd, checkDir, { ...scope, cwd: subCwd, fsCtx, shell: target, _hasFunction: hasFunction,
+          _inSubst: inSub, _cmdMode: isCmd, _fromQuotedArg: fromQuoted }, depth + 1);
         if (!why) fsCtx.subSeen.add(subKey);
         return why;
       };
@@ -4469,7 +4525,7 @@ function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
       // 先递归判断显式内嵌壳命令（bash/sh -c、cmd /c /k /r /d/c、powershell/pwsh、eval、iex），保留精确的 HIDDEN 原因。
       const nestedList = extractNestedShellCommands(nonRedir, raw);
       for (const item of nestedList) {
-        const innerWhy = runNestedAcrossCwds(item.cmd, { isCmd: item.cmdMode });
+        const innerWhy = runNestedAcrossCwds(item.cmd, { isCmd: item.cmdMode, shell: item.shell });
         if (innerWhy) return innerWhy;
       }
 
@@ -4662,7 +4718,7 @@ function phoneCommandBlock(command, checkDir, scope = {}, depth = 0) {
 
       // L5：heredoc 正文仅在白名单内免检（未加引号的 <<EOF 仍扫命令替换与变量路径）；其余命令一律递归核对正文。
       if (ev.heredocs && ev.heredocs.length) {
-        const exemptHd = isExemptHeredocCmd(ev, nonRedir, firstIdx, inSubst, raw);
+        const exemptHd = !hasFunction && isExemptHeredocCmd(ev, nonRedir, firstIdx, inSubst, raw);
         for (const hd of ev.heredocs) {
           if (!exemptHd) {
             if (hd.body.trim()) {
@@ -4937,4 +4993,4 @@ function apply(home, b) {
 
 module.exports = { checkRule, rulesHash, targetFile, currentAllow, merge, apply, MAX_RULES, MAX_FS_CALLS,
   DANGER_BASH, SECRET_PATH, PROTECTED, PROTECTED_NAME, RISKY, SUDO_FIREWALL, PATCH_SUDO_FIREWALL,
-  phoneCommandBlock, phonePathBlock };
+  mergeBlock, mergeFileRisks, phoneCommandBlock, phonePathBlock };

@@ -410,8 +410,10 @@ test('同一节点项目的小单等窗口后合并，其他项目独立放行',
   let now = Date.UTC(2026, 11, 6, 4);
   const { f } = setup(t, {}, { now: () => now });
   await worker(f, { projects: ['demo', 'other'].map(id => ({ id, label: id, path: '/' + id })) });
-  const body = { mode: 'write', from: 'claude', verify: 'npm test' };
-  const a = await job(f, body), b = await job(f, body), c = await job(f, { ...body, project: 'other' });
+  const body = { mode: 'write', verify: 'npm test' };
+  const a = await f._t.create({ node: 'worker', project: 'demo', executor: 'opencode', prompt: '查看项目', ...body }, { trustedFrom: 'claude' });
+  const b = await f._t.create({ node: 'worker', project: 'demo', executor: 'opencode', prompt: '查看项目', ...body }, { trustedFrom: 'claude' });
+  const c = await f._t.create({ node: 'worker', project: 'other', executor: 'opencode', prompt: '查看项目', ...body }, { trustedFrom: 'claude' });
   assert.ok(a.batchUntil > now);
   assert.equal((await poll(f)).jobs.length, 0);
   now = a.batchUntil + 1;
@@ -594,8 +596,8 @@ test('Windows 节点和回环沿用同一套巡检、定时检查、挑号和合
     assert.equal(pipeCode, 200, pipe.error);
     assert.equal(pipe.steps[1].job.verify, 'npm test');
     await api(f, '/flow/runs', 'POST', { action: 'stop', id: pipe.id });
-    const a = await f._t.create({ ...form, executor: 'opencode', from: 'claude' });
-    const b = await f._t.create({ ...form, executor: 'opencode', from: 'claude' });
+    const a = await f._t.create({ ...form, executor: 'opencode' }, { trustedFrom: 'claude' });
+    const b = await f._t.create({ ...form, executor: 'opencode' }, { trustedFrom: 'claude' });
     now = a.batchUntil + 1;
     await node('poll', { running: [] });
     await f._t.batchTick();

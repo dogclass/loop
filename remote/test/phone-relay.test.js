@@ -103,8 +103,10 @@ test('配对 → 手机打招呼 → 推看板快照 → 打开一单推详情�
     if (p === '/flow/action') return [200, { status: 'applied' }];
     return [404, {}];
   } });
-  const r = await s.relay.route('POST', null, async () => ({ action: 'pair' }));
+  // 走批准全流程，按「用回环 App 扫码」配对；浏览器配对只能看（审计 C4-1，见 phone-channel / phone-tiers）
+  const r = await s.relay.route('POST', null, async () => ({ action: 'pair', app: true }));
   assert.equal(r[0], 200, JSON.stringify(r[1]));
+  assert.equal(r[1].app, true);
   const url = new URL(r[1].url);
   assert.equal(url.origin + url.pathname, s.base + '/m');
   const [, , k] = url.hash.slice(1).split('.');

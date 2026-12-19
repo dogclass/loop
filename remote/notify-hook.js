@@ -10,36 +10,51 @@ const path = require('path');
 const os = require('os');
 const { execFileSync } = require('child_process');
 
-const FILE = path.join(os.homedir(), '.config', 'vpsc', 'events.jsonl');
-let buf = '';
-let done = false;
-process.stdin.on('data', (d) => { if (buf.length < 1e6) buf += d; });
-process.stdin.on('end', finish);
-process.stdin.on('error', finish);
-setTimeout(finish, 2000).unref();
+// 钩子输入 → 要记的一条事件；返回 null = 不记。tmux(pane) 取会话名（测试可替换）
+function makeRecord(buf, { argEv = '', env = {}, cwd = '', now = Date.now(), tmux = () => '' } = {}) {
+  let j = {};
+  try { j = JSON.parse(buf || '{}'); } catch { /* 不是 JSON 也记一条 */ }
+  if (!j || typeof j !== 'object') j = {}; // "null"、数字这类合法 JSON 也当成没有字段
+  const ev = String(j.hook_event_name || argEv || '');
+  const msg = String(j.message || '').slice(0, 200);
+  // 空闲 60 秒的「等你输入」和 Stop 重复，不记
+  if (ev === 'Notification' && /waiting for your input/i.test(msg)) return null;
+  let sess = '';
+  if (env.TMUX && env.TMUX_PANE) {
+    try { sess = String(tmux(env.TMUX_PANE) || ''); } catch { /* 不在 tmux 里 */ }
+  }
+  const cfgDir = env.CLAUDE_CONFIG_DIR ? path.basename(env.CLAUDE_CONFIG_DIR) : '';
+  return {
+    t: now, ev, sess: sess.slice(0, 60), cwd: String(j.cwd || cwd).slice(0, 200), msg,
+    slot: env.VPSC_SLOT || (cfgDir.startsWith('.claude-') ? cfgDir.slice(8) : 'default'),
+    sid: String(j.session_id || '').slice(0, 8),
+  };
+}
 
-function finish() {
-  if (done) return;
-  done = true;
-  try {
-    let j = {};
-    try { j = JSON.parse(buf || '{}'); } catch { /* 不是 JSON 也记一条 */ }
-    const ev = String(j.hook_event_name || process.argv[2] || '');
-    const msg = String(j.message || '').slice(0, 200);
-    // 空闲 60 秒的「等你输入」和 Stop 重复，不记
-    if (ev === 'Notification' && /waiting for your input/i.test(msg)) return process.exit(0);
-    let sess = '';
-    if (process.env.TMUX && process.env.TMUX_PANE) {
-      try { sess = execFileSync('tmux', ['display-message', '-p', '-t', process.env.TMUX_PANE, '#S'], { windowsHide: true, timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); } catch { /* 不在 tmux 里 */ }
-    }
-    const cfgDir = process.env.CLAUDE_CONFIG_DIR ? path.basename(process.env.CLAUDE_CONFIG_DIR) : '';
-    const rec = {
-      t: Date.now(), ev, sess: sess.slice(0, 60), cwd: String(j.cwd || process.cwd()).slice(0, 200), msg,
-      slot: process.env.VPSC_SLOT || (cfgDir.startsWith('.claude-') ? cfgDir.slice(8) : 'default'),
-      sid: String(j.session_id || '').slice(0, 8),
-    };
-    fs.mkdirSync(path.dirname(FILE), { recursive: true, mode: 0o700 });
-    fs.appendFileSync(FILE, JSON.stringify(rec) + '\n', { mode: 0o600 });
-  } catch { /* 忽略 */ }
-  process.exit(0);
+function tmuxSession(pane) {
+  return execFileSync('tmux', ['display-message', '-p', '-t', pane, '#S'], { windowsHide: true, timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+}
+
+module.exports = { makeRecord };
+
+if (require.main === module) {
+  const FILE = path.join(os.homedir(), '.config', 'vpsc', 'events.jsonl');
+  let buf = '';
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    try {
+      const rec = makeRecord(buf, { argEv: process.argv[2], env: process.env, cwd: process.cwd(), tmux: tmuxSession });
+      if (rec) {
+        fs.mkdirSync(path.dirname(FILE), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(FILE, JSON.stringify(rec) + '\n', { mode: 0o600 });
+      }
+    } catch { /* 忽略 */ }
+    process.exit(0);
+  };
+  process.stdin.on('data', (d) => { if (buf.length < 1e6) buf += d; });
+  process.stdin.on('end', finish);
+  process.stdin.on('error', finish);
+  setTimeout(finish, 2000).unref();
 }

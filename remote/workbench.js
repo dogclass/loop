@@ -23,6 +23,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { writeJson, writeText } = require('./jsonfile.js');
 
 const HOME = os.homedir();
 const APP = path.join(HOME, 'vps-console');
@@ -59,7 +60,9 @@ module.exports = function workbench({ run, CONF_DIR, listSlotNames, slotPaths, s
     conf.chats = conf.chats || {};
     return conf;
   }
-  function save() { fs.writeFileSync(CONF + '.tmp', JSON.stringify(conf), { mode: 0o600 }); fs.renameSync(CONF + '.tmp', CONF); }
+  function save() {
+    if (!writeJson(CONF, conf)) throw new Error('工作台配置保存失败');
+  }
   const defaultRoot = path.join(HOME, 'work');
   const root = () => workRoot(HOME, load().root || defaultRoot);
 
@@ -90,7 +93,7 @@ module.exports = function workbench({ run, CONF_DIR, listSlotNames, slotPaths, s
     + '  if (t && /^[A-Za-z0-9_.-]+$/.test(t)) localStorage.setItem("auth-token", t);\n'
     // 本机终端（ttyd）隧道端口：工作台里的「反重力」面板用它开终端
     + '  var tp = h.get("tp"); if (tp && /^[0-9]{2,5}$/.test(tp)) localStorage.setItem("vpsc-ttyd", tp);\n'
-    + '  var g = h.get("to") || ""; if (/^\\/(?!\\/)[\\w\\/.-]*$/.test(g)) to = g; } catch (e) {}\n'
+    + '  var g = h.get("to") || ""; if (/^\\/(?!\\/)[\\w\\/.-]*$/.test(g)) to = g; } catch (e) { /* 浏览器禁用存储时仍须清除含令牌的片段，跳到工作台手动登录 */ }\n'
     + 'history.replaceState(null, "", to); location.replace(to);\n'
     + '</script>\n';
   const BAR_TAG = '<script src="/vpsc/bar.js" defer></script>';
@@ -143,7 +146,7 @@ module.exports = function workbench({ run, CONF_DIR, listSlotNames, slotPaths, s
     if (p === '/account' && req.method === 'POST') {
       const { slot } = await readBody(req);
       if (!(await listSlotNames()).includes(slot)) return reply(res, 400, { error: '没有这个账号' });
-      fs.writeFileSync(ACCOUNT + '.tmp', slot + '\n', { mode: 0o600 }); fs.renameSync(ACCOUNT + '.tmp', ACCOUNT);
+      if (!writeText(ACCOUNT, slot + '\n')) throw new Error('工作台账号保存失败');
       return reply(res, 200, { ok: true, current: slot });
     }
     // 反重力抽屉里的链接（登录链接拆成几行没法拖选）：只给工作台自己开的 wbag- 会话
@@ -299,7 +302,7 @@ module.exports = function workbench({ run, CONF_DIR, listSlotNames, slotPaths, s
     const r = newRoot ? await workRoot(HOME, path.resolve(newRoot.replace(/^~(?=\/|$)/, HOME))) : await root();
     const changed = r !== (c.root || defaultRoot);
     if (!c.root || changed) { c.root = r; c.synced = []; save(); }
-    fs.writeFileSync(ENV, `WORKSPACES_ROOT=${envQuote(r)}\n`, { mode: 0o600 });
+    if (!writeText(ENV, `WORKSPACES_ROOT=${envQuote(r)}\n`)) throw new Error('工作台环境文件保存失败');
     const on = await active();
     if (!on || changed) {
       const r = await run('systemctl', ['--user', on ? 'restart' : 'start', UNIT], { timeout: 30e3 });
@@ -382,7 +385,7 @@ module.exports = function workbench({ run, CONF_DIR, listSlotNames, slotPaths, s
   async function guardDir(dir) {
     if (guarded.has(dir)) return;
     guarded.add(dir);
-    await fsp.writeFile(path.join(dir, '.gitignore'), '# VPS 控制台导出的聊天记录，默认不进 git；想提交就清空这个文件\n*\n', { flag: 'wx', mode: 0o644 }).catch(() => {});
+    await fsp.writeFile(path.join(dir, '.gitignore'), '# VPS 控制台导出的聊天记录，默认不进 git；想提交就清空这个文件\n*\n', { flag: 'wx', mode: 0o644 }).catch(() => {}); // guard:ok 导出目录的初始忽略规则，必须用 wx 独占新建，不能替换用户已有的规则
   }
   let exporting = false;
   async function exportChats(now) { // now = 手动点「导出」：正在聊的会话也马上导
@@ -429,7 +432,7 @@ module.exports = function workbench({ run, CONF_DIR, listSlotNames, slotPaths, s
             await guardDir(dir);
             const target = path.join(dir, name);
             const tmp = target + '.' + crypto.randomUUID() + '.tmp';
-            try { await fsp.writeFile(tmp, r.md, { flag: 'wx', mode: 0o600 }); await fsp.rename(tmp, target); }
+            try { await fsp.writeFile(tmp, r.md, { flag: 'wx', mode: 0o600 }); await fsp.rename(tmp, target); } // guard:ok 聊天 Markdown 导出产物，独占写随机临时文件再改名，大文件异步写以免阻塞心跳
             catch (e) { if (e.code !== 'EEXIST') await fsp.rm(tmp, { force: true }); throw e; }
             c.chats[full] = { mtime: st.mtimeMs, root: R, file: target };
             dirty = true;

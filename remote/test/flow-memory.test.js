@@ -194,6 +194,11 @@ test('逐条区分新增、相同、冲突，仅落所选项。导入规矩绝�
   assert.equal(imported.length, 2); assert.ok(imported.every(x => x.external && !x.pinned && x.repo === repo));
   assert.ok(d.lessons.some(x => x.id === 'l1' && x.text === lesson().text));
   assert.deepEqual(await f.ok('lessons', { action: 'forget', id: 'already-gone' }, 'mcp'), { ok: false });
+  // 主控不能靠删常驻条目间接停用已同意的规矩：拒绝且规矩、常驻条目原样
+  const [denied, why] = await f.call('lessons', { action: 'forget', id: 'a' }, 'mcp');
+  assert.equal(denied, 403); assert.match(why.error, /控制台窗口/);
+  assert.ok((await f.page(repo)).rules.some(r => r.id === 'a' && r.status === 'active'));
+  assert.ok(f.read('lessons.json')[repo].some(x => x.id === 'a' && x.pinned));
   assert.equal((await f.download(repo)).file.lessons.length, 3); // 常驻的那句只随规则传输
   const again = await f.preview(repo, incoming);
   assert.equal(again.rows[1].state, 'same'); assert.equal(again.rows[4].state, 'same');

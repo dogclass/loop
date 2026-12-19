@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { writeJson, writeText, readJson } = require('../jsonfile.js');
+const { isolatedModule } = require('./fixtures/isolated-module.js');
 
 const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-jf-'));
 
@@ -36,4 +37,56 @@ test('同一进程连写多次：临时文件名不撞', () => {
   for (let i = 0; i < 50; i++) writeJson(f, { i });
   assert.deepStrictEqual(readJson(f, null), { i: 49 });
   assert.deepStrictEqual(fs.readdirSync(d), ['c.json']);
+});
+test('默认私有，按需保留普通文件权限，二进制和 UTF-8 内容完整', t => {
+  const d = dir(), file = path.join(d, '记录');
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const mode = () => fs.statSync(file).mode & 0o777;
+  const bytes = Buffer.from([0, 255, 13, 10]);
+  assert.strictEqual(writeText(file, bytes, { preserveMode: true }), true);
+  assert.deepStrictEqual(fs.readFileSync(file), bytes);
+  if (process.platform !== 'win32') {
+    assert.strictEqual(mode(), 0o666 & ~process.umask());
+    fs.chmodSync(file, 0o660);
+  }
+  for (const durable of [false, true]) {
+    assert.strictEqual(writeJson(file, { 你好: durable }, undefined, { preserveMode: true, durable }), true);
+    assert.deepStrictEqual(readJson(file), { 你好: durable });
+    if (process.platform !== 'win32') assert.strictEqual(mode(), 0o660);
+  }
+  assert.strictEqual(writeText(file, '私有'), true);
+  if (process.platform !== 'win32') assert.strictEqual(mode(), 0o600);
+});
+test('同名临时文件已存在时不截断、不误删，重试另用新名', t => {
+  const d = dir(), file = path.join(d, '配置');
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const jf = isolatedModule(require.resolve('../jsonfile.js'));
+  const occupied = file + '.' + process.pid + '.1.tmp';
+  fs.writeFileSync(file, '旧配置');
+  fs.writeFileSync(occupied, '已有内容');
+  assert.strictEqual(jf.writeText(file, '新配置'), false);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '旧配置');
+  assert.strictEqual(jf.writeText(file, '新配置'), true);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '新配置');
+  assert.strictEqual(fs.readFileSync(occupied, 'utf8'), '已有内容');
+});
+test('Windows 改名遇短暂占用仍覆盖已有文件，持续占用保留旧文件并清理临时文件', t => {
+  const d = dir(), file = path.join(d, '状态.json');
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  fs.writeFileSync(file, '{"n":1}');
+  let busy = 2, waits = 0;
+  const win = isolatedModule(require.resolve('../platform/win32.js'), {}, { Atomics: { wait() { waits++; } } });
+  const jf = isolatedModule(require.resolve('../jsonfile.js'), {
+    './platform/index.js': { rename: (src, dst) => win.rename(src, dst, (a, b) => {
+      if (busy-- > 0) throw Object.assign(Error('占用'), { code: 'EPERM' });
+      fs.renameSync(a, b);
+    }) },
+  }, { process: { platform: 'win32', pid: process.pid } });
+  assert.strictEqual(jf.writeJson(file, { n: 2 }), true);
+  assert.strictEqual(waits, 2);
+  assert.deepStrictEqual(readJson(file), { n: 2 });
+  busy = Infinity;
+  assert.strictEqual(jf.writeText(file, '失败', { preserveMode: true }), false);
+  assert.deepStrictEqual(readJson(file), { n: 2 });
+  assert.deepStrictEqual(fs.readdirSync(d), ['状态.json']);
 });

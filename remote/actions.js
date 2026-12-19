@@ -506,7 +506,9 @@ function buildActions(deps = {}) {
     for (const [k, v] of Object.entries(query || {})) {
       if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
     }
-    const [code, data] = await deps.callFlow(route, method, q, body, ctx?.source || 'client');
+    const payload = method === 'POST' && body && typeof body === 'object' && !Array.isArray(body) && ctx?.via && !body.via
+      ? { ...body, via: ctx.via } : body;
+    const [code, data] = await deps.callFlow(route, method, q, payload, ctx?.source || 'client');
     if (code >= 400) throw fault(code, data?.error || '请求失败');
     return data;
   };
@@ -1218,10 +1220,11 @@ function buildActions(deps = {}) {
       args: { action: { type: 'string', description: 'list / run / runs / continue / stop' }, id: { type: 'string' }, name: { type: 'string' }, cwd: { type: 'string' }, prompt: { type: 'string' }, verify: { type: 'string' } },
       run: async (ctx = {}, args = {}) => {
         const act = args.action || 'list';
+        const via = ctx?.via || 'pipes';
         if (act === 'list') return delegate(ctx, '/flow/pipes', 'GET');
         if (act === 'runs') return delegate(ctx, '/flow/runs', 'GET');
-        if (act === 'run') return delegate(ctx, '/flow/pipes', 'POST', null, { ...args, action: 'run' });
-        return delegate(ctx, '/flow/runs', 'POST', null, { action: act, id: args.id });
+        if (act === 'run') return delegate(ctx, '/flow/pipes', 'POST', null, { ...args, action: 'run', via });
+        return delegate(ctx, '/flow/runs', 'POST', null, { action: act, id: args.id, via });
       },
     },
     {

@@ -119,7 +119,7 @@ globalThis.flowMemory = (() => {
     if (!data?.repo || !allowed()) return;
     const { file, masked } = await post('memory-export', data.repo);
     if (current !== data || !await ask('导出工程记忆', {
-      text: `仓库 <b>${esc(file.repo)}</b>，打码了 ${masked} 处。<br>文件含规矩、教训、命令、测试锁和根因原文摘要。分享前请再次检查。`,
+      html: `仓库 <b>${esc(file.repo)}</b>，打码了 ${esc(masked)} 处。<br>文件含规矩、教训、命令、测试锁和根因原文摘要。分享前请再次检查。`,
       ok: '下载 JSON',
     })) return;
     const a = document.createElement('a');
@@ -131,7 +131,7 @@ globalThis.flowMemory = (() => {
   async function forget(b) {
     const item = current.lessons.find(x => x.id === b.dataset.id && x.fp === b.dataset.fp);
     if (!item || !allowed() || !await ask('忘掉这条教训？', {
-      text: esc(item.text) + (item.pinned ? '<br><b>对应的常驻规矩也会停用。</b>' : ''), ok: '忘掉',
+      html: esc(item.text) + (item.pinned ? '<br><b>对应的常驻规矩也会停用。</b>' : ''), ok: '忘掉',
     })) return;
     await vps('/flow/lessons', { method: 'POST', body: { action: 'lesson-forget', id: item.id, fp: item.fp } });
     await page();
@@ -220,8 +220,8 @@ globalThis.flowMemory = (() => {
     if (!p || !allowed() || !ids.length || writing || $('#mem-target').value !== p.repo) return;
     const cmd = ids.map(i => p.rows[i]).find(r => r.kind === 'verify');
     const ok = await ask('确认导入工程记忆？', {
-      text: `将 ${ids.length} 项写入 <b>${esc(rlRepo(p.repo))}</b>。导入的规矩还要你另点同意。请只导入可信的文件。` +
-        (cmd ? `<br><b>以后派单可能会执行以下命令，请仔细核对。</b>${lines([cmd.item])}` : ''), ok: '确认写入',
+      html: `将 ${ids.length} 项写入 <b>${esc(rlRepo(p.repo))}</b>。导入的规矩还要你另点同意。请只导入可信的文件。` +
+        (cmd ? `<br><b>以后派单可能会执行以下命令，请仔细核对。</b>${lines([cmd.item])}` : ''), ok: '确认写入', // guard:ok lines() 整段 esc 后放进 pre
     });
     if (!ok || plan !== p || $('#mem-target').value !== p.repo || String(ids) !== String(selected())) return;
     const controls = ['apply', 'preview', 'target', 'repo', 'choose'].map(k => $('#mem-' + k));

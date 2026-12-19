@@ -68,7 +68,7 @@ function renderChain() {
     node('Claude Code', `<div class="cs mono">${S.ov && S.ov.claude ? 'v' + esc(S.ov.claude) : '—'}</div><div class="cs mono">${S.ov ? esc((S.ov.root || '').replace(/^\/home\/[^/]+/, '~')) : ''}</div>`, S.ov ? Boolean(S.ov.claude) : null);
   const hk = S.hk;
   $('#ov-notes').innerHTML = `
-    <li><b>只听回环</b><span>VPS 上的这些服务只监听 127.0.0.1，公网只开 SSH；本机这一侧也只监听 127.0.0.1。</span></li>
+    <li><b>回环转发</b><span>控制台通过 SSH 转发这些服务。远程桌面视频还会用 UDP，实际监听范围请看「环境监测」。</span></li>
     <li><b>主机指纹严格校验</b><span>${hk ? `<code>${esc(hk.type)} ${esc(hk.fp.slice(0, 22))}…</code> 已记在本机 known_hosts，` : ''}服务器指纹一变就拒绝连接，防中间人。</span></li>
     <li><b>对话双份保存</b><span>VPS 项目里的 <code>.chats/</code> + 本机 ${S.cs ? `<code>${esc(S.cs.dir)}</code>` : '归档文件夹'}。</span></li>`;
 }
@@ -144,9 +144,10 @@ async function loadEnv() {
     <dt>earlyoom</dt><dd>${t.earlyoom ? '<span class="okc">✓ 运行中</span>：内存快满时先结束最占内存的进程，避免整机卡死' : '<span class="warnc">没开</span>：内存耗尽时整机可能卡死'}</dd>`;
   $('#env-procs').innerHTML = `<table class="tbl"><tr><th>PID</th><th>进程</th><th class="r">内存</th><th class="r">CPU</th><th>运行</th><th>命令</th></tr>${e.procs.map((p) => `<tr><td class="mono">${p.pid}</td><td>${esc(p.comm)}</td><td class="r">${fmtBytes(p.rss)}</td><td class="r">${p.cpu}%</td><td>${fmtDur(p.age)}</td><td class="mono cut" title="${esc(p.args)}">${esc(p.args)}</td></tr>`).join('')}</table>`;
   const isLo = (a) => /^(127\.|\[::1\]|\[::ffff:127)/.test(a);
-  $('#env-listen').innerHTML = `<table class="tbl"><tr><th>地址</th><th>进程</th><th></th></tr>${e.listen.map((l) => {
-    const pub = !isLo(l.addr); const ssh = /:22$/.test(l.addr);
-    return `<tr><td class="mono">${esc(l.addr)}</td><td>${esc(l.proc || (ssh ? 'sshd' : '—'))}</td><td>${pub ? (ssh ? '<span class="badge">公网 · SSH</span>' : '<span class="badge off">公网！</span>') : '<span class="badge ok">仅本机</span>'}</td></tr>`;
+  $('#env-listen').innerHTML = (e.listenProblem ? `<p class="warnc">${esc(e.listenProblem)}</p>` : '') +
+    `<table class="tbl"><tr><th>协议</th><th>地址</th><th>进程</th><th>监听范围</th></tr>${e.listen.map((l) => {
+    const loopback = l.loopback ?? isLo(l.addr);
+    return `<tr><td>${esc(l.protocol || 'TCP')} ${esc(l.family || '')}</td><td class="mono">${esc(l.addr)}</td><td>${esc(l.proc || '—')}</td><td>${loopback ? '<span class="badge ok">仅本机</span>' : '<span class="badge warn">非回环</span>'}</td></tr>`;
   }).join('')}</table>`;
   const f = e.fail2ban;
   $('#env-sec').innerHTML = `<dl class="kv"><dt>fail2ban</dt><dd>${f ? `正在封禁 ${f.banned} 个 IP · 累计封过 ${f.total} 次 · 当前可疑 ${f.failed}` : '读不到（需要 sudo）'}</dd>
@@ -191,7 +192,7 @@ async function editBridge(id) {
   const b = S.br && S.br.list.find((x) => x.id === id);
   const r = b ? b.reg : { type: 'none' };
   const v = await ask(b ? `编辑桥接：${b.name}` : '添加桥接', {
-    text: '本机服务的端口会被转发到 VPS 的 127.0.0.1:17601–17620 之一（自动分配）。<br>「VPS 上运行命令」适合 stdio 型 MCP：命令和环境变量里的 <code>{port}</code> 会换成 VPS 端口。<br>保存后默认关着，在列表里打开才生效。',
+    html: '本机服务的端口会被转发到 VPS 的 127.0.0.1:17601–17620 之一（自动分配）。<br>「VPS 上运行命令」适合 stdio 型 MCP：命令和环境变量里的 <code>{port}</code> 会换成 VPS 端口。<br>保存后默认关着，在列表里打开才生效。',
     fields: [
       { name: 'name', label: '名字（字母数字，也是注册到 Claude 的 MCP 名字）', value: b ? b.name : '', placeholder: 'blender' },
       { name: 'local', label: '本机端口', value: b ? String(b.local) : '', placeholder: '9876' },
@@ -240,7 +241,7 @@ function renderFwSuggest() {
   const e = S.fwEnv; if (!e || !S.fw) { el.innerHTML = ''; return; }
   const have = new Set(S.fw.list.map((f) => f.remote));
   const seen = new Set();
-  const cand = e.listen.map((l) => ({ port: Number(String(l.addr).split(':').pop()), proc: l.proc, addr: l.addr }))
+  const cand = e.listen.filter(l => !l.protocol || l.protocol === 'TCP').map((l) => ({ port: Number(String(l.addr).split(':').pop()), proc: l.proc, addr: l.addr }))
     .filter((x) => x.port >= 1024 && !FW_INTERNAL.has(x.port) && !(x.port >= 17601 && x.port <= 17620) && !have.has(x.port) && !seen.has(x.port) && seen.add(x.port))
     .filter((x) => !/^(sshd|systemd|chronyd|Xtigervnc|Xvnc|websockify|selkies|pulseaudio|pipewire|speederv2|ttyd)/.test(x.proc));
   el.innerHTML = cand.length ? `<div class="fw-sug"><span class="small">VPS 正在监听：</span>${cand.slice(0, 12).map((x) => `<button data-act="fw-quick" data-port="${x.port}" data-name="${esc(x.proc)}" title="${esc(x.addr)}">:${x.port} ${esc(x.proc)}</button>`).join('')}</div>` : '';
@@ -283,11 +284,12 @@ async function loadLogs() {
   try { r = await vps('/logs?' + q); } catch (e) { out.textContent = '读取失败：' + e.message; return; }
   const kw = $('#lg-q').value.trim().toLowerCase();
   const lines = r.lines.filter((l) => !kw || l.toLowerCase().includes(kw));
+  if (r.note) lines.unshift(r.note);
   const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 30;
   out.innerHTML = lines.length ? lines.map((l) => {
     const c = /\b(error|failed|fatal|panic|exception|denied|错误|失败|拒绝)\b/i.test(l) ? 'e' : /\b(warn|warning|retry|timeout|超时)\b/i.test(l) ? 'w' : '';
     return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
-  }).join('\n') : (r.note || '没有日志');
+  }).join('\n') : '没有日志';
   if (atBottom || !out.dataset.seen) { out.scrollTop = out.scrollHeight; out.dataset.seen = '1'; }
   clearTimeout(lgTimer);
   if ($('#lg-follow').checked && S.page === 'logs') lgTimer = setTimeout(() => { if (!document.hidden) loadLogs(); else lgTimer = setTimeout(loadLogs, 5000); }, 5000);
@@ -350,12 +352,13 @@ async function loadMaint() {
   try { m = S.mt = await vps('/maint'); } catch (e) { $('#mt-up').innerHTML = `<p class="muted">读取失败：${esc(e.message)}</p>`; return; }
   const job = m.jobs.updates; const running = job && !job.done;
   $('#mt-up').innerHTML = `<dl class="kv">
-      <dt>可更新</dt><dd>${m.updates.all ? `${m.updates.all} 个包（其中安全更新 ${m.updates.security} 个）` : '都是最新 ✓'}</dd>
-      <dt>需要重启</dt><dd>${m.reboot ? `<span class="warnc">是</span>：${esc(m.rebootPkgs || '内核等更新')}` : '不需要 ✓'}</dd>
+      <dt>可更新</dt><dd>${m.updates.all == null ? esc(m.updates.reason || '未知') : m.updates.all ? `${m.updates.all} 个包（其中安全更新 ${m.updates.security} 个）` : '当前索引未列出可更新包'}</dd>
+      <dt>自动安全更新</dt><dd class="${m.autoUpdates?.ok ? '' : 'warnc'}">${esc(m.autoUpdates?.detail || '未知，请更新服务端后重查')}</dd>
+      <dt>需要重启</dt><dd>${m.reboot == null ? '未知，无法读取重启标志' : m.reboot ? `<span class="warnc">是</span>：${esc(m.rebootPkgs || '内核等更新')}` : '不需要 ✓'}</dd>
       <dt>正在运行</dt><dd>Claude 进程 ${m.claudeProcs} 个 · tmux 会话 ${m.tmux} 个</dd></dl>
     <div class="row wrap"><button class="btn sm ${m.updates.all ? 'primary' : ''}" data-act="mt-updates" ${running ? 'disabled' : ''}>${running ? '更新中…' : '安装更新'}</button><button class="btn sm danger" data-act="mt-reboot">重启 VPS</button></div>
     ${job ? `<pre class="out">${esc(job.log || '…')}</pre>` : ''}
-    <p class="small">每天也会自动装安全更新（unattended-upgrades）。重启前确认 Claude 没在干活。</p>`;
+    <p class="small">安装记录来自无人值守更新日志。重启前请确认没有正在执行的任务。</p>`;
   $('#mt-units').innerHTML = `<table class="tbl">${m.units.map((u) => `<tr><td><b>${esc(u.label)}</b><div class="small mono">${esc(u.unit)}</div></td><td>${u.state === 'active' ? '<span class="badge ok">运行中</span>' : `<span class="badge">${esc(u.state)}</span>`}</td><td class="r">${u.mem ? fmtBytes(u.mem) : ''}</td>
     <td class="r"><button class="btn sm" data-act="mt-unit" data-unit="${esc(u.unit)}">重启</button></td></tr>`).join('')}</table>
     <p class="small">管理接口的内存包含它启动的远程桌面。</p>`;
@@ -452,7 +455,7 @@ Object.assign(ACTS, {
   'br-refresh': loadBridges,
   'br-del': async (b) => {
     const x = S.br.list.find((y) => y.id === b.dataset.id);
-    if (!(await ask('删除桥接', { text: `删除「${esc(x.name)}」？开着的话会先关掉并撤销 MCP 注册。`, ok: '删除' }))) return;
+    if (!(await ask('删除桥接', { text: `删除「${x.name}」？开着的话会先关掉并撤销 MCP 注册。`, ok: '删除' }))) return;
     try { await api('/api/bridges', { method: 'POST', body: { action: 'delete', id: x.id } }); } catch (e) { toast(e.message, 'err'); }
     loadBridges();
   },
@@ -463,7 +466,7 @@ Object.assign(ACTS, {
   'fw-open': async (b) => { const r = await api('/api/forwards', { method: 'POST', body: { action: 'open', id: b.dataset.id } }); toast('已在浏览器打开 ' + r.url, 'ok'); },
   'fw-del': async (b) => {
     const x = S.fw.list.find((y) => y.id === b.dataset.id);
-    if (!(await ask('删除转发', { text: `删除「${esc(x.name)}」（VPS :${x.remote} → 本机 :${x.local}）？`, ok: '删除' }))) return;
+    if (!(await ask('删除转发', { text: `删除「${x.name}」（VPS :${x.remote} → 本机 :${x.local}）？`, ok: '删除' }))) return;
     await api('/api/forwards', { method: 'POST', body: { action: 'delete', id: x.id } });
     loadForwards();
   },
@@ -498,7 +501,7 @@ Object.assign(ACTS, {
   },
   'mt-reboot': async (b) => {
     const m = S.mt || {};
-    if (!(await ask('重启 VPS', { text: `现在有 <b>${m.claudeProcs ?? '?'}</b> 个 Claude 进程、<b>${m.tmux ?? '?'}</b> 个 tmux 会话在跑，重启后都会结束（tmux 会话不会恢复）。约 1 分钟后自动重连。`, ok: '重启' }))) return;
+    if (!(await ask('重启 VPS', { html: `现在有 <b>${esc(m.claudeProcs ?? '?')}</b> 个 Claude 进程、<b>${esc(m.tmux ?? '?')}</b> 个 tmux 会话在跑，重启后都会结束（tmux 会话不会恢复）。约 1 分钟后自动重连。`, ok: '重启' }))) return;
     if (!(await offerSnapshot('重启'))) return;
     await maintDo({ action: 'reboot' }, b);
   },
@@ -513,7 +516,7 @@ Object.assign(ACTS, {
   },
   'mt-scan-seen': async (b) => {
     const d = b.dataset;
-    if (!(await ask('确认看过这一处？', { text: `<span class="mono">${esc(d.file)}</span><br><br>签了以后，这份文件当前内容里的这种写法不再挡升级、不再让条目标不推荐；文件内容一改就要重新看。下次刷新（每天凌晨 3 点，或点「立即刷新」）生效。`, ok: '已看，没问题' }))) return;
+    if (!(await ask('确认看过这一处？', { html: `<span class="mono">${esc(d.file)}</span><br><br>签了以后，这份文件当前内容里的这种写法不再挡升级、不再让条目标不推荐；文件内容一改就要重新看。下次刷新（每天凌晨 3 点，或点「立即刷新」）生效。`, ok: '已看，没问题' }))) return;
     b.disabled = true;
     try { await vps('/flow/tools', { method: 'POST', body: { action: 'catalog-review', id: d.id, file: d.file, blob: d.blob, pattern: d.p } }); toast('已记下', 'ok'); }
     catch (e) { toast(e.message, 'err'); b.disabled = false; return; }

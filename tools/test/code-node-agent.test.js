@@ -11,9 +11,12 @@ const { setTimeout: delay } = require('node:timers/promises');
 const createCodeSession = require('../../remote/code-session.js');
 const flowNodes = require('../../remote/flow-nodes.js');
 const { agent, transport } = require('../../local/node-agent.js');
-const { createNodeCodeSessions } = require('../../local/node-code-session.js');
+const { approvedCodeRunner: createNodeCodeSessions } = require('../../remote/test/fixtures/window.js');
+const { codeWindow, windowSigner } = require('../../local/window-sign.js');
+const { codeAction } = require('../../remote/window-proof.js');
 const { save: saveNodeConfig } = require('../../local/node-config.js');
 const { connect } = require('../../remote/test/fixtures/http-wire.js');
+const { waitFor } = require('../../remote/test/helpers/wait-for.js');
 
 function mkTemp(t, prefix = 'vpsc-code-agent-') {
   const base = process.env.VPSC_TEST_TMP || os.tmpdir();
@@ -74,7 +77,9 @@ if (getArg('--tools') === 'default') {
 const prompt = fs.readFileSync(0, 'utf8').trim();
 const resumeSid = getArg('--resume');
 const permMode = getArg('--permission-mode');
-const mcpCfgRaw = getArg('--mcp-config');
+const mcpCfgArg = getArg('--mcp-config');
+// 批准桥配置以本轮私有临时文件的路径传入（令牌不进命令行）
+const mcpCfgRaw = mcpCfgArg && !mcpCfgArg.trim().startsWith('{') && fs.existsSync(mcpCfgArg) ? fs.readFileSync(mcpCfgArg, 'utf8') : mcpCfgArg;
 const sidStore = ${JSON.stringify(sidStoreFile)};
 const invokeLog = ${JSON.stringify(invokeLogFile)};
 
@@ -106,7 +111,7 @@ emit({
 async function askPerm(toolName, input) {
   const cfg = JSON.parse(mcpCfgRaw);
   const srv = cfg.mcpServers.vpsc_perm;
-  const child = cp.spawn(srv.command, srv.args, { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = cp.spawn(srv.command, srv.args, { env: { ...process.env, ...(srv.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
   const rl = readline.createInterface({ input: child.stdout });
   const rpc = (msg) => new Promise((resolve) => {
     rl.once('line', (l) => resolve(JSON.parse(l)));
@@ -121,7 +126,7 @@ async function askPerm(toolName, input) {
 (async () => {
   if (prompt.includes('[SLOW]')) {
     emit({ type: 'assistant', message: { content: [{ type: 'text', text: '正在慢慢处理...' }] } });
-    await new Promise((r) => setTimeout(r, 15000));
+    await new Promise((r) => setTimeout(r, 15000)); // guard:ok 假执行者子进程在 [SLOW] 分支保持存活，供主测试模拟中途断线停机
   }
   if (prompt.includes('[NEED_APPROVE]')) {
     const decision = await askPerm('Bash', { command: 'echo hello-node' });
@@ -273,7 +278,8 @@ async function setupE2E(t) {
     applySpec: () => ({}),
   });
 
-  const cs = createCodeSession({ HOME: ctrlHome, CONF_DIR: ctrlConf, nodes });
+  const signer = windowSigner(nodeDir);
+  const cs = createCodeSession({ HOME: ctrlHome, CONF_DIR: ctrlConf, nodes, codeWindow: codeWindow(nodeDir) });
   const reg = await nodes.register({ action: 'add', name: 'worker-e2e' });
 
   const srv = http.createServer((req, res) => {
@@ -289,6 +295,7 @@ async function setupE2E(t) {
   const startWorker = (onReply) => {
     const w = agent({
       dir: nodeDir,
+      publicKey: signer.publicKey,
       token: reg.token,
       owner: nodeHome,
       post: onReply ? async (...args) => onReply(await postToCtrl(...args)) : postToCtrl,
@@ -315,7 +322,9 @@ async function setupE2E(t) {
   });
 
   const get = (p, query = {}) => cs.handle(p, 'GET', new URLSearchParams(query), async () => ({}), 'console');
-  const post = (p, body = {}) => cs.handle(p, 'POST', new URLSearchParams(), async () => body, 'console');
+  const post = (p, body = {}) => cs.handle(p, 'POST', new URLSearchParams(), async () => ({
+    ...body, windowProof: signer.sign(codeAction('code-request', p, body)),
+  }), 'console');
 
   return { root, nodeDir, nodeHome, projDir, fakeBins, sidStoreFile, invokeLogFile, nodes, cs, startWorker, get, post };
 }
@@ -384,7 +393,7 @@ test('真实 node-agent 三家执行者（Claude / 反重力 / Codex）端到端
     const [, d] = await e.get('/flow/code/session', { id: b1.id });
     return d.pendingApproval ? d : null;
   });
-  await delay(350);
+  await delay(350); // guard:ok 确认真实 code-perm-mcp.js 子进程挂起等待审批期间不会短时间自动超时放行
   const [, stillWaiting] = await e.get('/flow/code/session', { id: b1.id });
   assert.equal(stillWaiting.pendingApproval.aid, waiting.pendingApproval.aid, '未点批准绝不超时放行');
 
@@ -398,24 +407,27 @@ test('真实 node-agent 三家执行者（Claude / 反重力 / Codex）端到端
   assert.ok(d2.msgs.some((m) => m.text.includes('APPROVAL:allow')));
 
   // 3. 文件列表与文件预览（真实走节点 code-view，且 .env 拒绝 403）
-  const filesP = e.get('/flow/code/files', { id: b1.id });
-  await delay(30);
-  await w.step();
-  const [fc, filesRes] = await filesP;
+  const stepUntil = async (promise) => {
+    let settled = false, value, error;
+    promise.then((v) => { settled = true; value = v; }, (err) => { settled = true; error = err; });
+    await waitFor(async () => {
+      if (settled) return true;
+      await w.step();
+      await Promise.resolve();
+      return settled;
+    }, { timeout: 10000, step: 10, message: '等待节点响应请求超时' });
+    if (error) throw error;
+    return value;
+  };
+  const [fc, filesRes] = await stepUntil(e.get('/flow/code/files', { id: b1.id }));
   assert.equal(fc, 200);
   assert.ok(filesRes.files.some((f) => f.path === 'note.txt' && f.changed === true));
 
-  const fileP = e.get('/flow/code/file', { id: b1.id, path: 'note.txt' });
-  await delay(30);
-  await w.step();
-  const [f1c, f1Res] = await fileP;
+  const [f1c, f1Res] = await stepUntil(e.get('/flow/code/file', { id: b1.id, path: 'note.txt' }));
   assert.equal(f1c, 200);
   assert.match(f1Res.text, /written by node/);
 
-  const envP = e.get('/flow/code/file', { id: b1.id, path: '.env' });
-  await delay(30);
-  await w.step();
-  const [envCode] = await envP;
+  const [envCode] = await stepUntil(e.get('/flow/code/file', { id: b1.id, path: '.env' }));
   assert.equal(envCode, 403);
 
   // 4. 反重力（ACP）在节点上跑 + 批准往返

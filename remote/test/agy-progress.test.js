@@ -109,7 +109,6 @@ test('节点上跑反重力：中途说明按 answer 事件发出、命令数进
       assert.equal(opts.env.HOME, home);
       const f = logFile(home, 'job');
       put(f, user(prompt) + say('在改 app.js') + cmd());
-      await new Promise((r) => setTimeout(r, 50));
       return { code: 0, stdout: Buffer.from('改好了') };
     },
   });
@@ -149,7 +148,6 @@ test('节点上跑反重力：命令被拦后整轮作废（只剩开头那句�
     vars: { HOME: home, USERPROFILE: home },
     launch: async () => {
       put(logFile(home, 'job'), user(prompt) + say('我先查看当前项目目录结构') + denied('Get-ChildItem -Force'));
-      await new Promise((r) => setTimeout(r, 50));
       return { code: 0, stdout: Buffer.from('我先查看当前项目目录结构') };
     },
   }), (e) => e.message === DENIED_MSG);

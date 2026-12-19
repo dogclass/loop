@@ -151,7 +151,7 @@ function loadBridge(conf, handle, { chat = 'chat1', phone = false, env = {}, clo
 }
 
 // ---------------------------------------------------------------- 1. 工具表与说明文字（含基线哈希）
-test('工具表与说明文字：solo 在最末尾且带副本说明；根因查询仅桌面可用；原有工具与手机桥逐字节不变且硬调被拒', async (t) => {
+test('工具表与说明文字：solo 在最末尾且带副本说明；定时 Code 不开放；根因查询仅桌面可用；手机桥逐字节不变且硬调被拒', async (t) => {
   const dir = temp(t);
   const vps = loadBridge(dir, () => [200, {}], { chat: 'c1', env: { VPSC_LOCAL_CONTROL: '' } });
   const loop = loadBridge(dir, () => [200, {}], { chat: 'c1', env: { VPSC_LOCAL_CONTROL: '1' } });
@@ -176,8 +176,11 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；根因查
   assert.equal(loop.tools.at(-1).name, 'solo');
   const schedLoop = loop.tools.find((x) => x.name === 'schedule');
   const schedVps = vps.tools.find((x) => x.name === 'schedule');
-  assert.ok(schedLoop.inputSchema.properties.kind);
+  assert.equal(schedLoop.inputSchema.properties.kind, undefined);
+  assert.equal(schedLoop.inputSchema.properties.perm_mode, undefined);
   assert.equal(schedVps.inputSchema.properties.kind, undefined);
+  await assert.rejects(loop.call('schedule', { action: 'add', kind: 'code', perm_mode: 'auto' }), /控制台设置定时 Code/);
+  assert.equal(loop.requests.length, 0);
   const soloTool = loop.tools.at(-1);
   assert.equal(soloTool.inputSchema.properties.node, undefined, 'solo 工具参数应去掉 node');
   assert.ok(soloTool.inputSchema.properties.title);
@@ -185,7 +188,7 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；根因查
   assert.ok(soloTool.inputSchema.properties.subdir);
   assert.deepEqual(soloTool.inputSchema.properties.action.enum, ['open', 'wait']);
   assert.deepEqual(soloTool.inputSchema.properties.executor.enum, ['claude', 'codex', 'agy']);
-  assert.deepEqual(soloTool.inputSchema.properties.perm_mode.enum, schedLoop.inputSchema.properties.perm_mode.enum);
+  assert.deepEqual(soloTool.inputSchema.properties.perm_mode.enum, ['auto', 'auto-edit', 'ask', 'plan']);
   assert.equal(soloTool.inputSchema.properties.seconds.minimum, 0);
   assert.equal(soloTool.inputSchema.properties.seconds.maximum, 1500);
   assert.match(soloTool.description, /在独立副本里做，副本里没有被 \.gitignore 忽略的文件（比如 node_modules），要先装依赖才能跑的项目别用/);
@@ -211,21 +214,21 @@ test('工具表与说明文字：solo 在最末尾且带副本说明；根因查
     assert.equal(ph.requests.length, 0, label);
   }
 
-  // 基线 6bca18b 实算四个桥版本的全部 11 个 SHA-256 哈希照第二版保留
+  // 基线 6bca18b。A1-8 只从回环的 schedule 参数表删除 kind 和 perm_mode，影响全表和第一页。
   const BASELINE_HASHES = {
     vpsPrev37: 'a3ff2980f20125eaf6ec867469dea842fc91af4821f2f1c94db158b7d8634159',
     vpsTools38: 'ac099a8db8aee200dc71cfcc8bca3f623be16fbaefc413dfa0681cd03b041e99',
     vpsPage1: 'de394413125a69f770d9a717bd40d7a4b40dac16c38451906ee210d74d9735e7',
     vpsPage2: '93fdca8efc725cc3b1ee03bc3e67ac279c1ec64f395de64ae31d731e739f363a',
     vpsInstr: 'd63721037d7d964d11b5ce2c954dbae46024e4ea0278bb05073cfabc7bc4a884',
-    loopTools38: '47e94f581005aaa98fa89fcb64fa47920cd450aeed6982fad23de2e746d4fe1f',
-    loopPage1: '33f1c96117eb37fa882f7ac5c00ee35255f3baae5b0e537f44bd57a9734ec7d9',
+    loopTools38: '8e11324cdbf8da282c751532b16a047bfb4b0f3752c154ac1deb52d729a590bb',
+    loopPage1: '35e7e72c93a8d1d4194d7ff105ef2db83e5032359f0e03077730f84dc546dcd1',
     loopPage2Base: '8c226bf6dcc7c7a3aac1bb01c59155bcaae2fae14efcb59458cb1f2ab2838b01',
     loopInstrBase: 'c0ac9dda4b12403bb29c40ae69a6c32e472185c69e59728433de41e3944f06c9',
     phoneVpsExposed: '8a85977e61dc2a20f9ac5e0f443f279e41640185948b6d1b0c5cc42c612671cc',
     phoneLoopExposed: '9ed5ede8f36b93f7a4f6fd8a5a125e702f9f9f3cacb9ad43401873580659b2da',
   };
-  // 桌面主控第二页多了只读根因查询。逐项检查新增位置，原 11 个摘要和手机桥仍按旧基线核对。
+  // 桌面主控第二页多了只读根因查询。逐项检查新增位置，手机桥对外工具仍按旧基线核对。
   const beforeCauses = tools => {
     const original = tools.filter(t => t.name !== 'rootcause');
     assert.equal(tools.length - original.length, 1);
@@ -483,6 +486,20 @@ async function createRealSoloFixture({ conf, cs, origDir, project = 'demo', subd
   await cs.soloApi.save(session, ['id', 'title', 'executor', 'env', 'cwd', 'forkOf', 'pick', 'model', 'effort', 'permMode', 'isGit', 'baseCommit', 'running', 'status', 'lane', 'chat', 'solo', 'msgs', 'turns', 'n', 'queue', 'createdAt', 'upd']);
   return { sid, turnId, base: base.commit, wt, session };
 }
+
+test('回环 MCP 不接受更新、运行控制台的定时 Code，仍能保存普通定时派单并保留主控来源', async t => {
+  const { f, conf, projDir } = await setupLoopFlow(t);
+  const bridge = loadBridge(conf, f.handle, { chat: 'chat1', env: { VPSC_LOCAL_CONTROL: '1', VPSC_FLOW_VIA: 'agy' } });
+  f.setCodeSched({ open: () => assert.fail('不应打开 Code 会话') });
+  const row = { executor: 'claude', prompt: '检查改动', cwd: projDir, every_minutes: 60 };
+  const [status, saved] = await f.handle('/flow/schedules', 'POST', new URLSearchParams(),
+    () => ({ ...row, action: 'save', kind: 'code' }), 'console');
+  assert.equal(status, 200, saved.error);
+  await assert.rejects(bridge.call('schedule', { action: 'update', id: saved.id, title: '改名' }), /控制台设置定时 Code/);
+  await assert.rejects(bridge.call('schedule', { action: 'run', id: saved.id }), /不能定时开 Code/);
+  assert.match(await bridge.call('schedule', { ...row, action: 'add', mode: 'write', via: '伪造' }), /已新建/);
+  assert.equal(f._t.scheds()[1].via, '反重力');
+});
 
 // ---------------------------------------------------------------- 2. 开之前拒绝的五种情况
 test('开之前拒绝的五种情况逐条断言，均提示改用 dispatch 且拒绝后没有留下会话', async (t) => {
@@ -932,6 +949,25 @@ test('检查每条规则：被停、没跑完、清单算不出、碰红线（�
       changedFiles: [{ st: 'M', path: 'ui/button.js', add: 3, del: 1 }],
     });
     assert.equal(r.s.solo.state, 'done');
+  }
+
+  // 只根据 Git 清单检查，Windows 上也能覆盖 mode 为 120000 的文件。
+  for (const [file, reason] of [
+    [{ path: 'remote/flow.js' }, /受保护/],
+    [{ path: 'lib/login.ts' }, /受保护/],
+    [{ path: 'package.json' }, /依赖/],
+    [{ path: 'run.sh' }, /脚本/],
+    [{ path: 'secret.js' }, /密钥/],
+    [{ path: '.claude_work/settings.local.json' }, /Claude/],
+    [{ path: 'config/.MCP.JSON' }, /MCP/],
+    [{ path: 'src/to-config', mode: '120000' }, /符号链接/],
+    [{ path: 'sub/.VpSc/a' }, /\.vpsc/],
+  ]) {
+    const r = await runCase({ changedFiles: [file], verify: 'npm test' });
+    assert.equal(r.s.solo.state, 'escalated', file.path);
+    assert.match(r.s.solo.reason, reason);
+    assert.equal(r.verifyCalled, 0);
+    assert.equal(r.createdJobs.length, 1);
   }
 
   // (5a) 改动量：20 个文件过，21 个文件不过
@@ -1482,10 +1518,10 @@ test('私有路径：完整差异检查、红线原因与改派单不泄私有�
     assert.doesNotMatch(job.prompt, /hide\/\.env\.example|\.env\.example/, '改派单要求不得泄露私有路径');
   }
 
-  // 1d：同时改普通文件与 .env.example 且全部通过 -> 都带回原目录，wait 隐藏私有路径，完整文件数为 2
+  // 1d：同时改普通文件与只需隐藏路径的文件 -> 都带回，wait 隐藏私有路径，完整文件数为 2
   {
     const d = await setupLoopFlow(t);
-    gitRepo(d.projDir, { 'app.js': 'const x = 1;\n', '.env.example': 'A=1\n' }, { localAuthor: true, autocrlf: false });
+    gitRepo(d.projDir, { 'app.js': 'const x = 1;\n', '.codex/notes.md': 'A=1\n' }, { localAuthor: true, autocrlf: false });
     const cs = makeCodeSession({
       HOME: d.root, CONF_DIR: d.conf, NAME_RE: /^[\w-]+$/, usage: d.f.usage, getCfg: d.f.cfg,
       local: { env: { VPSC_LOCAL_CONTROL: '1' }, dirs: () => [d.projDir] }, autoBase: false,
@@ -1495,19 +1531,19 @@ test('私有路径：完整差异检查、红线原因与改派单不泄私有�
 
     const fx = await createRealSoloFixture({ conf: d.conf, cs, origDir: d.projDir, nowMs: d.now() });
     fs.writeFileSync(path.join(fx.wt.cwd, 'app.js'), 'const x = 2;\n');
-    fs.writeFileSync(path.join(fx.wt.cwd, '.env.example'), 'A=2\n');
+    fs.writeFileSync(path.join(fx.wt.cwd, '.codex/notes.md'), 'A=2\n');
 
     await d.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
     assert.equal(fx.session.solo.state, 'done');
     assert.equal(fs.readFileSync(path.join(d.projDir, 'app.js'), 'utf8'), 'const x = 2;\n');
-    assert.equal(fs.readFileSync(path.join(d.projDir, '.env.example'), 'utf8'), 'A=2\n');
+    assert.equal(fs.readFileSync(path.join(d.projDir, '.codex/notes.md'), 'utf8'), 'A=2\n');
     const peeked = await d.f._t.soloMod.peek({ source: 'mcp', chat: 'chat1' }, { id: fx.sid });
     assert.match(peeked.text, /app\.js/);
-    assert.doesNotMatch(peeked.text, /\.env\.example/);
+    assert.doesNotMatch(peeked.text, /\.codex|notes\.md/);
     assert.equal(fx.session.solo.result.fileCount, 2);
   }
 
-  // 1e：只新增 .env.example，验收期间删除会话 -> stopped 终态用量 files 仍为 1（而非 0）
+  // 1e：只新增私有文件，验收期间删除会话 -> stopped 终态用量 files 仍为 1（而非 0）
   {
     const gateDir = temp(t, 'solo-gate-1e-');
     const startedFile = path.join(gateDir, 'started');
@@ -1522,7 +1558,8 @@ test('私有路径：完整差异检查、红线原因与改派单不泄私有�
     e.f.setCodeSolo(cs.soloApi);
 
     const fx = await createRealSoloFixture({ conf: e.conf, cs, origDir: e.projDir, verify: waitCmd, nowMs: e.now() });
-    fs.writeFileSync(path.join(fx.wt.cwd, '.env.example'), 'K=1\n');
+    fs.mkdirSync(path.join(fx.wt.cwd, '.codex'));
+    fs.writeFileSync(path.join(fx.wt.cwd, '.codex/notes.md'), 'K=1\n');
 
     const checking = e.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
     await waitUntil(() => fs.existsSync(startedFile), 8000);
@@ -1537,6 +1574,100 @@ test('私有路径：完整差异检查、红线原因与改派单不泄私有�
     assert.equal(row.outcome, 'stopped');
     assert.equal(row.files, 1, '只改私有文件并在验收期删除时，终态用量文件数仍须是完整数量 1');
   }
+});
+
+test('单跳按完整清单拒绝混合风险改动和漏报 mode 的软链', async t => {
+  for (const [name, reason] of [['child/.env.example', /密钥/],
+    ['child/custom/file', /受保护/], ['child/.claude-dev/settings.json', /Claude/], ['.mcp.json', /MCP/],
+    ['sibling.txt', null], ['child/.claude/commands/fix.md', null], ['child/custom-not/file', null]]) {
+    const a = await setupLoopFlow(t);
+    a.f.cfg().protectedPaths = ['child\\custom\\'];
+    gitRepo(a.projDir, { 'child/main.js': 'old\n', [name]: 'before\n' }, { localAuthor: true, autocrlf: false });
+    const cs = makeRealCs(t, a);
+    a.f.setCodeSolo(cs.soloApi);
+    const fx = await createRealSoloFixture({ conf: a.conf, cs, origDir: a.projDir, subdir: 'child', nowMs: a.now() });
+    fs.writeFileSync(path.join(fx.wt.cwd, 'main.js'), 'new\n');
+    fs.writeFileSync(path.join(fx.wt.root, name), 'after\n');
+    await a.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
+    if (!reason) {
+      // 反例：普通文件（含子目录外、.claude 下非设置文件、名字相近的目录）照常带回
+      assert.equal(fx.session.solo.state, 'done', name + '：' + fx.session.solo.reason);
+      assert.equal(fs.readFileSync(path.join(a.projDir, name), 'utf8'), 'after\n');
+      assert.equal(fs.readFileSync(path.join(a.projDir, 'child/main.js'), 'utf8'), 'new\n');
+      continue;
+    }
+    assert.equal(fx.session.solo.state, 'escalated', fx.session.solo.reason);
+    assert.match(fx.session.solo.reason, reason);
+    assert.equal(fx.session.solo.fileCount, 2);
+    assert.doesNotMatch(a.f._t.jobs()[0].prompt, /\.env\.example|settings\.json/);
+    assert.equal(fs.readFileSync(path.join(a.projDir, name), 'utf8'), 'before\n');
+    assert.equal(fs.readFileSync(path.join(a.projDir, 'child/main.js'), 'utf8'), 'old\n');
+  }
+  const root = temp(t);
+  const base = 'a'.repeat(40), snap = 'b'.repeat(40);
+  for (const target of ['../.git', '../.vpsc', 'ordinary.txt']) {
+    const r = await flowSolo.bringBackFiles({ origGitTop: root, forkRoot: root, baseCommit: base, snapCommit: snap,
+      files: [{ st: 'A', path: 'child/link' }], gitOps: {
+        readBaseState: async (_, commit) => commit === base ? { kind: 'absent' } : { kind: 'symlink', target },
+      } });
+    assert.equal(r.ok, false, target);
+    assert.equal(r.phase, 'precheck');
+    assert.deepEqual(r.conflicts, ['child/link']);
+    assert.equal(fs.existsSync(path.join(root, 'child')), false);
+  }
+});
+
+test('单跳按节点项目和真目录查锁，验收期间新增的锁也生效，改派不丢锁', async t => {
+  for (const registration of ['node', 'dir', 'during', 'other', 'broken']) {
+    const a = await setupLoopFlow(t);
+    gitRepo(a.projDir, { 'child/tests/a.js': 'before\n' }, { localAuthor: true, autocrlf: false });
+    const confFile = path.join(a.conf, 'flow', 'locks.json');
+    const repo = registration === 'dir' ? a.projDir : registration === 'other' ? 'node:local-pc/elsewhere' : 'node:local-pc/demo';
+    const locks = JSON.stringify({ [repo]: ['child/tests'] });
+    const verify = registration === 'during'
+      ? nodeVerifyCmd("require('fs').writeFileSync(" + JSON.stringify(confFile) + ', ' + JSON.stringify(locks) + ');') : '';
+    if (verify) await helloDemo(a, a.projDir, { verify: [verify] });
+    else fs.writeFileSync(confFile, registration === 'broken' ? '{' : locks);
+    const check = t.mock.method(a.f.nodes, 'missingLock', async () => '');
+    const cs = makeRealCs(t, a);
+    a.f.setCodeSolo(cs.soloApi);
+    const fx = await createRealSoloFixture({ conf: a.conf, cs, origDir: a.projDir, subdir: 'child', verify, nowMs: a.now() });
+    fs.writeFileSync(path.join(fx.wt.cwd, 'tests/a.js'), 'after\n');
+    await a.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
+    const solo = fx.session.solo;
+    if (registration === 'broken') {
+      assert.equal(solo.state, 'stuck', solo.reason);
+      assert.match(solo.reason, /locks\.json/);
+      assert.equal(fs.readFileSync(path.join(a.projDir, 'child/tests/a.js'), 'utf8'), 'before\n');
+      assert.equal(a.f._t.jobs().length, 0);
+    } else if (registration === 'other') {
+      assert.equal(solo.state, 'done', solo.reason);
+      assert.equal(fs.readFileSync(path.join(a.projDir, 'child/tests/a.js'), 'utf8'), 'after\n');
+      assert.equal(check.mock.callCount(), 0);
+    } else {
+      assert.equal(solo.state, 'escalated', solo.reason);
+      assert.match(solo.reason, /锁定的验收文件/);
+      if (verify) assert.equal(solo.verifyResult.ok, true);
+      assert.equal(fs.readFileSync(path.join(a.projDir, 'child/tests/a.js'), 'utf8'), 'before\n');
+      assert.deepEqual(a.f._t.jobs()[0].lock, ['child/tests']);
+      assert.deepEqual(check.mock.calls[0].arguments, ['local-pc', 'demo', ['child/tests']]);
+    }
+  }
+});
+
+test('Windows 执行机按大小写和路径分隔符核对锁、保护路径及改名前的文件名', async t => {
+  const { f } = await setupLoopFlow(t);
+  await f.nodes.handle('local-pc', '/node/hello', {
+    v: 1, node: 'local-pc', version: '1', platform: 'win32', concurrency: 1, requiresApproval: true,
+    executors: [{ id: 'codex' }], projects: [{ id: 'demo', label: 'demo', path: 'D:\\Project' }],
+  });
+  f.cfg().protectedPaths = ['Src/Restricted/'];
+  const risk = (from, name = 'src/new.js') => f._t.assess({ node: 'local-pc', cwd: 'node:local-pc/demo', lock: ['Data/Score'],
+    sha256: 'a'.repeat(64), verify: 'npm test', verifySource: 'auto', verifyResult: { code: 0 }, files: [{ from, path: name }] });
+  assert.match(risk('data\\SCORE\\case.js').join(''), /锁定的验收文件/);
+  assert.match(risk('src/RESTRICTED/file.js').join(''), /受保护/);
+  assert.match(risk('x.js', 'REMOTE\\Flow.js').join(''), /受保护/);
+  assert.deepEqual(risk('data/scoreboard/index.js', 'src/restricted2/a.js'), []);
 });
 
 // ---------------------------------------------------------------- 10. 开跑前失败全部回滚（快照失败、副本失败、重新定位执行程序失败、保存期间仓库被替换）
@@ -2551,7 +2682,7 @@ test('第三版独立副本与带回：全程不碰原目录哨兵、四类冲�
     // (ii) 可执行位冲突（仅 POSIX，Windows 无 POSIX 执行位）
     if (process.platform !== 'win32') {
       const b2 = await setupLoopFlow(t);
-      gitRepo(b2.projDir, { 'run.sh': '#!/bin/sh\necho 1\n', 'b.js': '1\n' }, { localAuthor: true, autocrlf: false });
+      gitRepo(b2.projDir, { 'run-cli': '#!/bin/sh\necho 1\n', 'b.js': '1\n' }, { localAuthor: true, autocrlf: false });
       const cs2 = makeCodeSession({
         HOME: b2.root, CONF_DIR: b2.conf, NAME_RE: /^[\w-]+$/, usage: b2.f.usage, getCfg: b2.f.cfg,
         local: { env: { VPSC_LOCAL_CONTROL: '1' }, dirs: () => [b2.projDir] }, autoBase: false,
@@ -2560,15 +2691,15 @@ test('第三版独立副本与带回：全程不碰原目录哨兵、四类冲�
       b2.f.setCodeSolo(cs2.soloApi);
 
       const fx2 = await createRealSoloFixture({ conf: b2.conf, cs: cs2, origDir: b2.projDir, nowMs: b2.now() });
-      fs.writeFileSync(path.join(fx2.wt.cwd, 'run.sh'), '#!/bin/sh\necho 2\n');
+      fs.writeFileSync(path.join(fx2.wt.cwd, 'run-cli'), '#!/bin/sh\necho 2\n');
       fs.writeFileSync(path.join(fx2.wt.cwd, 'b.js'), '2\n');
-      // 外部仅改了原目录 run.sh 的可执行位（内容丝毫未变）
-      fs.chmodSync(path.join(b2.projDir, 'run.sh'), 0o755);
+      // 外部仅改了原目录 run-cli 的可执行位（内容丝毫未变）
+      fs.chmodSync(path.join(b2.projDir, 'run-cli'), 0o755);
 
       await b2.f.soloTurnEnded({ sessionId: fx2.sid, turn: 1, soloTurnId: fx2.turnId, status: 'completed' });
       assert.equal(fx2.session.solo.state, 'stuck');
       assert.equal(fx2.session.solo.reasonCode, 'conflict');
-      assert.match(fx2.session.solo.reason, /run\.sh/);
+      assert.match(fx2.session.solo.reason, /run-cli/);
       assert.equal(fs.readFileSync(path.join(b2.projDir, 'b.js'), 'utf8'), '1\n');
     }
 
@@ -3634,19 +3765,19 @@ test('修补12 带回权限：原文件权限保留、只按差异改可执行�
   assert.equal(flowSolo.bringFileMode(null, true), 0o777);
   if (process.platform === 'win32') return; // Windows 没有 POSIX 权限位，下面的落盘核对只在 Linux / macOS 跑
   const a = await setupLoopFlow(t);
-  gitRepo(a.projDir, { 'secret.js': 's1\n', 'run.sh': '#!/bin/sh\necho 1\n' }, { localAuthor: true, autocrlf: false });
-  fs.chmodSync(path.join(a.projDir, 'secret.js'), 0o600);
-  fs.chmodSync(path.join(a.projDir, 'run.sh'), 0o644);
+  gitRepo(a.projDir, { 'owner.js': 's1\n', 'run-cli': '#!/bin/sh\necho 1\n' }, { localAuthor: true, autocrlf: false });
+  fs.chmodSync(path.join(a.projDir, 'owner.js'), 0o600);
+  fs.chmodSync(path.join(a.projDir, 'run-cli'), 0o644);
   const cs = makeRealCs(t, a);
   a.f.setCodeSolo(cs.soloApi);
   const fx = await createRealSoloFixture({ conf: a.conf, cs, origDir: a.projDir, nowMs: a.now() });
-  fs.writeFileSync(path.join(fx.wt.cwd, 'secret.js'), 's2\n');
-  fs.writeFileSync(path.join(fx.wt.cwd, 'run.sh'), '#!/bin/sh\necho 2\n');
-  fs.chmodSync(path.join(fx.wt.cwd, 'run.sh'), 0o755);
+  fs.writeFileSync(path.join(fx.wt.cwd, 'owner.js'), 's2\n');
+  fs.writeFileSync(path.join(fx.wt.cwd, 'run-cli'), '#!/bin/sh\necho 2\n');
+  fs.chmodSync(path.join(fx.wt.cwd, 'run-cli'), 0o755);
   await a.f.soloTurnEnded({ sessionId: fx.sid, turn: 1, soloTurnId: fx.turnId, status: 'completed' });
   assert.equal(fx.session.solo.state, 'done', fx.session.solo.reason);
-  assert.equal(fs.statSync(path.join(a.projDir, 'secret.js')).mode & 0o777, 0o600, '原来只有本人可读，带回后不变');
-  assert.equal(fs.statSync(path.join(a.projDir, 'run.sh')).mode & 0o777, 0o755, '差异里加了可执行位');
+  assert.equal(fs.statSync(path.join(a.projDir, 'owner.js')).mode & 0o777, 0o600, '原来只有本人可读，带回后不变');
+  assert.equal(fs.statSync(path.join(a.projDir, 'run-cli')).mode & 0o777, 0o755, '差异里加了可执行位');
 });
 
 // 复审第 15 条：用量写成功才算记过；扫描日志失败不追加

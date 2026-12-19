@@ -391,6 +391,103 @@ test('网页版不请求直连地址，安卓原生拒绝清单时也能正常�
   assert.equal(app.sent.at(-1).op, 'request');
 });
 
+function filePage(extra) {
+  const h = require('../../remote/test/helpers/loop-window.js').fixture({
+    location: { hostname: 'vpsc-' + 'a'.repeat(32) + '.localhost' }, fmtBytes: String, listDir() {}, ...extra,
+  });
+  h.ctx.S.fsPath = '/home/电脑';
+  h.add('fs-uploads', { prepend() {} });
+  h.add('.st');
+  h.add('.fill');
+  h.part('app.js', 'async function api(', '// 页面轮询');
+  h.part('app.js', 'async function upload(', "$('#fs-file').addEventListener");
+  return h;
+}
+
+test('主界面经手机壳读 JSON 和二进制，电脑专用上传不发包，加密入口缺失不回退到直连', async t => {
+  const p = page(t);
+  await waitFor(() => p.ctx.order?.length === 3);
+  let direct = 0;
+  const h = filePage({ LoopPhone: p.ctx.LoopPhone, location: { hostname: 'cloud.invalid' },
+    fetch() { direct++; }, XMLHttpRequest: class { constructor() { direct++; } },
+  });
+  h.ctx.document.documentElement.dataset.phone = '1';
+  const url = '/api/vps/flow/job?id=private-data';
+  assert.equal((await h.ctx.api(url)).query, 'id=private-data');
+  assert.equal((await (await h.ctx.api(url, { raw: true })).json()).query, 'id=private-data');
+  assert.doesNotMatch(JSON.stringify(p.wire), /private-data|电脑的回话/);
+  const before = p.requests.length;
+  let reads = 0;
+  const file = { name: '仅电脑.txt', size: 10, arrayBuffer() { reads++; return new ArrayBuffer(10); } };
+  await h.ctx.upload(file);
+  assert.match(h.elements.get('.st').textContent, /电脑上做/);
+  assert.equal(p.requests.length, before);
+  for (const channel of [undefined, {}]) {
+    h.ctx.LoopPhone = channel;
+    await assert.rejects(h.ctx.api(url), /加密连接/);
+    await assert.rejects(h.ctx.api(url, { raw: true }), /加密连接/);
+    await h.ctx.upload(file);
+    assert.match(h.elements.get('.st').textContent, /加密连接/);
+  }
+  h.ctx.LoopPhone = { request: p.ctx.LoopPhone.request }; // JSON 通道可用，二进制通道缺失
+  await assert.rejects(h.ctx.api(url, { raw: true }), /加密连接/);
+  await h.ctx.upload(file);
+  assert.match(h.elements.get('.st').textContent, /加密连接/);
+  delete h.ctx.LoopPhone;
+  delete h.ctx.document.documentElement.dataset.phone;
+  await assert.rejects(h.ctx.api(url), /本机程序/);
+  await h.ctx.upload(file);
+  assert.equal(reads, 0);
+  assert.equal(p.requests.length, before);
+  assert.equal(direct, 0);
+});
+
+test('电脑 api 保留同源 JSON 和原始字节，文件上传显示进度，遇 409 经确认才覆盖', async () => {
+  const requests = [], uploads = [], refreshed = [];
+  const file = { name: '目录 & 文件.txt', size: 10 };
+  let confirm = false;
+  const h = filePage({
+    fetch: async (url, opts) => { requests.push({ url, opts }); return Response.json({ ok: true }); },
+    XMLHttpRequest: class {
+      upload = {};
+      open(method, url) { uploads.push({ method, url }); this.status = url.includes('&overwrite=1') ? 200 : 409; }
+      send(data) {
+        uploads.at(-1).data = data;
+        if (data.name === '中断') return this.onerror();
+        if (data.name === '拒绝') { this.status = 403; this.responseText = '{"error":"只读目录"}'; }
+        this.upload.onprogress({ lengthComputable: true, loaded: 4, total: 10 });
+        this.onload();
+      }
+    },
+    ask: async () => confirm, listDir: dir => refreshed.push(dir),
+  });
+  const url = '/api/vps/flow/summary';
+  await h.ctx.api(url, { method: 'POST', body: { task: '测试' } });
+  assert.equal(requests[0].opts.body, '{"task":"测试"}');
+  assert.equal(requests[0].opts.mode, 'same-origin');
+  const bytes = new Uint8Array([0, 255]);
+  await h.ctx.api('/api/vps/clip/image', { raw: true, body: bytes, method: 'PUT' });
+  assert.equal(requests[1].opts.body, bytes);
+  await assert.rejects(h.ctx.api('//cloud.invalid/api/state'), /本机程序/);
+  await h.ctx.upload(file);
+  assert.equal(uploads.length, 1);
+  assert.equal(h.elements.get('.fill').style.width, '40%');
+  assert.deepEqual(refreshed, []);
+  confirm = true;
+  await h.ctx.upload(file);
+  const target = '/api/vps/fs/upload?dir=' + encodeURIComponent(h.ctx.S.fsPath) + '&name=' + encodeURIComponent(file.name);
+  assert.deepEqual(uploads.map(x => x.url), [target, target, target + '&overwrite=1']);
+  assert.ok(uploads.every(x => x.method === 'PUT' && x.data === file));
+  assert.deepEqual(refreshed, [h.ctx.S.fsPath]);
+  assert.equal(h.elements.get('.st').textContent, '完成');
+  await h.ctx.upload({ name: '拒绝', size: 1 });
+  assert.equal(h.elements.get('.st').textContent, '失败：只读目录');
+  await h.ctx.upload({ name: '中断', size: 1 });
+  assert.equal(h.elements.get('.st').textContent, '失败：网络中断');
+  assert.equal(refreshed.length, 1);
+  assert.equal(requests.length, 2);
+});
+
 test('第一个窗口脚本运行前封住直接联网，壳仍用原生请求收发密文', async t => {
   const p = page(t);
   await waitFor(() => p.ctx.order?.length === 3);

@@ -9,6 +9,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const codeView = require('../code-view.js');
 const createCodeSession = require('../code-session.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 function mkTemp(t, prefix = 'vpsc-code-view-') {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -32,6 +33,80 @@ function initRepo(dir) {
   git(dir, 'add', '.');
   git(dir, 'commit', '-qm', 'initial');
 }
+
+test('Code 差异三个范围按原名和新名整块剔除私密文件及二进制正文，保留子目录下的正常文本', async t => {
+  const repo = mkTemp(t), sub = path.join(repo, '项目 A');
+  require('./helpers/git-fixture.js').gitRepo(repo, {
+    '项目 A/.env': 'old-private\n', '项目 A/.EnV.local': 'old-case\n',
+    '项目 A/.ssh/id_rsa': 'rename-private\n', '项目 A/was.txt': 'rename-to-private\n',
+    '项目 A/private.key': Buffer.from([0, 1]), '项目 A/photo.bin': Buffer.from([0, 2]),
+    '项目 A/目录 b/普通 名.md': 'old-visible\n', '项目 A/old.txt': 'visible rename\n',
+    'outside.txt': 'outside\n',
+  }, { autocrlf: false });
+  const g = (...args) => cp.execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const base = g('rev-parse', 'HEAD');
+  fs.renameSync(path.join(sub, '.ssh/id_rsa'), path.join(sub, 'now.txt'));
+  fs.renameSync(path.join(sub, 'was.txt'), path.join(sub, '.env.staging'));
+  fs.renameSync(path.join(sub, 'old.txt'), path.join(sub, 'new name.txt'));
+  fs.writeFileSync(path.join(sub, '.env'), '-----BEGIN PRIVATE KEY-----\r' +
+    'diff --git a/目录 b/普通 名.md b/目录 b/普通 名.md\nnew-private\n');
+  fs.writeFileSync(path.join(sub, '.EnV.local'), 'new-case\n');
+  fs.writeFileSync(path.join(sub, 'private.key'), Buffer.from([0, 3]));
+  fs.writeFileSync(path.join(sub, 'photo.bin'), Buffer.from([0, 4]));
+  fs.writeFileSync(path.join(sub, '目录 b/普通 名.md'), 'new-visible\ndiff --git a/demo b/demo\n');
+  fs.writeFileSync(path.join(repo, 'outside.txt'), 'outside-change\n');
+  g('add', '-A');
+  const end = g('write-tree');
+  fs.writeFileSync(path.join(sub, '.env.untracked'), 'private-untracked\n');
+  fs.writeFileSync(path.join(sub, 'todo.md'), 'visible\n');
+  const session = { id: 'csFilteredView', baseCommit: base, turns: [{ n: 1, startCommit: base, endCommit: end }] };
+  for (const root of [sub, repo]) for (const scope of ['session', 'turn', 'work']) {
+    const v = await codeView.readSessionView(root, session, { scope, turn: 1 });
+    const prefix = root === sub ? '' : '项目 A/';
+    assert.doesNotMatch(JSON.stringify(v), /private|\.env|id_rsa|\.ssh|now\.txt|was\.txt|old-case|new-case|GIT binary patch|literal \d+/i);
+    assert.match(v.patch, /\+new-visible\n\+diff --git a\/demo b\/demo/);
+    assert.match(v.patch, /rename to (?:项目 A\/)?new name\.txt/);
+    assert.ok(v.fileList.some(f => f.path === prefix + 'photo.bin' && f.bin));
+    assert.doesNotMatch(v.patch, /photo\.bin/);
+    if (root === sub) assert.doesNotMatch(v.patch, /outside/);
+    else assert.match(v.patch, /\+outside-change/);
+    if (scope === 'work') assert.deepEqual(v.untracked, [prefix + 'todo.md']);
+  }
+});
+
+test('Code 只展示清单里唯一能核对的文本块，识别 Git 八进制文件名与 Windows 私密路径', () => {
+  const view = codeView.visibleCodeView({
+    fileList: [{ path: '文.txt' }, { path: 'config\\.AWS\\credentials' }, { path: 'a.txt', from: '.ENV.local' }],
+    patch: 'diff --git a/.env b/.env\n+private\ndiff --git "a/\\346\\226\\207.txt" "b/\\346\\226\\207.txt"\n+public\n' +
+      'diff --git a/unlisted b/unlisted\n+unknown\ndiff --git a/.ENV.local b/a.txt\n+was-private\n',
+  });
+  assert.deepEqual(view.fileList, [{ path: '文.txt' }]);
+  assert.equal(view.patch, 'diff --git "a/\\346\\226\\207.txt" "b/\\346\\226\\207.txt"\n+public\n');
+  assert.equal(codeView.visibleCodeView({ fileList: [{ path: 'x' }], patch: 'diff --git a/x b/x\nGIT binary patch\nliteral 10\n...' }).patch, '');
+});
+
+test('大私密文件不占工作区预览额度，跨块读取保留文本，指纹仍覆盖原始补丁', async t => {
+  const repo = mkTemp(t);
+  require('./helpers/git-fixture.js').gitRepo(repo, {
+    '.env': 'old\n', 'a.txt': 'before\n', 'b.key': 'hidden\n', '最后.txt': 'before\n',
+  }, { autocrlf: false });
+  const long = '甲'.repeat(25000) + '\n';
+  fs.writeFileSync(path.join(repo, '.env'), 'private'.repeat(180000) + '\n');
+  fs.writeFileSync(path.join(repo, 'a.txt'), long);
+  fs.writeFileSync(path.join(repo, 'b.key'), 'private'.repeat(11000) + '\n');
+  fs.writeFileSync(path.join(repo, '最后.txt'), '最后一行\n');
+  const work = () => codeView.readSessionView(repo, null, { scope: 'work' });
+  const v = await work();
+  assert.deepEqual(v.fileList.map(f => f.path), ['a.txt', '最后.txt']);
+  assert.doesNotMatch(v.patch, /private|hidden|\.env|b\.key/);
+  assert.ok(v.patch.includes('+' + long));
+  assert.ok(v.patch.endsWith('+最后一行\n'));
+  assert.equal(v.previewCut, false);
+  fs.writeFileSync(path.join(repo, '.env'), 'different\n');
+  const changed = await work();
+  assert.equal(changed.patch, v.patch);
+  assert.notEqual(changed.sha256, v.sha256);
+});
 
 test('首轮基线和轮前只写一次树，未变文件批量验对象，单文件改动只重算这一份', async (t) => {
   const repo = mkTemp(t);
@@ -439,15 +514,10 @@ console.log(JSON.stringify({ type: 'result', session_id: sid, total_cost_usd: 0.
   t.after(() => cs.close());
   const get = (p, q = {}) => cs.handle(p, 'GET', new URLSearchParams(q), async () => ({}), 'console');
   const post = (p, b = {}) => cs.handle(p, 'POST', new URLSearchParams(), async () => b, 'console');
-  const waitIdle = async (id, turnsCount, timeoutMs = 30000) => {
-    const end = Date.now() + timeoutMs;
-    while (Date.now() < end) {
-      const [, d] = await get('/flow/code/session', { id });
-      if (!d.running && (turnsCount == null || d.turns.length === turnsCount)) return d;
-      await delay(15);
-    }
-    assert.fail('等待超时');
-  };
+  const waitIdle = (id, turnsCount, timeoutMs = 30000) => waitFor(async () => {
+    const [, d] = await get('/flow/code/session', { id });
+    return !d.running && (turnsCount == null || d.turns.length === turnsCount) ? d : null;
+  }, { timeout: timeoutMs, step: 15, message: '等待超时' });
 
   // 跑两轮
   const [, b1] = await post('/flow/code/session', { action: 'send', executor: 'claude', cwd: repo, text: '第一轮改 a' });

@@ -60,7 +60,7 @@ function unpackApp(buf, dst) {
     if (rel.startsWith('/') || rel.includes('\\') || rel.includes(':') || rel.split('/').some((s) => !s || s === '.' || s === '..')) throw new Error('程序包里有不合法的路径：' + rel);
     const f = path.join(dst, ...rel.split('/'));
     fs.mkdirSync(path.dirname(f), { recursive: true });
-    fs.writeFileSync(f, Buffer.from(pkg.files[rel], 'base64'));
+    fs.writeFileSync(f, Buffer.from(pkg.files[rel], 'base64')); // guard:ok 解包产物只写入新建的 app.new，全部解完并核对版本后才换目录，失败清理暂存
   }
   return pkg.version;
 }
@@ -70,7 +70,15 @@ const SWAP = `
 const [inst, port, ver, oldVer, pid, stateDir, edition = 'product', appKey = 'VPSConsole'] = process.argv.slice(1);
 const fs = require('fs'), path = require('path'), { spawn, execFileSync } = require('child_process');
 const A = path.join(inst, 'app'), N = path.join(inst, 'app.new'), O = path.join(inst, 'app.old'), B = path.join(inst, 'app.bad');
-const log = (m) => { try { fs.appendFileSync(path.join(inst, 'update.log'), new Date().toISOString() + ' ' + m + '\\r\\n'); } catch {} };
+const log = (m) => {
+  const line = new Date().toISOString() + ' ' + m + '\\r\\n';
+  try { fs.appendFileSync(path.join(inst, 'update.log'), line); }
+  catch (e) {
+    // 小助手脱离主进程运行，标准错误默认不可见。安装目录不可写时改记到本机状态目录。
+    try { fs.appendFileSync(path.join(stateDir, 'update.log'), '安装目录日志写入失败：' + e.message + ' ' + line, { mode: 0o600 }); }
+    catch (err) { console.error('更新日志写入失败：' + err.message, line); process.exitCode = 1; }
+  }
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 换回旧版时留标记：检查更新不再把这个（及更低的）版本当新版本推，免得一直装同一个坏包（local/update.js failedMark）
 const markFailed = (why) => { try { fs.writeFileSync(path.join(inst, 'update-failed.json'), JSON.stringify({ version: ver, from: oldVer, at: Date.now(), why })); } catch { /* 写不进去只是少了提示，不影响换回旧版 */ } }; // guard:ok 一次性提示标记，写坏了 failedMark 当没有
@@ -78,7 +86,14 @@ const alive = (p) => { try { process.kill(p, 0); return true; } catch { return f
 const mv = async (a, b) => { for (let i = 0; ; i++) { try { fs.renameSync(a, b); return; } catch (e) { if (i >= 40) throw e; await sleep(250); } } };
 const UK = 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\' + appKey;
 // 只有安装版（卸载信息里的安装目录就是这里）才改版本号；免安装版不往注册表写东西
-const regVer = (v) => { try { const q = execFileSync('reg', ['query', UK, '/v', 'InstallLocation'], { windowsHide: true, encoding: 'utf8' }); if (!q.toLowerCase().includes(inst.toLowerCase())) return; execFileSync('reg', ['add', UK, '/v', 'DisplayVersion', '/d', v, '/f'], { windowsHide: true, stdio: 'ignore' }); } catch {} };
+const regVer = (v) => {
+  let q;
+  try { q = execFileSync('reg', ['query', UK, '/v', 'InstallLocation'], { windowsHide: true, encoding: 'utf8' }); }
+  catch (e) { log('查询安装目录失败（免安装版可忽略）：' + e.message); return; }
+  if (!q.toLowerCase().includes(inst.toLowerCase())) return;
+  try { execFileSync('reg', ['add', UK, '/v', 'DisplayVersion', '/d', v, '/f'], { windowsHide: true, stdio: 'ignore' }); }
+  catch (e) { log('注册表版本号未能更新为 ' + v + '：' + e.message); }
+};
 const launch = () => spawn(path.join(inst, 'vps-console.exe'), [], { detached: true, stdio: 'ignore' }).unref(); // 启动器自带 --open：重新开窗口 // guard:ok 图形程序：重新打开启动器窗口
 const hello = async () => { try { const auth = require(path.join(A, 'local', 'caller-auth.js')); return (await auth.existingInstance(port, edition, auth.readToken(stateDir))).version; } catch { return null; } };
 (async () => {
@@ -90,8 +105,10 @@ const hello = async () => { try { const auth = require(path.join(A, 'local', 'ca
     await mv(N, A);
   } catch (e) {
     log('换文件失败 ' + e.message);
-    try { if (!fs.existsSync(A) && fs.existsSync(O)) fs.renameSync(O, A); } catch {}
-    markFailed('swap'); launch(); return;
+    markFailed('swap');
+    try { if (!fs.existsSync(A)) await mv(O, A); }
+    catch (restore) { log('恢复旧版失败，请检查 app.old：' + restore.message); process.exitCode = 1; } // 照样启动：外壳会弹出缺文件的报错，好过悄无声息
+    launch(); return;
   }
   regVer(ver);
   log('已换成 ' + ver + '，启动');

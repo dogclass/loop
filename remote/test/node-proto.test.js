@@ -9,6 +9,17 @@ const spec = { ...base, project: 'demo', subdir: '', mode: 'write', executor: 'c
   prompt: '任务', verify: 'npm test', retries: 1, timeouts: { runMs: 100, verifyMs: 100 }, title: '任务' };
 const result = { ...base, status: 'ok', answer: '', rounds: 1, files: [], verifies: [{ code: 1, out: 'error', at: 1 }] };
 const patch = { patch: 'YQ==', sha256: 'a'.repeat(64) };
+test('任务、部分失败和合入回执在错误字段进入脱敏之前截到上限，非字符串仍拒', () => {
+  for (const [check, fields, k] of [[p.checkApplied, { ...base, ok: false }, 'error'],
+    ...['error', 'midErr', 'partialError'].map(key => [p.checkResult, result, key])]) {
+    const text = '错'.repeat(8000);
+    assert.equal(check({ ...fields, [k]: text })[k], text);
+    // 超长只留结尾，开头被截断的半个词一起丢掉
+    assert.equal(check({ ...fields, [k]: 'sk-前半截' + '{'.repeat(200000) + ' 真正原因' })[k], '真正原因');
+    assert.ok(check({ ...fields, [k]: 'x'.repeat(9000) })[k].length <= 8000);
+    assert.throws(() => check({ ...fields, [k]: ['伪装'] }), new RegExp('^Error: ' + k + ' 字段无效$'));
+  }
+});
 
 for (const [name, valid, invalid] of [
   ['Hello', hello, { node: 'x/y', version: 0, concurrency: 11, requiresApproval: 0, platform: 'other', executors: [{ id: {} }],

@@ -29,6 +29,8 @@ const loop = edition === 'loop', { enabled, routeFeature } = require('./features
 const features = enabled(edition);
 const { checkKeyWrite, checkFeishuFile } = require('./window-proof.js');
 const { checkRootCauseFile } = require('./flow-rootcause.js');
+const { redactStyle } = require('./flow-private-output.js');
+const cloudAccountMod = require('./cloud-account.js');
 if (localControl) platform.privateDir(CONF_DIR);
 else fs.mkdirSync(CONF_DIR, { recursive: true, mode: 0o700 });
 // 先发布完整文件；多个进程同时启动时只用第一个写入的值。
@@ -88,6 +90,20 @@ function send(res, code, body) {
   const s = JSON.stringify(body);
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(s);
+}
+// 先打开再发 200，能列出却不能读的文件正常返回 403。传输中断由 pipeline 收尾并交给路由统一处理。
+async function download(res, file, headers = {}) {
+  let fh;
+  try {
+    fh = await fsp.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+    const st = await fh.stat();
+    if (!st.isFile()) return send(res, 400, { error: '不是文件' });
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': st.size, ...headers });
+    await require('stream/promises').pipeline(fh.createReadStream(), res);
+  } catch (e) {
+    if (!res.headersSent && ['EACCES', 'EPERM'].includes(e.code)) return send(res, 403, { error: '没有读取这个文件的权限' });
+    throw e;
+  } finally { await fh?.close(); }
 }
 async function readRawBody(req, limit) {
   const chunks = []; let n = 0;
@@ -361,11 +377,7 @@ async function diag() {
     const r = await run('systemctl', ['--user', 'is-active', s]);
     add(`${label}服务（${s}）`, r.stdout.trim() === 'active', r.stdout.trim(), `systemctl --user restart ${s}`);
   }
-  const ss = await run('ss', ['-ltnH']);
-  const addrs = [...new Set(ss.stdout.split('\n').map((l) => l.trim().split(/\s+/)[3]).filter(Boolean))];
-  const pub = addrs.filter((a) => !/^(127\.|\[::1\]|\[::ffff:127)/.test(a));
-  const bad = pub.filter((a) => !/:22$/.test(a));
-  add('公网监听端口', bad.length === 0, pub.join(' ') || '无', bad.length ? '除了 SSH 的 22 不该有别的公网端口，检查上面列出的' : '');
+  out.push(...await require('./ops.js').networkHealth(run));
 
   const st = await fsp.statfs('/');
   const freePct = Math.round(st.bavail / st.blocks * 100);
@@ -386,12 +398,6 @@ async function diag() {
   const sk = streamStatus();
   const skMiss = [[STREAM.py, 'Selkies'], [STREAM.fec, '纠错程序'], [STREAM.key, '纠错密钥']].filter(([f]) => !fs.existsSync(f)).map(([, n]) => n);
   add('远程桌面视频', sk.installed, sk.installed ? (sk.running ? `运行中（${sk.tier}）` : '已装（打开远程桌面时启动）') : '缺 ' + skMiss.join('、') + '（远程桌面会用兼容模式）', '重新部署服务端；还缺的话看部署日志里「3b」那一段');
-  const uf = await run('sh', ['-c', 'sudo -n ufw status 2>/dev/null'], { timeout: 5e3 });
-  if (/Status: active/.test(uf.stdout)) {
-    const open = /^(60996\/udp|60000:61000\/udp)\s/m.test(uf.stdout);
-    add('防火墙 UDP 60996', open, open ? '已放行（远程桌面视频）' : '没放行，远程桌面视频连不上', 'sudo ufw allow 60996/udp');
-  }
-
   const w = await wb.status();
   add('工作台（CloudCLI）', w.installed ? null : false, w.installed ? (w.running ? `运行中，${w.mem ?? '?'} MB，主目录 ${w.root}` : '没在运行（进工作台时自动启动）') : '没装', '本机运行 部署到VPS.cmd');
   const pa = await run('pactl', ['info'], { timeout: 5e3 });
@@ -400,13 +406,12 @@ async function diag() {
   const ntp = await run('timedatectl', ['show', '-p', 'NTPSynchronized', '--value']);
   add('时间同步', ntp.stdout.trim() === 'yes', ntp.stdout.trim() === 'yes' ? '已同步' : '未同步', '时间不准会导致登录和证书出错：sudo timedatectl set-ntp true');
 
-  const reboot = fs.existsSync('/var/run/reboot-required');
-  add('待重启', !reboot, reboot ? '装了需要重启才生效的更新（多半是内核）' : '不需要', '找个 Claude 没在干活的时候 sudo reboot');
-  const up = await run('sh', ['-c', 'apt list --upgradable 2>/dev/null | grep -c -- -security'], { timeout: 30e3 });
-  const nsec = parseInt(up.stdout, 10) || 0;
-  add('安全更新', nsec === 0, nsec ? `${nsec} 个没装` : '都装了', 'bash ~/vps-console/harden.sh --updates');
-  const ua = await run('systemctl', ['is-enabled', 'unattended-upgrades']);
-  add('自动安全更新', ua.stdout.trim() === 'enabled', ua.stdout.trim() || '没装', 'bash ~/vps-console/harden.sh --updates');
+  const { reboot, rebootPkgs, updates, autoUpdates } = await require('./ops.js').updateHealth(run);
+  add('待重启', reboot === false, reboot === null ? '未知，无法读取重启标志' : reboot ? '有待重启生效的更新 ' + rebootPkgs : '不需要',
+    reboot ? '确认长任务结束后安排维护窗口' : '检查重启标志的读取权限');
+  add('安全更新', updates.security === 0, updates.reason || (updates.security ? `${updates.security} 个没装` : '当前索引未列出待装安全更新'),
+    updates.reason ? '核对本机软件源和 apt 状态' : '请安排维护窗口安装');
+  add('自动安全更新', autoUpdates.ok, autoUpdates.detail, '核对 apt-daily-upgrade 定时器、服务及无人值守更新日志');
 
   const upSec = Number(fs.readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
   add('开机时长', null, upSec >= 86400 ? `${Math.floor(upSec / 86400)} 天` : `${Math.round(upSec / 3600)} 小时`);
@@ -453,7 +458,20 @@ const notify = require('./notify.js')({ HOME, CONF_DIR, listSlotNames, slotPaths
 const pushMod = !localControl && require('./push.js')({ CONF_DIR, events: notify.events }); // 手机提醒（飞书 / 企业微信机器人）
 const sessions = !localControl && require('./sessions.js')({ HOME, listSlotNames, slotPaths });
 let feishu;
-const flow = require('./flow.js')({ HOME, CONF_DIR, localControl, edition, features, boardSecret: s => [TOKEN, MCP_TOKEN].some(k => k && s.includes(k)), getAi: () => ai, getFeishu: () => feishu, usage, listClaude: async () => Promise.all((await listSlotNames()).map(slotInfo)),
+function boardSecret(s) {
+  if (typeof s !== 'string' || !s) return false;
+  const secrets = [TOKEN, MCP_TOKEN, ...(cloudAccountMod.tokensFor?.(CONF_DIR, platform) || [])].filter(Boolean);
+  return secrets.some(k => s.includes(k));
+}
+function redactChat(text) {
+  let out = typeof text === 'string' ? text : String(text ?? '');
+  for (const key of [TOKEN, MCP_TOKEN]) {
+    if (key) out = out.split(key).join('[已打码]');
+  }
+  out = redactStyle(out);
+  return feishu?.redact ? feishu.redact(out) : out;
+}
+const flow = require('./flow.js')({ HOME, CONF_DIR, localControl, edition, features, boardSecret, getAi: () => ai, getFeishu: () => feishu, usage, listClaude: async () => Promise.all((await listSlotNames()).map(slotInfo)),
   plugins: require('./plugins.js').createRegistry({ dataDir: CONF_DIR, localControl }),
   phoneSession: p => p.startsWith('/flow/code/') ? codeSession : flowChat }); // 服务在下面才建，用的时候再取
 // 回环版也有主控对话：本机官方 claude + 用户自己的账号；flow 工具经 --mcp-config 带上（环境变量同 local/server.js 的 bridgeEnv）
@@ -462,16 +480,17 @@ const chatLocal = localControl && loop && features.chat ? {
   dirs: () => { try { return flow.nodes.describe(flow.cfg().defaultNode).projects.map((x) => x.path); } catch { return []; } },
 } : null;
 const agyChat = { enabled: features.agyMaster,
-  redact: text => [TOKEN, MCP_TOKEN].reduce((s, key) => key ? s.split(key).join('[已打码]') : s, feishu?.redact(text) ?? text),
+  redact: redactChat,
   loggedIn: async slot => (await ai.list('agy', false)).accounts.some(a => (!slot || a.slot === slot) && a.loggedIn && !a.issue) };
-const flowChat = (!localControl || chatLocal) && require('./flow-chat.js')({ HOME, CONF_DIR, NAME_RE, agy: agyChat, accounts: flow.accounts, usage: flow.usage, ledger: flow.ledger, size: flow.size, learn: flow.learnChat, auth: { mark: flow.markAuth, ok: flow.authOk }, getCfg: flow.cfg, onReply: (c, m) => feishu.replyReady(c, m), redact: s => feishu?.redact(s) ?? s, local: chatLocal }); // 工作流页的对话框
+const flowChat = (!localControl || chatLocal) && require('./flow-chat.js')({ HOME, CONF_DIR, NAME_RE, agy: agyChat, accounts: flow.accounts, usage: flow.usage, ledger: flow.ledger, size: flow.size, learn: flow.learnChat, auth: { mark: flow.markAuth, ok: flow.authOk }, getCfg: flow.cfg, onReply: (c, m) => feishu.replyReady(c, m), redact: redactChat, local: chatLocal }); // 工作流页的对话框
 if (flowChat) { flow.setChatStats(flowChat.pickStats); flow.setChatInspect?.(flowChat.inspect); flow.setChatCompact?.(flowChat.compact); flow.setChatDiag?.(flowChat.diagChats); }
 const codeSession = localControl && loop && features.codeMode && chatLocal && require('./code-session.js')({
   HOME, CONF_DIR, NAME_RE,
+  codeWindow: require('../local/window-sign.js').codeWindow(CONF_DIR),
   accounts: flow.accounts, usage: flow.usage, ledger: flow.ledger,
   auth: { mark: flow.markAuth, ok: flow.authOk },
   getCfg: flow.cfg, getNodes: () => flow.nodes.list(), nodes: flow.nodes,
-  isPhonePaired: flow.isPhonePaired, onPhoneChange: flow.phoneChanged,
+  isPhonePaired: flow.isPhonePaired, isPhoneApp: flow.isPhoneApp, onPhoneChange: flow.phoneChanged,
   local: chatLocal, redact: agyChat.redact,
   sideChatAsk: flow.sideChatBtw,
   findSoloJobs: flow.findSoloJobs,
@@ -499,8 +518,8 @@ if (codeSession) {
 feishu = require('./feishu-app.js')({ CONF_DIR, flow, board: flow, chat: flowChat, events: notify.events });
 if (!localControl || loop) feishu.start(); // 只在控制面收信。未配置或已关闭时不拨号。
 const shadow = !localControl && require('./shadow.js')({ listSlotNames, slotPaths }); // 自动存档（影子仓库）：/shadow/*
-const syncSt = !localControl && require('./sync.js'); // 文件同步（Syncthing）：/sync/info、/sync/client、/sync/api/rest/*
-const ai = (!localControl || loop) && (features.accounts || features.usageLocal || features.quotaProbe) && require('./ai.js')({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, loop, features, busyChat: (slot) => flowChat?.accountInUse?.(slot) || codeSession?.accountInUse?.(slot) || '',
+const syncSt = !localControl && require('./sync.js'); // 文件同步（Syncthing）：/sync/info、/sync/client、/sync/api（签名管理）
+const ai = (!localControl || loop) && (features.accounts || features.usageLocal || features.quotaProbe) && require('./ai.js')({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, loop, features, busyChat: (slot, tool) => flowChat?.accountInUse?.(slot, tool) || codeSession?.accountInUse?.(slot, tool) || '',
   clearClaudeQuota, beat: require('./flow-beat.js')({ CONF_DIR }).beat });
 if ((!localControl || loop) && features.accounts) ai.cleanAccountTrash();
 // 总调度（主控 Claude / 反重力）额度快用完、用完、恢复时提醒（电脑弹窗 + 飞书）；只提醒不自动切号
@@ -638,7 +657,7 @@ async function desktopFps(fps) {
 
 // ---------------------------------------------------------------- 文件（限定在 $HOME 内）
 async function inHome(p, name = '') {
-  const real = await workbench.realInside(HOME, p);
+  const real = await require('./workbench.js').realInside(HOME, p);
   checkRootCauseFile(CONF_DIR, path.join(real, name));
   return real;
 }
@@ -769,7 +788,7 @@ async function handle(req, res, mcp, deadline, nodeName) {
   }
 
   if (p === '/diag') return send(res, 200, { items: await diag() });
-  if (p.startsWith('/sync/') && await syncSt.handle(req, res, p, M, q, send)) return;
+  if (p.startsWith('/sync/') && await syncSt.handle(req, res, p, M, q, send, download)) return;
   if (p.startsWith('/shadow/') && await shadow.handle(req, res, p, M, q, send, readBody)) return;
   if (p.startsWith('/flow/code/')) {
     if (!codeSession) return send(res, 404, { error: '没有这个功能' });
@@ -781,7 +800,7 @@ async function handle(req, res, mcp, deadline, nodeName) {
   if (p === '/flow/masters' && !flowChat) return send(res, 404, { error: '没有这个功能' });
   if (p === '/flow/masters' || p === '/flow/chat' || p === '/flow/chats' || p === '/flow/chat-cmds') { const r = await flowChat.handle(p, M, q, () => readBody(req), req.headers['x-vpsc-window'] === '1' ? 'console' : undefined); if (r) return send(res, r[0], r[1]); }
   if (p.startsWith('/board/') || (p.startsWith('/flow/') && p !== '/flow/link') || p === '/ai/account-remove') {
-    const source = req.headers['x-vpsc-window'] === '1' ? 'console' : 'client';
+    const source = req.headers['x-vpsc-window'] === '1' ? 'window-header' : 'client';
     const r = await flow.handle(p, M, q, () => readBody(req), source);
     // 插件页装 / 卸 / 同步插件、Skills、MCP 后，Code 的 / 命令清单缓存作废（§6c）
     if (p === '/flow/tools' && M === 'POST' && r?.[0] === 200) codeSession?.invalidateCommands?.();
@@ -880,22 +899,16 @@ async function handle(req, res, mcp, deadline, nodeName) {
   if (p === '/desktop/input' && M === 'POST') return send(res, 200, await desktopInput(await readBody(req)));
   // 本机控制台取 Windows 版纠错程序（本机核对哈希后才用）
   if (p === '/stream/fec-client' && M === 'GET') {
-    const st = await fsp.stat(STREAM.fecExe);
-    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': st.size });
-    return fs.createReadStream(STREAM.fecExe).pipe(res);
+    return download(res, STREAM.fecExe);
   }
 
   if (p === '/fs/list') return send(res, 200, await fsList(q.get('path')));
   if (p === '/fs/download') {
     const f = await inHome(q.get('path'));
     checkFeishuFile(await fsp.realpath(CONF_DIR), f);
-    const st = await fsp.stat(f);
-    if (!st.isFile()) return send(res, 400, { error: '不是文件' });
-    res.writeHead(200, {
-      'content-type': 'application/octet-stream', 'content-length': st.size,
+    return download(res, f, {
       'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(path.basename(f)),
     });
-    return fs.createReadStream(f).pipe(res);
   }
   if (p === '/fs/upload' && M === 'PUT') {
     const dir = await inHome(q.get('dir'));

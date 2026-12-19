@@ -9,7 +9,83 @@ const { boxCommand, cleanEnv, publicTarget } = require('./sandbox.js');
 const platform = require('./platform/index.js');
 const { filePath } = require('./plugin-manifest.js');
 const IO_MAX = 2 << 20, NET_MAX = 32 << 20;
+const STAGE_MAX_BYTES = 200 * 1024 * 1024;
+const STAGE_MAX_FILES = 20000;
+const STALE_STAGE_MS = 60 * 60 * 1000;
 const TIMEOUT = '插件运行超时，已结束子进程';
+const cleanedStageDirs = new Set();
+
+function abortError() {
+  return Object.assign(Error('插件运行已取消'), { code: 'ABORT_ERR' });
+}
+
+// 先按 lstat 遍历统计（绝不跟随软链），超过大小或文件数上限即拒绝；复制时逐项响应 signal.aborted。
+async function stageWorkdir(cwd, dest, { maxBytes = STAGE_MAX_BYTES, maxFiles = STAGE_MAX_FILES, signal } = {}) {
+  const entries = [];
+  let totalBytes = 0;
+  let totalFiles = 0;
+  async function scan(curDir, relDir) {
+    if (signal?.aborted) throw abortError();
+    const names = await fsp.readdir(curDir);
+    for (const name of names) {
+      if (signal?.aborted) throw abortError();
+      const src = path.join(curDir, name);
+      const rel = relDir ? path.join(relDir, name) : name;
+      let st;
+      try { st = await fsp.lstat(src); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        entries.push({ kind: 'dir', rel, src });
+        await scan(src, rel);
+      } else if (st.isFile() && st.nlink === 1) {
+        totalFiles++;
+        if (totalFiles > maxFiles) throw Error(`工作副本文件数超过插件沙箱上限（${maxFiles}）`);
+        totalBytes += st.size;
+        if (totalBytes > maxBytes) throw Error(`工作副本大小超过插件沙箱上限（${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB）`);
+        entries.push({ kind: 'file', rel, src });
+      }
+    }
+  }
+  await scan(cwd, '');
+  if (signal?.aborted) throw abortError();
+  await fsp.mkdir(dest, { recursive: true });
+  let copiedBytes = 0;
+  for (const item of entries) {
+    if (signal?.aborted) throw abortError();
+    const target = path.join(dest, item.rel);
+    if (item.kind === 'dir') {
+      await fsp.mkdir(target, { recursive: true });
+    } else {
+      let st;
+      try { st = await fsp.lstat(item.src); } catch { continue; }
+      if (!st.isFile() || st.nlink !== 1) continue;
+      copiedBytes += st.size;
+      if (copiedBytes > maxBytes) throw Error(`工作副本大小超过插件沙箱上限（${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB）`);
+      await fsp.copyFile(item.src, target);
+      if (signal?.aborted) throw abortError();
+    }
+  }
+  return { files: totalFiles, bytes: copiedBytes };
+}
+
+async function cleanStaleStages(dataDir, { now = Date.now, staleMs = STALE_STAGE_MS } = {}) {
+  if (!dataDir) return 0;
+  let names;
+  try { names = await fsp.readdir(dataDir); } catch { return 0; }
+  let removed = 0;
+  const cutoff = now() - staleMs;
+  for (const name of names) {
+    if (!name.startsWith('.plugin-')) continue;
+    const full = path.join(dataDir, name);
+    try {
+      const st = await fsp.lstat(full);
+      if (!st.isDirectory() || st.mtimeMs >= cutoff) continue;
+      await fsp.rm(full, { recursive: true, force: true, maxRetries: 3 });
+      removed++;
+    } catch { /* 清理单个残留目录失败不影响其他目录 */ }
+  }
+  return removed;
+}
 
 // 密钥单独传入，只接受清单指名的字符串。请求正文里的同名字段不能绕过过滤。
 function requestFor(m, input, secrets = {}) {
@@ -145,14 +221,13 @@ function invoke({ cmd, args, env, cwd, account }, input, allowed, timeoutMs, sig
   });
 }
 
-function nodeArgs(root, network, work) {
+function nodeArgs(root, network, work, platformName = process.platform, flags = process.allowedNodeEnvironmentFlags) {
   const args = ['--max-old-space-size=128'];
-  const flags = process.allowedNodeEnvironmentFlags;
   if (flags.has('--allow-fs-read') && (!network || flags.has('--allow-worker'))) {
     args.push('--no-warnings', flags.has('--permission') ? '--permission' : '--experimental-permission', '--allow-fs-read=' + root);
     if (work) args.push('--allow-fs-read=' + work);
     if (network) args.push('--allow-worker');
-  } else if (process.platform === 'win32') throw Error('插件沙箱需要支持文件权限的 Node');
+  } else if (platformName === 'win32') throw Error('插件沙箱需要支持文件权限的 Node');
   return args;
 }
 
@@ -168,11 +243,19 @@ async function linuxMode() {
   throw Error('插件沙箱不可用，请检查 bwrap 和命名空间权限');
 }
 
-async function command(stage, dataDir, m, cwd, timeoutMs) {
+async function command(stage, dataDir, m, cwd, timeoutMs, {
+  platformName = process.platform,
+  maxBytes = STAGE_MAX_BYTES,
+  maxFiles = STAGE_MAX_FILES,
+  signal,
+  linuxModeImpl = linuxMode,
+  winBox = null,
+  nodeFlags = process.allowedNodeEnvironmentFlags,
+} = {}) {
   const network = m.permissions.net.length > 0;
-  if (process.platform === 'linux') {
-    const mode = await linuxMode();
-    const args = nodeArgs('/plugin', network, cwd && '/work');
+  if (platformName === 'linux') {
+    const mode = await linuxModeImpl();
+    const args = nodeArgs('/plugin', network, cwd && '/work', platformName, nodeFlags);
     const mounts = ['--ro-bind', process.execPath, '/node', '--ro-bind', stage, '/plugin'];
     if (cwd) mounts.push('--ro-bind', cwd, '/work');
     if (!network) args.push('--require');
@@ -181,11 +264,11 @@ async function command(stage, dataDir, m, cwd, timeoutMs) {
     const [cmd, argv] = boxCommand(mode, mounts, '/plugin/code', '/node', args);
     return { cmd, args: argv, env: cleanEnv, cwd: '/', work: cwd ? '/work' : '' };
   }
-  if (process.platform !== 'win32') throw Error('当前平台没有插件沙箱');
-  const account = require('../local/win-box/account.js');
+  if (platformName !== 'win32') throw Error('当前平台没有插件沙箱');
+  const account = winBox?.account || require('../local/win-box/account.js');
   if (account.changing(dataDir) !== 'ready') throw Error('请先设置 Windows 低权限账户并通过隔离体检');
-  const cfg = require('../local/node-config.js').read(dataDir);
-  const box = require('../local/win-box/maintenance.js').maintenance(dataDir, () => cfg);
+  const cfg = winBox?.readConfig ? winBox.readConfig(dataDir) : require('../local/node-config.js').read(dataDir);
+  const box = winBox?.maintenance ? winBox.maintenance(dataDir, () => cfg) : require('../local/win-box/maintenance.js').maintenance(dataDir, () => cfg);
   const { readJson } = require('./jsonfile.js');
   const state = readJson(path.join(dataDir, 'node-status.json'), {});
   const pid = readJson(path.join(dataDir, 'node.lock'), {})?.pid;
@@ -193,13 +276,11 @@ async function command(stage, dataDir, m, cwd, timeoutMs) {
   if (status.phase !== 'ready' || !account.passed(cfg, status.health)) throw Error('请先设置 Windows 低权限账户并通过隔离体检');
   await account.compile(dataDir);
   const exe = path.join(stage, 'node.exe'), work = cwd ? path.join(stage, 'work') : '';
+  if (signal?.aborted) throw abortError();
   await fsp.copyFile(process.execPath, exe);
-  // 只给副本授权，绝不修改原项目 ACL。
-  if (cwd) await fsp.cp(cwd, work, { recursive: true, filter: async file => {
-    const st = await fsp.lstat(file);
-    return st.isDirectory() || st.isFile() && st.nlink === 1;
-  } });
-  const args = nodeArgs(stage, network);
+  // 只给副本授权，绝不修改原项目 ACL；按大小/文件数上限与取消信号复制工作副本。
+  if (cwd) await stageWorkdir(cwd, work, { maxBytes, maxFiles, signal });
+  const args = nodeArgs(stage, network, '', platformName, nodeFlags);
   if (network) args.push(path.join(stage, 'channel.cjs'));
   args.push(path.join(stage, 'code', m.entry));
   const env = { SystemRoot: process.env.SystemRoot, VPSC_BOX_PARENT: String(process.pid) };
@@ -207,25 +288,42 @@ async function command(stage, dataDir, m, cwd, timeoutMs) {
     account: true, env, cwd: dataDir, work };
 }
 
-async function runSandbox(m, files, input, { dataDir, secrets, timeoutMs = 30000, signal } = {}) {
+async function runSandbox(m, files, input, {
+  dataDir, secrets, timeoutMs = 30000, signal,
+  platformName = process.platform, maxBytes = STAGE_MAX_BYTES, maxFiles = STAGE_MAX_FILES,
+  now = Date.now, staleMs = STALE_STAGE_MS, winBox = null, invokeImpl = invoke, linuxModeImpl = linuxMode,
+  nodeFlags = process.allowedNodeEnvironmentFlags,
+} = {}) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw Error('插件时限无效');
+  if (signal?.aborted) throw abortError();
   const request = requestFor(m, input, secrets);
   const cwd = m.permissions.fs === 'workdir-read' ? request.cwd : '';
   if (m.permissions.fs === 'workdir-read' && (!cwd || !path.isAbsolute(cwd) || !fs.lstatSync(cwd).isDirectory()))
     throw Error('验证器需要本机工作副本');
   if (cwd && platform.inside(dataDir, cwd)) throw Error('工作副本不能包含控制面数据目录');
+  const stageKey = dataDir ? (process.platform === 'win32' ? path.resolve(dataDir).toLowerCase() : path.resolve(dataDir)) : '';
+  if (stageKey && !cleanedStageDirs.has(stageKey)) {
+    cleanedStageDirs.add(stageKey);
+    await cleanStaleStages(dataDir, { now, staleMs }).catch(() => { /* 启动清理失败不阻断本次运行 */ });
+  }
   const stage = await fsp.mkdtemp(path.join(dataDir, '.plugin-'));
   try {
     for (const [name, bytes] of files) {
+      if (signal?.aborted) throw abortError();
       const file = path.join(stage, 'code', filePath(name));
       await fsp.mkdir(path.dirname(file), { recursive: true });
       await fsp.writeFile(file, bytes, { flag: 'wx', mode: 0o600 }); // guard:ok 仅本次运行可见的已验签文件副本
     }
-    if (process.platform === 'linux' || m.permissions.net.length)
+    if (platformName === 'linux' || m.permissions.net.length)
       await fsp.copyFile(path.join(__dirname, 'plugin-channel.js'), path.join(stage, 'channel.cjs'));
-    const launch = await command(stage, dataDir, m, cwd, timeoutMs);
-    return await invoke(launch, { ...request, cwd: launch.work }, m.permissions.net, timeoutMs, signal);
+    const launch = await command(stage, dataDir, m, cwd, timeoutMs, {
+      platformName, maxBytes, maxFiles, signal, linuxModeImpl, winBox, nodeFlags,
+    });
+    return await invokeImpl(launch, { ...request, cwd: launch.work }, m.permissions.net, timeoutMs, signal);
   } finally { await fsp.rm(stage, { recursive: true, force: true, maxRetries: 3 }); }
 }
 
-module.exports = { runSandbox, allowedTarget, requestFor };
+module.exports = {
+  runSandbox, allowedTarget, requestFor, stageWorkdir, cleanStaleStages,
+  STAGE_MAX_BYTES, STAGE_MAX_FILES, STALE_STAGE_MS,
+};

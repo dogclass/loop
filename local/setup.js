@@ -19,6 +19,7 @@ const { sshEnv: cleanSshEnv } = require('../remote/platform/ssh-env.js');
 const net = require('net');
 const { privateTempDir } = require('./caller-auth.js');
 const { endpoint } = require('./host-keys.js');
+const { writeText } = require('../remote/jsonfile.js');
 
 // 只测 TCP 能不能连上 SSH 端口（不登录），给服务器列表显示在线 / 延迟
 function tcpPing(host, port, timeout = 3500) {
@@ -129,7 +130,7 @@ module.exports = function setup(ctx) {
   const backupOk = () => { const b = getCfg().keyBackup; return Boolean(b && b.fp && b.fp === keyFp()); };
 
   function copyPrivateKey(src, dst) {
-    fs.writeFileSync(dst, fs.readFileSync(src), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(dst, fs.readFileSync(src), { flag: 'wx', mode: 0o600 }); // guard:ok 单次导出的私钥副本，专用私有目录内用 wx 防覆盖，失败连同本次目录一起清理
     // Windows 的访问控制由目录 ACL 决定；在支持 Unix 权限的系统上必须收紧成功。
     try { fs.chmodSync(dst, 0o600); } catch (e) { if (process.platform !== 'win32') throw e; }
   }
@@ -158,7 +159,7 @@ module.exports = function setup(ctx) {
       }
       fs.copyFileSync(KEY + '.pub', dst + '.pub');
       const list = profiles().map((x) => `  ${x.label || x.host}    ${x.user}@${x.host}:${x.port || 22}`).join('\r\n') || '  （还没有）';
-      fs.writeFileSync(path.join(dir, '说明.txt'), [
+      fs.writeFileSync(path.join(dir, '说明.txt'), [ // guard:ok 本次密钥备份随附的说明，写入新建的独立目录，失败整份备份清理
         'VPS 控制台 登录密钥备份', `备份时间：${new Date().toLocaleString('zh-CN')}`, `密钥指纹：${keyFp()}`, `口令保护：${passphrase ? '有（恢复时要输入备份口令）' : '没有（请把这个文件夹放在安全的地方）'}`, '',
         '用这把密钥能登录的服务器：', list, '',
         '换电脑 / 重装后怎么恢复：',
@@ -193,7 +194,7 @@ module.exports = function setup(ctx) {
       log('密钥：原本机密钥改名为', bak);
     }
     fs.renameSync(tmp, KEY);
-    fs.writeFileSync(KEY + '.pub', pub.out.trim() + '\n');
+    if (!writeText(KEY + '.pub', pub.out.trim() + '\n', { preserveMode: true })) throw new Error('本机公钥保存失败');
     // 从备份恢复的，就算已经备份过
     saveConfig({ keyBackup: { at: Date.now(), fp: keyFp(), dir: path.dirname(src), protected: Boolean(secret), restored: true } });
     log('密钥：已从', src, '恢复为本机密钥');

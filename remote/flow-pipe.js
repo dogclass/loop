@@ -266,6 +266,7 @@ module.exports = function pipes(o) {
       return false;
     }
     const ok = await approve(j);
+    if (!runs.includes(r) || !LIVE.has(r.status)) return false;
     if (j.status === 'applying') return false;
     if (!ok) { wait(r, `改动「${j.title}」合并冲突，要你处理`, 'approve', j.id); return false; }
     rlog(r, `已合并「${j.title}」`);
@@ -296,6 +297,13 @@ module.exports = function pipes(o) {
         if (!j) return end(r, 'failed', '找不到等你批准的任务，请重新核对流程');
         if (j.status === 'applied') { r.status = 'running'; r.wait = null; if (r.pending === j.id) r.pending = null; rlog(r, '改动已批准，接着走'); return; }
         else if (j.status === 'rejected') { end(r, 'failed', `改动「${j.title}」被拒绝了`); return; }
+        else if (j.status === 'failed' || j.status === 'cancelled' || j.status === 'timeout' || (TERMINAL.has(j.status) && !['awaiting', 'conflict'].includes(j.status))) {
+          const reason = j.status === 'cancelled' ? `改动「${j.title}」已取消`
+            : j.status === 'timeout' ? `改动「${j.title}」已超时`
+            : `改动「${j.title}」失败：${(j.error || j.status).split('\n')[0].slice(0, 120)}`;
+          end(r, 'failed', reason);
+          return;
+        }
         else return;
       } else return;
     }
@@ -403,12 +411,22 @@ module.exports = function pipes(o) {
 
     if (st.type === 'commit') {
       if (!(await mergePending(r))) return;
+      if (!runs.includes(r) || !LIVE.has(r.status)) return;
       const done = [];
       for (const x of r.jobs.filter((x) => x.kind === 'job')) {
+        if (!runs.includes(r) || !LIVE.has(r.status)) return;
         const j = find(x.id);
         if (!j || j.status !== 'applied' || j.commit || !(j.files && j.files.length)) continue;
-        try { done.push((await commitJob(j, j.commitMsg || j.title)).slice(0, 8)); } catch (e) { return end(r, 'failed', `提交「${j.title}」失败：${e.message}`); }
+        try {
+          const sha = await commitJob(j, j.commitMsg || j.title);
+          if (!runs.includes(r) || !LIVE.has(r.status)) return;
+          done.push(sha.slice(0, 8));
+        } catch (e) {
+          if (!runs.includes(r) || !LIVE.has(r.status)) return;
+          return end(r, 'failed', `提交「${j.title}」失败：${e.message}`);
+        }
       }
+      if (!runs.includes(r) || !LIVE.has(r.status)) return;
       rlog(r, done.length ? `已提交 ${done.join('、')}` : '没有要提交的改动');
       return next(r);
     }
@@ -530,5 +548,16 @@ module.exports = function pipes(o) {
     const target = earlier.findLast(row => row.kind === 'job' && (!find(row.id) || find(row.id).files?.length));
     return target ? o.sourceParent(target.id) : { id: job.pipe, taint: { why: '审查目标来源未知' } };
   }
-  return { _tick: loop, runName: (id) => runs.find((r) => r.id === id)?.name || '', runSug: (id) => runs.find((r) => r.id === id)?.sug || '', NO_REVIEWER, legacyParent, handle, needs, start, activeRunIds, readyToApprove, findPipe, stepText, reviewPrompt, verdictOf, reviewerFor: (target, used) => reviewer({ executor: 'auto' }, target, used), isLive: (pid) => runs.some((r) => r.pipe === pid && LIVE.has(r.status)) };
+  function isAgyRun(id) {
+    const r = runs.find((x) => x.id === id);
+    if (!r) return false;
+    const agyHost = o.agyHost || '反重力';
+    const isAgyEx = typeof o.isAgyExecutor === 'function' ? o.isAgyExecutor : () => false;
+    if (r.via === agyHost || isAgyEx(r.via)) return true;
+    if (Array.isArray(r.steps) && r.steps.some((st) => isAgyEx(st?.executor) || isAgyEx(st?.job?.executor))) return true;
+    if (Array.isArray(r.jobs) && r.jobs.some((row) => isAgyEx(find(row.id)?.executor))) return true;
+    if (r.cur && isAgyEx(find(r.cur)?.executor)) return true;
+    return false;
+  }
+  return { _tick: loop, runName: (id) => runs.find((r) => r.id === id)?.name || '', runSug: (id) => runs.find((r) => r.id === id)?.sug || '', NO_REVIEWER, legacyParent, handle, needs, start, activeRunIds, readyToApprove, findPipe, stepText, reviewPrompt, verdictOf, reviewerFor: (target, used) => reviewer({ executor: 'auto' }, target, used), isLive: (pid) => runs.some((r) => r.pipe === pid && LIVE.has(r.status)), isAgyRun };
 };

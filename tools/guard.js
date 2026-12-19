@@ -311,6 +311,86 @@ function spawnsWithoutHide(text) {
   }
   return out;
 }
+// ask() 的 html 正文按 HTML 原样插入：里面每个 ${…} 整段必须就是一次 esc(…) / Number(…) / 白名单渲染函数（它们自己逐项 esc）调用，
+// 或者只在常量之间二选一的 ${a ? '甲' : '乙'}、计数 ${x.length}；${raw || esc(m)} 这类只沾了一点安全函数的不算。返回有问题的 ${ 所在行号。
+const ASK_HTML_SAFE = new Set(['esc', 'Number', 'fileList', 'conflictList', 'conflictBlock', 'svSyncWarn', 'flApproveWhat', 'flRisk', 'quitNote', 'fmtBytes']);
+// 整段表达式是不是正好一次安全函数调用：开括号配对的闭括号必须是最后一个字符（跳过字符串和模板里的括号）
+function wholeSafeCall(expr) {
+  const e = expr.trim(), m = /^([A-Za-z_$][\w$]*)\s*\(/.exec(e);
+  if (!m || !ASK_HTML_SAFE.has(m[1])) return false;
+  let depth = 0;
+  for (let i = m[0].length - 1; i < e.length; i++) {
+    const c = e[i];
+    if (c === '"' || c === "'") { for (i++; i < e.length && e[i] !== c; i++) if (e[i] === '\\') i++; continue; }
+    if (c === '`') { for (let d = 0, k = i + 1; k < e.length; k++) { if (e[k] === '\\') k++; else if (e[k] === '{') d++; else if (e[k] === '}') d--; else if (e[k] === '`' && !d) { i = k; break; } } continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && !--depth) return i === e.length - 1;
+  }
+  return false;
+}
+function askHtmlUnescaped(text) {
+  const str = (i) => { const q = text[i]; for (i++; i < text.length && text[i] !== q; i++) if (text[i] === '\\') i++; return i + 1; };
+  const holes = []; // 模板里每个 ${…}：[起点, 终点]
+  function tpl(i) {
+    for (i++; i < text.length && text[i] !== '`'; i++) {
+      if (text[i] === '\\') { i++; continue; }
+      if (text[i] === '$' && text[i + 1] === '{') { const end = group(i + 1); holes.push([i, end]); i = end - 1; }
+    }
+    return i + 1;
+  }
+  function group(i) { // text[i] 是开括号，返回配对的闭括号之后
+    for (let depth = 0; i < text.length;) {
+      const c = text[i];
+      if (c === '"' || c === "'") { i = str(i); continue; }
+      if (c === '`') { i = tpl(i); continue; }
+      if ('([{'.includes(c)) depth++;
+      else if (')]}'.includes(c) && !--depth) return i + 1;
+      i++;
+    }
+    return i;
+  }
+  function valueEnd(i) { // 一个属性值到同层的 , } ) 为止
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '"' || c === "'") i = str(i);
+      else if (c === '`') i = tpl(i);
+      else if ('([{'.includes(c)) i = group(i);
+      else if (',})'.includes(c)) return i;
+      else i++;
+    }
+    return i;
+  }
+  const literalsOut = (s) => s.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "''");
+  const safe = (expr) => {
+    if (wholeSafeCall(expr) || /^\s*[\w$.]+\.length\s*$/.test(expr)) return true;
+    // 去掉字符串和里层模板后，问号后面只剩冒号：结果只在常量里挑
+    let flat = '', k = 0;
+    while (k < expr.length) { if (expr[k] === '`') { let d = 0; for (k++; k < expr.length && (expr[k] !== '`' || d); k++) { if (expr[k] === '\\') k++; else if (expr[k] === '{') d++; else if (expr[k] === '}') d--; } k++; flat += "''"; } else flat += expr[k++]; }
+    flat = literalsOut(flat).replace(/''/g, '');
+    return /^[^?]*\?\s*:\s*$/.test(flat);
+  };
+  const out = new Set();
+  for (const m of text.matchAll(/(?<![\w$.])ask\s*\(/g)) {
+    if (/\bfunction\s+$/.test(text.slice(Math.max(0, m.index - 12), m.index))) continue;
+    const callEnd = group(m.index + m[0].length - 1);
+    const call = text.slice(m.index, callEnd);
+    for (const h of call.matchAll(/(?<![\w$.])html\s*:/g)) {
+      const from = m.index + h.index + h[0].length;
+      holes.length = 0;
+      valueEnd(from);
+      // 安全调用里面的模板（比如 fileList(xs.map((x) => `${x}`)) 的参数）由那个函数自己负责，不再单查
+      // 常量二选一里的模板照查（`${n ? `（${n} 个）` : ''}` 里的 ${n} 要单独过）
+      const ok = holes.filter(([a, b]) => a >= from && wholeSafeCall(text.slice(a + 2, b - 1)));
+      for (const [a, b] of holes) {
+        if (a < from || ok.some(([c, d]) => c <= a && b <= d) || safe(text.slice(a + 2, b - 1))) continue;
+        const lineStart = text.lastIndexOf('\n', a) + 1, lineEnd = text.indexOf('\n', a);
+        if (WAIVE.test(text.slice(lineStart, lineEnd < 0 ? undefined : lineEnd))) continue;
+        out.add(text.slice(0, a).split('\n').length);
+      }
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
 // 从执行机入口沿相对 require 追到条件加载的文件，不要求一并发布窗口程序的专属依赖。
 function missingWorkerFiles(files, source) {
   const seen = new Set(), missing = [];
@@ -485,6 +565,17 @@ const WHOLE_RULES = [
     },
   },
   {
+    // 12-19：ask() 正文曾按 HTML 原样插入，恢复确认框漏转义节点上报的公告号（b96a991）。现在 text 是纯文本，只有 html 要查
+    id: 'ask-html',
+    why: '确认框 ask(…, { html }) 按 HTML 原样插入：里面的 ${…} 要用 esc(…) 包上（或用逐项 esc 的渲染函数）；不需要排版就改传 text（纯文本，\\n 换行）。确认已转义的变量在那一行末尾写 // guard:ok 原因',
+    run() {
+      const out = [];
+      for (const f of ls('local/public', /\.js$/, true))
+        out.push(...askHtmlUnescaped(read(f)).map((line) => ({ key: `${rel(f)}:${line}`, msg: `${rel(f)}:${line} ask 的 html 正文里有没转义的 \${…}` })));
+      return out;
+    },
+  },
+  {
     id: 'deploy-list',
     why: '服务端程序 require 的每个文件都要在 tools/deploy.js 的 FILES 里，否则部署上去少一个文件、服务起不来',
     run() {
@@ -606,4 +697,4 @@ function main(argv) {
 }
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
-module.exports = { phoneTiers, LINE_RULES, WHOLE_RULES, scan, main, lineHits, sshSpawnsWithoutEnv, spawnsWithoutHide, missingWorkerFiles };
+module.exports = { phoneTiers, LINE_RULES, WHOLE_RULES, scan, main, lineHits, sshSpawnsWithoutEnv, spawnsWithoutHide, missingWorkerFiles, askHtmlUnescaped };

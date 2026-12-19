@@ -1,9 +1,64 @@
 'use strict';
 const cp = require('node:child_process');
 const path = require('node:path');
-const readline = require('node:readline');
 const platform = require('./platform/index.js');
 const { redactStyle } = require('./flow-private-output.js');
+
+const DEFAULT_LINE_LIMIT = 16 * 1024 * 1024;
+function readBoundedLines(stream, limit, onLine, onOverflow) {
+  const cap = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_LINE_LIMIT;
+  let buf = Buffer.alloc(0), used = 0, skipping = false;
+  const emitLine = raw => onLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+  stream?.on('data', data => {
+    const block = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    for (let start = 0; start < block.length;) {
+      const lf = block.indexOf(10, start);
+      if (skipping) {
+        if (lf < 0) return;
+        skipping = false;
+        start = lf + 1;
+        continue;
+      }
+      const end = lf < 0 ? block.length : lf;
+      const size = used + (end - start);
+      if (size > cap) {
+        used = 0;
+        buf = Buffer.alloc(0);
+        onOverflow(size);
+        if (lf < 0) {
+          skipping = true;
+          return;
+        }
+        start = lf + 1;
+        continue;
+      }
+      if (!used && lf >= 0) {
+        emitLine(block.toString('utf8', start, end));
+      } else {
+        if (size > buf.length) {
+          const next = Buffer.allocUnsafe(Math.min(cap, Math.max(4096, size, 2 * buf.length)));
+          buf.copy(next, 0, 0, used);
+          buf = next;
+        }
+        block.copy(buf, used, start, end);
+        used = size;
+        if (lf < 0) break;
+        const line = buf.toString('utf8', 0, size);
+        used = 0;
+        emitLine(line);
+      }
+      start = end + 1;
+    }
+  });
+  stream?.on('end', () => {
+    if (!skipping && used > 0) {
+      const line = buf.toString('utf8', 0, used);
+      used = 0;
+      buf = Buffer.alloc(0);
+      emitLine(line);
+    }
+  });
+}
 
 function configuredAgents(config, enabled) {
   if (!enabled || !Array.isArray(config?.acpAgents)) return [];
@@ -19,7 +74,8 @@ function configuredAgents(config, enabled) {
 }
 
 function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.killTree, grace = 300,
-  timeout = 30 * 60e3, idleTimeout = timeout, maxTimeout = 6 * 3600e3, permissionTimeout = 5000, redact = redactStyle, onUpdate: sessionUpdate }) {
+  timeout = 30 * 60e3, idleTimeout = timeout, maxTimeout = 6 * 3600e3, permissionTimeout = 5000,
+  lineLimit = DEFAULT_LINE_LIMIT, onError, redact = redactStyle, onUpdate: sessionUpdate }) {
   const started = Date.now();
   let child;
   const exe = command && typeof command === 'object' && typeof command.cmd === 'string' ? command.cmd : command;
@@ -40,10 +96,12 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
   });
   child.once('error', () => fail(Error('无法启动 Agent 进程')));
   child.stdin.on('error', () => {}); // EPIPE 可先于 exit；挂起请求由 exit 或请求超时统一结束。
-  child.stderr.on('data', bytes => {
-    clipped ||= bytes.length + tail.length > 4096;
-    tail = Buffer.from(Buffer.concat([tail, Buffer.from(bytes).subarray(-4096)]).subarray(-4096));
-  });
+  function appendStderr(bytes) {
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    clipped ||= buf.length + tail.length > 4096;
+    tail = Buffer.from(Buffer.concat([tail, buf.subarray(-4096)]).subarray(-4096));
+  }
+  child.stderr.on('data', appendStderr);
   function send(message) {
     if (exited || child.stdin.destroyed || child.stdin.writableEnded) return false;
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -119,7 +177,7 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
     const outcome = options.filter(o => o.optionId === selected).length === 1 ? { outcome: 'selected', optionId: selected } : { outcome: 'cancelled' };
     send({ id, result: { outcome } });
   }
-  readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+  readBoundedLines(child.stdout, lineLimit, line => {
     let msg;
     try { msg = JSON.parse(line); } catch { discarded++; return; }
     if (!msg || msg.jsonrpc !== '2.0') return;
@@ -140,6 +198,11 @@ function open({ command, args = [], cwd, env, spawn = cp.spawn, kill = platform.
         try { sessionUpdate(params.update); } catch { /* 忽略会话级更新回调异常 */ }
       }
     }
+  }, () => {
+    discarded++;
+    const msg = 'ACP 输出单行超过长度上限，已丢弃';
+    appendStderr(msg + '\n');
+    try { onError?.(Error(msg)); } catch { /* 错误回调异常不影响主循环 */ }
   });
   function cancel(sessionId) {
     const turn = turns.get(sessionId);
@@ -264,4 +327,4 @@ async function connect(openOpts, {
   throw lastError;
 }
 
-module.exports = { open, connect, configuredAgents };
+module.exports = { open, connect, configuredAgents, DEFAULT_LINE_LIMIT };

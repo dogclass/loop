@@ -773,3 +773,29 @@ test('关闭事件时间和 Issue closed_at 差 1 秒仍算同一次关闭；差
     f.intercept = undefined;
   }
 });
+
+test('L3-05：attach 与 open 一样核对信号受众，拒绝 person 信号单关联公开仓库 Issue，tech 单照常关联', async t => {
+  const f = fixture(t);
+  f.issue(10);
+  f.issue(11);
+  // 正例：用户相关信号（audience: 'person'）attach 被拒，且不发 GitHub 请求
+  await f.board.signal({
+    id: 'p1', at: f.now, source: 'appeal', kind: 'appeal', severity: 'warn', fingerprint: 'attach-p1',
+    title: '用户反馈', summary: '私有内容', metrics: {}, refs: [], labels: [], needsRaw: false, audience: 'person',
+  });
+  await f.ok(f.action('BD-1', 'update', { cwd: f.cwd }));
+  const callsBefore = f.calls.length;
+  const [code, err] = await f.link('BD-1', 'attach', 10);
+  assert.equal(code, 400);
+  assert.match(err.error, /用户相关信号/);
+  assert.equal(f.calls.length, callsBefore, '受众不通过时不应请求 GitHub');
+
+  // 反例：tech 信号单 attach 照常成功
+  await f.board.signal({
+    id: 't1', at: f.now, source: 'risk', kind: 'risk', severity: 'warn', fingerprint: 'attach-t1',
+    title: '技术告警', summary: '公开可讨论', metrics: {}, refs: [], labels: [], needsRaw: false, audience: 'tech',
+  });
+  await f.ok(f.action('BD-2', 'update', { cwd: f.cwd }));
+  const attached = await f.ok(f.link('BD-2', 'attach', 11));
+  assert.equal(attached.issue.number, 11);
+});

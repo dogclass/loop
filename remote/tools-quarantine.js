@@ -120,32 +120,46 @@ async function disable(home, ticket, {
   const j = journal(home),
     scan = tools().scan(home);
   let count = 0;
+  const errors = [];
   for (const r of j.rows.filter(matches)) {
     const it = scan.items.find(x => x.key === r.key && x.origin === 'vpsc' && installedPin(x) === r.pin && x.source.tool === r.tool && x.source.slot === r.slot && !x.source.readonly && sameProject(x.source.project, r.project, hostPlatform) &&(x.kind === 'skill' ? x.dirName : x.name) === r.name);
     if (!it || inactive(home, r)) continue;
     if (r.kind === 'skill' && (r.repo !== it.repo || r.subdir !== (it.subdir || ''))) continue;
+    if (typeof r.contentHash !== 'string' || !r.contentHash) continue;
     const raw = r.kind === 'skill' ? it.hash : tools().readRawServerEntry(home, r.tool, r.slot, r.name, r.project, hostPlatform);
-    if (digest(raw) !== r.contentHash || r.kind === 'mcp' && tools().canonicalMcpIdentity(raw).pin !== ticket.pin) continue;
-    r.backup = r.kind === 'skill' ? path.join(platform.confDir(home), 'tools-operations', 'skill-' + crypto.randomUUID()) : raw;
-    r.advisory = ticket.advisory;
-    r.pendingAt = Date.now();
-    j.save();
-    if (r.kind === 'skill') fs.renameSync(path.dirname(it.source.file), r.backup);else tools().writeTool(r.tool, {
-      home,
-      action: 'remove',
-      name: r.name,
-      accounts: [r.slot],
-      project: r.project,
-      hostPlatform
-    });
-    r.disabledAt = r.pendingAt;
-    delete r.pendingAt;
-    j.save();
-    count++;
+    if (digest(raw) !== r.contentHash || r.kind === 'mcp' && !tools().samePinnedVersion(tools().canonicalMcpIdentity(raw).pin, ticket.pin)) continue;
+    const backup = r.kind === 'skill' ? path.join(platform.confDir(home), 'tools-operations', 'skill-' + crypto.randomUUID()) : raw;
+    const prev = { backup: r.backup, advisory: r.advisory, pendingAt: r.pendingAt, disabledAt: r.disabledAt };
+    try {
+      r.backup = backup;
+      r.advisory = ticket.advisory;
+      r.pendingAt = Date.now();
+      j.save();
+      if (r.kind === 'skill') fs.renameSync(path.dirname(it.source.file), r.backup);else tools().writeTool(r.tool, {
+        home,
+        action: 'remove',
+        name: r.name,
+        accounts: [r.slot],
+        project: r.project,
+        hostPlatform
+      });
+      r.disabledAt = r.pendingAt;
+      delete r.pendingAt;
+      j.save();
+      count++;
+    } catch (err) {
+      if (r.kind === 'skill' && fs.existsSync(backup) && !fs.existsSync(path.dirname(it.source.file))) {
+        try { fs.renameSync(backup, path.dirname(it.source.file)); } catch { /* 无法回滚时保留记录 */ }
+      }
+      if (prev.backup === undefined) delete r.backup; else r.backup = prev.backup;
+      if (prev.advisory === undefined) delete r.advisory; else r.advisory = prev.advisory;
+      if (prev.pendingAt === undefined) delete r.pendingAt; else r.pendingAt = prev.pendingAt;
+      if (prev.disabledAt === undefined) delete r.disabledAt; else r.disabledAt = prev.disabledAt;
+      try { j.save(); } catch { /* 尽最大努力保持日志一致 */ }
+      errors.push({ tool: r.tool, slot: r.slot, error: err.message || '停用失败' });
+    }
   }
-  return {
-    count
-  };
+  return errors.length ? { count, errors } : { count };
 }
 // 两次原子落盘之间若节点退出，按备份和实际目标判断摘除是否完成。
 function inactive(home, r) {
@@ -181,13 +195,18 @@ function restore(home, {
     };
   const records = j.rows.filter(r => r.key === key && (!tool || tool === r.tool) && inactive(home, r));
   for (const r of records) {
+    let movedDest = '';
+    const savedState = { backup: r.backup, disabledAt: r.disabledAt, pendingAt: r.pendingAt, restored: r.restored, restoredAt: r.restoredAt };
     try {
+      if (typeof r.contentHash !== 'string' || !r.contentHash) throw failure('停用记录缺少内容摘要');
       if (r.kind === 'skill') {
         const dest = tools().safeSkillDir(tools().skillsDirPath(home, r.tool, r.slot), r.name);
         if (fs.existsSync(dest)) throw failure('目标已有同名 Skill');
         if (!fs.lstatSync(r.backup).isDirectory() || digest(tools().hashDirectory(r.backup)) !== r.contentHash)
           throw failure('Skill 停用备份已变化');
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.renameSync(r.backup, dest);
+        movedDest = dest;
       } else {
         if (digest(r.backup) !== r.contentHash) throw failure('停用备份已变化');
         tools().restoreRaw(home, r, hostPlatform);
@@ -200,6 +219,14 @@ function restore(home, {
       j.save();
       result.applied.push({ tool: r.tool, kind: r.kind, name: r.name, slots: [r.slot] });
     } catch (err) {
+      if (movedDest && savedState.backup && fs.existsSync(movedDest) && !fs.existsSync(savedState.backup)) {
+        try { fs.renameSync(movedDest, savedState.backup); } catch { /* 回滚失败时留待手动核对 */ }
+      }
+      if (savedState.backup === undefined) delete r.backup; else r.backup = savedState.backup;
+      if (savedState.disabledAt === undefined) delete r.disabledAt; else r.disabledAt = savedState.disabledAt;
+      if (savedState.pendingAt === undefined) delete r.pendingAt; else r.pendingAt = savedState.pendingAt;
+      if (savedState.restored === undefined) delete r.restored; else r.restored = savedState.restored;
+      if (savedState.restoredAt === undefined) delete r.restoredAt; else r.restoredAt = savedState.restoredAt;
       result.ok = false;
       result.errors.push({ tool: r.tool, slot: r.slot, code: err.status || 409,
         error: err.status ? err.message : '无法恢复停用备份' });

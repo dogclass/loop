@@ -81,3 +81,15 @@ test('工作流工具的参数定义没有空字符串枚举值（反重力 / Ge
   const create = TOOLS.find(t => t.name === 'board_create');
   assert.ok(create.inputSchema.properties.level.enum.includes('auto'));
 });
+
+test('L2-02：acp-policy 自动批准过滤 .env 与密钥等私密文件，仓库内普通文件照常放行', t => {
+  const { root, policy } = paths(t);
+  for (const secret of ['.env', '.env.local', 'sub/.env.production', 'keys/id_rsa', 'cert.pem', 'tls/server.key']) {
+    const d = decide({ kind: 'read', locations: [{ path: path.join(root, secret) }] }, policy);
+    assert.equal(d.allow, false, secret + ' 不应自动批准');
+    assert.equal(d.rule, 2, secret);
+  }
+  const ok = decide({ kind: 'read', locations: [{ path: path.join(root, 'src/index.js') }] }, policy);
+  assert.equal(ok.allow, true);
+  assert.equal(ok.rule, 1);
+});

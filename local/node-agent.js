@@ -9,7 +9,7 @@ const platform = require('../remote/platform/index.js');
 const { readSecret } = require('./caller-auth.js');
 const { windowSigner } = require('./window-sign.js');
 const { writeJson, readJson } = require('../remote/jsonfile.js');
-const { accept } = require('./node-approval.js');
+const { accept, acceptAction } = require('./node-approval.js');
 const { runJob: executeJob, withJobPower, sweepIdle, diskSpace, sweep, missingLock } = require('./node-work.js');
 const { probe, probeModels, probeFreeModel } = require('./node-executor.js');
 const { sanitizeModelCaps, isFreeModel } = require('../remote/flow-model.js');
@@ -195,8 +195,10 @@ async function fileCheck(dir, cfg, check, active, sensitive) {
   }
 }
 // 就地微调（2e ③ I4）：只改本机合并记录里这单的文件，已整单 / 按文件撤销的不改；写成功后在记录里记下这个文件，之后预览读现状
-async function fileEdit(dir, cfg, check, sensitive) {
+async function fileEdit(dir, cfg, check, sensitive, { publicKey, now = Date.now, unattended = false } = {}) {
   try {
+    if (!unattended) acceptAction(dir, publicKey, { action: 'file-edit', id: check.job, path: check.path,
+      sha256: check.sha, text: check.text }, check.windowProof, now());
     const project = cfg.projects.find(p => p.id === check.project && p.path === check.projectPath);
     if (cfg.enabled === false || !project) throw flowFile.fault(403, '本机拒绝：项目未登记或登记已变更');
     // 和合并 / 撤销同一个按项目排队：不会和撤销同时动这个文件
@@ -220,13 +222,18 @@ async function fileEdit(dir, cfg, check, sensitive) {
   }
 }
 const TOOLS_APPROVAL_MSG = '这台机器要本机批准，请到它自己的窗口里操作';
-function verifyToolsWindowProof(dir, publicKey, checkKind, payload, now = Date.now()) {
+function verifyToolsWindowProof(dir, publicKey, checkKind, payload, now = Date.now(), nodeName) {
   const crypto = require('crypto');
   const { signedBytes } = require('../remote/window-proof.js');
   const p = payload.windowProof;
   const expectedAction = checkKind === 'tools-check' ? 'tools-check' : ('tools-' + String(payload.action || ''));
   if (!publicKey || !p || typeof p !== 'object' || payload.windowAction !== expectedAction ||
-      typeof payload.windowId !== 'string' || !payload.windowId) {
+      typeof payload.windowId !== 'string' || !payload.windowId ||
+      typeof nodeName !== 'string' || !nodeName) {
+    throw flowFile.fault(403, TOOLS_APPROVAL_MSG);
+  }
+  // 目标节点名必须与本节点一致（发给节点 A 的签名不能在节点 B 上重放）
+  if (payload.node !== undefined ? payload.node !== nodeName : payload.windowId !== nodeName) {
     throw flowFile.fault(403, TOOLS_APPROVAL_MSG);
   }
   const fingerprint = crypto.createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
@@ -249,10 +256,21 @@ function verifyToolsWindowProof(dir, publicKey, checkKind, payload, now = Date.n
     overwrite: payload.overwrite,
     spec: payload.spec,
     env: payload.env,
+    skillFiles: payload.skillFiles,
+    accounts: payload.accounts,
+    resolvedMeta: payload.resolvedMeta,
   };
-  if (!crypto.verify(null, signedBytes(reconstructed, p), publicKey, Buffer.from(p.signature, 'hex'))) {
-    throw flowFile.fault(403, TOOLS_APPROVAL_MSG);
-  }
+  const sig = Buffer.from(p.signature, 'hex');
+  try {
+    let ok = crypto.verify(null, signedBytes(reconstructed, p), publicKey, sig);
+    // 兼容控制面在验签后才补写 resolvedMeta 的旧流程；若签名本身覆盖了 resolvedMeta，篡改或删去均无法通过
+    if (!ok && payload.resolvedMeta !== undefined) {
+      const legacy = { ...reconstructed };
+      delete legacy.resolvedMeta;
+      ok = crypto.verify(null, signedBytes(legacy, p), publicKey, sig);
+    }
+    if (!ok) throw Error();
+  } catch { throw flowFile.fault(403, TOOLS_APPROVAL_MSG); }
   const file = path.join(dir, 'tools-nonces.json');
   let used;
   try { used = JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -293,7 +311,7 @@ async function listCheck(dir, cfg, check, sensitive, cache, owner = require('os'
           throw flowFile.fault(403, TOOLS_APPROVAL_MSG);
         }
         if (opts.requiresApproval) {
-          verifyToolsWindowProof(dir, opts.publicKey, check.kind, payload, nowFn());
+          verifyToolsWindowProof(dir, opts.publicKey, check.kind, payload, nowFn(), cfg.name);
         }
       }
       const projects = cfg.projects.map(p => {
@@ -473,6 +491,11 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
   const codeSessions = createNodeCodeSessions({
     dir, owner, hostPlatform, post, abortSignal: abort.signal,
     getConfig: () => cfg, sensitive, log,
+    executionMode() {
+      if (boxBroken() || !cfg.enabled) throw Error('本机拒绝：节点已停用或沙箱检测没通过');
+      return unattended() ? 'bwrap' : 'window';
+    },
+    publicKey,
     onNeedFlush: () => { if (!closing) void codeSessions.flush().catch(() => { /* 下次定时器补发 */ }); },
     codeBins, codeCliCaps, codeSpawn, codeExecFileSync, codeKillTree,
     codeAcpRetryDelay, codeAcpTimeout, codeAcpMaxTimeout, gitBin: codeGitBin, now,
@@ -1016,7 +1039,7 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
       await post('file-check', { id: check.id, ...result }, abort.signal);
     }
     for (const check of reply.fileEdits || []) {
-      const result = await fileEdit(dir, cfg, check, sensitive);
+      const result = await fileEdit(dir, cfg, check, sensitive, { publicKey, now, unattended: unattended() });
       await post('file-edit', { id: check.id, ...result }, abort.signal);
     }
     for (const check of reply.viewChecks || []) {

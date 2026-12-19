@@ -156,7 +156,49 @@ function cleanAgyUpdater(parent, command, dir, marker) {
     } catch { /* 已退出或属于其他用户。 */ }
   }
 }
-module.exports = { cleanAgyUpdater, resourceLimits, limitCommand, limitFailure,
+// 仅解析本机监听表。分开查询地址族，避免把 * 误归为某一族或忽略其中一次查询失败。
+async function socketListeners(run) {
+  const listen = [], errors = [];
+  const results = await Promise.all([4, 6].map(v => run('ss', ['-' + v, '-lntupH'], { timeout: 5000 })));
+  for (const [i, r] of results.entries()) {
+    const family = i ? 'IPv6' : 'IPv4';
+    let incomplete = r.code !== 0 || Boolean(r.stderr?.trim());
+    for (const line of (r.stdout || '').split('\n').filter(Boolean)) {
+      const [net, , , , addr] = line.trim().split(/\s+/);
+      const m = /^(.+):(\d+)$/.exec(addr || '');
+      if (!['tcp', 'udp'].includes(net) || !m) { incomplete = true; continue; }
+      const host = m[1].replace(/%[^\]]+/, '').replace(/^\[|\]$/g, '');
+      const loopback = /^(?:127\.|::ffff:127\.|::1$)/i.test(host);
+      const proc = (line.match(/users:\(\("([^"]+)"/) || [])[1] || '';
+      listen.push({ family, protocol: net.toUpperCase(), port: Number(m[2]), addr, proc, loopback });
+    }
+    if (incomplete) errors.push(family);
+  }
+  // 发起自检的 agent 本身就有监听。两张表全空，不能据此判定所有端口均未监听。
+  if (!listen.length && !errors.length) errors.push('IPv4', 'IPv6');
+  return { listen, listenProblem: errors.length ? errors.join('、') + ' 监听状态未知或结果不完整，请核对权限' : '' };
+}
+async function networkStatus(run) {
+  // 与原体检一样只读状态，sudo 不允许交互输入。云侧规则无法从本机推断。
+  const read = (...args) => run('sudo', ['-n', ...args], { timeout: 5000, env: { ...process.env, LC_ALL: 'C' } });
+  return Promise.all([socketListeners(run), read('ufw', 'status'),
+    read('fail2ban-client', 'status', 'sshd'), read('fail2ban-client', 'status', 'recidive')]);
+}
+// VPS 的 Ubuntu 只读检查。统一输出格式，定时器时间按 UTC 解析。
+async function upgradeUnits(run) {
+  const opts = { timeout: 5000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } };
+  const show = async (unit, fields) => {
+    const r = await run('systemctl', ['show', unit, '--property=LoadState,ActiveState,' + fields], opts);
+    if (r.code !== 0) return {};
+    return Object.fromEntries(r.stdout.trim().split('\n').map(line => line.split('=', 2)));
+  };
+  return Promise.all([
+    run('systemctl', ['is-enabled', 'unattended-upgrades.service'], opts),
+    show('apt-daily-upgrade.timer', 'UnitFileState,LastTriggerUSec'),
+    show('apt-daily-upgrade.service', 'Result,ExecMainStatus'),
+  ]);
+}
+module.exports = { socketListeners, networkStatus, upgradeUnits, cleanAgyUpdater, resourceLimits, limitCommand, limitFailure,
   windows: false,
   // 给每单沙箱写临时 passwd / group 用的本进程 uid、gid
   ownerIds: () => ({ uid: process.getuid(), gid: process.getgid() }),

@@ -10,6 +10,7 @@ const { open, connect } = require('../acp-client.js');
 const flowChat = require('../flow-chat.js');
 const { ID: AGY_ID } = require('../flow-chat-agy.js');
 const createCodeSession = require('../code-session.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function rmDir(dir) {
@@ -201,7 +202,7 @@ test('A6.1：等批准期间沉默超过无响应超时仍不判超时；批准�
     onUpdate(u) { if (u?.content?.text) chunks.push(u.content.text); },
     async onPermission(_call, options) {
       // 沉默等待 400ms，远超 150ms 无响应超时
-      await sleep(400);
+      await sleep(400); // guard:ok 测 acp-client 真实 idleTimeout(150ms) 在等批准期间暂停不触发，无假时钟注入点
       return options.find((o) => o.kind === 'allow_once').optionId;
     },
   });
@@ -219,7 +220,7 @@ test('A6.1：批准后恢复无响应计时；批准后继续沉默按无响应�
   await assert.rejects(
     client.prompt(sessionId, '批准后沉默', {
       async onPermission(_call, options) {
-        await sleep(320);
+        await sleep(320); // guard:ok 测 acp-client 真实 idleTimeout(150ms) 在等批准期间暂停、批准后恢复计时，无假时钟注入点
         approvedAt = Date.now();
         return options.find((o) => o.kind === 'allow_once').optionId;
       },
@@ -365,13 +366,10 @@ test('A6.1：flow-chat-agy 和 code-session 反重力路径都受益于连接重
   });
   const [st1, c1] = await chat.handle('/flow/chat', 'POST', null, async () => ({ action: 'send', master: AGY_ID, cwd: proj, slot: 'one', text: '重试测试' }));
   assert.equal(st1, 200, c1.error);
-  const end = Date.now() + 8000;
-  let finalChat;
-  while (Date.now() < end) {
+  const finalChat = await waitFor(async () => {
     const [, d] = await chat.handle('/flow/chat', 'GET', new URLSearchParams({ id: c1.id }));
-    if (!d.running) { finalChat = d; break; }
-    await sleep(25);
-  }
+    return !d.running ? d : null;
+  }, { timeout: 8000, step: 25, message: '等待 flow-chat-agy 对话结束超时' });
   assert.ok(finalChat && finalChat.msgs.some((m) => m.role === 'assistant' && /正常完成/.test(m.text)));
   assert.equal(fxChat.readState().spawns, 2);
 
@@ -389,13 +387,10 @@ test('A6.1：flow-chat-agy 和 code-session 反重力路径都受益于连接重
     action: 'send', executor: 'agy', cwd: proj, text: 'Code 重试测试',
   }), 'console');
   assert.equal(cs, 200, created.error);
-  const end2 = Date.now() + 8000;
-  let finalCode;
-  while (Date.now() < end2) {
+  const finalCode = await waitFor(async () => {
     const [, d] = await code.handle('/flow/code/session', 'GET', new URLSearchParams({ id: created.id }), null, 'console');
-    if (!d.running) { finalCode = d; break; }
-    await sleep(25);
-  }
+    return !d.running ? d : null;
+  }, { timeout: 8000, step: 25, message: '等待 code-session 反重力对话结束超时' });
   assert.ok(finalCode && finalCode.msgs.some((m) => m.role === 'assistant' && /正常完成/.test(m.text)));
   assert.equal(fxCode.readState().spawns, 2);
 });

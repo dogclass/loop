@@ -17,6 +17,7 @@ const nodeProto = require('../node-proto.js');
 const nodeAgent = require('../../local/node-agent.js');
 const nodeConfig = require('../../local/node-config.js');
 const { gitRepo } = require('./helpers/git-fixture.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 function temp(t) {
   // Windows 临时目录在 AppData 下会被节点当受保护目录拒绝，放主目录下
@@ -590,14 +591,10 @@ test('§4 compact：轮数不足/在跑/终端开着 409；Claude 主控压缩�
   f.setChatInspect(chatMod.inspect);
   t.after(() => f._t.saveNow());
 
-  const waitIdle = async (cid) => {
-    for (let i = 0; i < 200; i++) {
-      const info = chatMod.inspect(cid);
-      if (info && !info.running) return info;
-      await new Promise(r => setTimeout(r, 10));
-    }
-    assert.fail('等待 Claude 对话轮次结束超时');
-  };
+  const waitIdle = (cid) => waitFor(() => {
+    const info = chatMod.inspect(cid);
+    return info && !info.running ? info : null;
+  }, { timeout: 5000, step: 10, message: '等待 Claude 对话轮次结束超时' });
 
   // 发送 2 轮（< 4 轮）→ compact 回 409「对话还短，不用压缩」
   const [s1, c1] = await chatMod.handle('/flow/chat', 'POST', null, async () => ({ action: 'send', cwd: repo, text: '第一轮：准备方案' }));
@@ -631,7 +628,8 @@ test('§4 compact：轮数不足/在跑/终端开着 409；Claude 主控压缩�
   assert.equal(openCode, 409);
   assert.match(openBody.error, /终端/);
   fakeTermChild.emit('exit', 0);
-  await new Promise(r => setTimeout(r, 20));
+  await waitFor(async () => !(await chatMod.handle('/flow/chat', 'GET', new URLSearchParams({ id: c1.id })))[1].terminalOpen,
+    { timeout: 5000, step: 10, message: '等待终端退出导入完成超时' });
 
   const [, beforeDetail] = await chatMod.handle('/flow/chat', 'GET', new URLSearchParams({ id: c1.id }));
   const beforeMsgCount = beforeDetail.msgs.length;
@@ -728,16 +726,16 @@ test('§4 compact（反重力主控）：压缩清空 sid、保留历史、下�
     compactChat: chatMod.compact,
   });
   f.setChatInspect(chatMod.inspect);
-  t.after(async () => { await new Promise(r => setTimeout(r, 250)); f._t.saveNow(); });
+  t.after(async () => {
+    await waitFor(() => runs.every(r => r.child.exitCode !== null || r.child.signalCode !== null),
+      { timeout: 5000, step: 10, message: '等待反重力子进程退出超时' });
+    f._t.saveNow();
+  });
 
-  const waitDone = async (id) => {
-    for (let i = 0; i < 400; i++) {
-      const [, c] = await chatMod.handle('/flow/chat', 'GET', new URLSearchParams({ id }));
-      if (!c.running) return c;
-      await new Promise(r => setTimeout(r, 20));
-    }
-    assert.fail('等待反重力主控轮次超时');
-  };
+  const waitDone = (id) => waitFor(async () => {
+    const [, c] = await chatMod.handle('/flow/chat', 'GET', new URLSearchParams({ id }));
+    return !c.running ? c : null;
+  }, { timeout: 8000, step: 20, message: '等待反重力主控轮次超时' });
   const readTrace = (i) => fs.readFileSync(runs[i].file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
 
   const [, started] = await chatMod.handle('/flow/chat', 'POST', null, async () => ({

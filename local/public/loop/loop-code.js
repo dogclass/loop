@@ -2718,7 +2718,7 @@
     try { dir = (await nodeApi({ action: 'pick-dir' })).path || ''; }
     catch (e) {
       if (!here()) return '';
-      const v = await ask('选一个文件夹', { text: esc(friendlyErr(e)) + '<br>' + esc(UX.folderHelp), fields: [{ name: 'path', label: '文件夹路径', required: true }], ok: '用这个' });
+      const v = await ask('选一个文件夹', { text: friendlyErr(e) + '\n' + UX.folderHelp, fields: [{ name: 'path', label: '文件夹路径', required: true }], ok: '用这个' });
       dir = UX.folderPath(v?.path);
     }
     const got = here() && dir || '';
@@ -3105,7 +3105,7 @@
     const how = t.fork === 'exact' ? '会尽量接上原对话，接不上就带上前面的对话记录。' : '新会话的第一句会带上前面的对话记录。';
     const files = t.forkCopy ? '在这一轮结束时的独立副本里改，原文件夹不动。做完点「带回原目录」。'
       : '这一轮没有确认可用的独立副本。请按共用原文件夹处理，改动可能直接写入原文件夹。';
-    if (!(await ask('从第 ' + t.n + ' 轮分叉？', { text: '开一个新会话，保留第 1～' + t.n + ' 轮。<br>' + how + '<br>' + files, ok: '分叉' })) || !valid()) return;
+    if (!(await ask('从第 ' + t.n + ' 轮分叉？', { text: '开一个新会话，保留第 1～' + t.n + ' 轮。\n' + how + '\n' + files, ok: '分叉' })) || !valid()) return;
     try {
       const r = await api('session', { id: s.id, action: 'fork', turn: t.n, expectUpd: s.upd });
       loadList(true);
@@ -3127,14 +3127,14 @@
     if (typeof dry?.ok !== 'boolean' || !Array.isArray(dry.files) || !dry.files.length || dry.files.some(f => !f?.path)) {
       return toast('没读到完整的改动清单，未写入原文件夹，请刷新后重试。', 'err');
     }
-    const where = esc(s.forkOf.origin || '原目录');
-    if (!dry.ok) return ask('带不回去', { text: `原目录里这些文件和副本改的地方冲突了，一个都没写：${fileList((dry.conflicts || []).map((p) => ({ path: p })))}在原目录处理掉冲突（或在这边改成一致）再试。`, ok: '知道了', cancel: '' });
-    if (!(await ask('带回原目录？', { text: `把这些改动写到 <span class="mono">${where}</span>${fileList(dry.files)}`, ok: '带回' })) || !valid()) return;
+    const where = s.forkOf.origin || '原目录';
+    if (!dry.ok) return ask('带不回去', { html: `原目录里这些文件和副本改的地方冲突了，一个都没写：${fileList((dry.conflicts || []).map((p) => ({ path: p })))}在原目录处理掉冲突（或在这边改成一致）再试。`, ok: '知道了', cancel: '' });
+    if (!(await ask('带回原目录？', { html: `把这些改动写到 <span class="mono">${esc(where)}</span>${fileList(dry.files)}`, ok: '带回' })) || !valid()) return;
     try {
       const r = await api('session', body);
       if (r?.ok && r.empty) toast('副本里没有要带回的改动', 'ok');
       else if (r?.ok && Array.isArray(r.files) && r.files.length) toast('已带回 ' + r.files.length + ' 个文件', 'ok');
-      else if (r?.conflict && valid(false)) ask('带不回去', { text: `原文件夹刚有改动，这些文件冲突，一个都没写。${fileList((r.conflicts || []).map((p) => ({ path: p })))}`, ok: '知道了', cancel: '' });
+      else if (r?.conflict && valid(false)) ask('带不回去', { html: `原文件夹刚有改动，这些文件冲突，一个都没写。${fileList((r.conflicts || []).map((p) => ({ path: p })))}`, ok: '知道了', cancel: '' });
       else toast('没能确认带回结果，请先核对原文件夹。', 'warn');
     } catch (e) { fail(e); }
     if (onCode() && CM.id === s.id) loadSess();
@@ -3304,7 +3304,7 @@
       : '这之后没有改文件。';
     const text = `会从会话里去掉这条及之后的 ${removedMsgs} 条消息（${removedTurns} 轮）。<br>${files}${C.length ? conflictBlock(C, phone) : ''}`;
     const OW = overwritable(C);
-    const askOpts = OW.length && !phone ? { text, fields: [OVERWRITE_FIELD], ok: '回到这里' } : { text, ok: '回到这里' };
+    const askOpts = OW.length && !phone ? { html: text, fields: [OVERWRITE_FIELD], ok: '回到这里' } : { html: text, ok: '回到这里' };
     const v = await ask('回到这里？', askOpts);
     if (!v || !check()) return;
     const ow = OW.length && !phone && v.overwrite ? conflictPaths(OW) : [];
@@ -3341,18 +3341,18 @@
       const fields = [{ name: 'rf', type: 'checkbox', label: '文件也恢复原样（回到这条消息发出时存的底）', value: true }];
       if (OW.length && !phone) fields.push(OVERWRITE_FIELD);
       const dlgText = `这条之后改过这些文件：${fileList(F)}${C.length ? conflictBlock(C, phone) : ''}`;
-      const v = await ask('文件也退回到这条之前吗？', { text: dlgText, fields, ok: '保存并重新开始' });
+      const v = await ask('文件也退回到这条之前吗？', { html: dlgText, fields, ok: '保存并重新开始' });
       if (!v) return;
       revertFiles = Boolean(v.rf);
       if (revertFiles && OW.length && !phone && v.overwrite) ow = conflictPaths(OW);
     } else if (C.length && pv.canRevert) {
       const dlgText = `这条之后的 ${removedMsgs} 条消息会从会话里去掉，改后的内容当最新消息发出。<br>文件都不会动，只退对话记录。${conflictBlock(C, phone)}`;
-      const askOpts = OW.length && !phone ? { text: dlgText, fields: [OVERWRITE_FIELD], ok: '保存并重新开始' } : { text: dlgText, ok: '保存并重新开始' };
+      const askOpts = OW.length && !phone ? { html: dlgText, fields: [OVERWRITE_FIELD], ok: '保存并重新开始' } : { html: dlgText, ok: '保存并重新开始' };
       const v = await ask('从这里重新开始？', askOpts);
       if (!v) return;
       if (OW.length && !phone && v.overwrite) ow = conflictPaths(OW);
       revertFiles = ow.length > 0;
-    } else if (!(await ask('从这里重新开始？', { text: `这条之后的 ${removedMsgs} 条消息会从会话里去掉，改后的内容当最新消息发出。${!pv.canRevert ? '<br>只重开对话，文件会保持现在的样子。' : ''}`, ok: '保存并重新开始' }))) return;
+    } else if (!(await ask('从这里重新开始？', { text: `这条之后的 ${removedMsgs} 条消息会从会话里去掉，改后的内容当最新消息发出。${!pv.canRevert ? '\n只重开对话，文件会保持现在的样子。' : ''}`, ok: '保存并重新开始' }))) return;
     if (!check()) return;
     const extra = ow.length ? { overwrite: ow } : null;
     try {
@@ -3400,7 +3400,7 @@
     dismissUndoToast(toastEl);
     const totalUndo = undoCount(s.undo);
     const what = totalUndo ? `上次撤回前存底的 ${totalUndo} 个文件` : '上次撤回前存底的文件';
-    if (!(await ask('找回上次撤回前的文件？', { text: `会把${what}恢复成撤回前的样子；之后又被别处改过的文件会留着不动。<br>只找回文件，不恢复对话记录。`, ok: '找回文件' }))) return;
+    if (!(await ask('找回上次撤回前的文件？', { text: `会把${what}恢复成撤回前的样子；之后又被别处改过的文件会留着不动。\n只找回文件，不恢复对话记录。`, ok: '找回文件' }))) return;
     const cur = S0();
     if (cur?.id === s.id && isStale(cur)) return toast('这份存底已经被后一次撤回覆盖', 'warn');
     if (cur?.id === s.id && cur.running) return toast('先停止或等这一轮做完再找回', 'warn');
@@ -3439,13 +3439,27 @@
     if (!onCode() || CM.id !== s.id) return;
     CM.view.key = ''; CM.view.data = null; CM.files.key = ''; paintPanels(); loadSess();
   }
+  // 审计 L2-05：撤销不拦终端，后端见 checkTerminal 只回「终端还在跑」不动文件；这里问一声：先停掉再撤销 / 照样撤销 / 取消。返回 null 表示取消。
+  async function revertAskTerminal(send) {
+    const r = await send({ checkTerminal: true });
+    if (!r?.terminalBusy) return r;
+    const where = r.where === 'node' ? `终端开在节点 ${r.node || ''} 上，这里停不了；要停请到节点上关掉终端窗口、点「聊完了，补回来」。` : '';
+    const options = [...(r.canStop ? [['stop', '先停掉再撤销', '关掉终端窗口，那边聊的会补进来，然后撤销']] : []), ['go', '照样撤销', '终端接着跑，之后它还可能改回这些文件']];
+    const v = await ask('终端还有命令在跑', {
+      text: `撤销后它可能又改文件，要先停掉吗？${where ? '\n' + where : ''}`,
+      fields: [{ type: 'radio', name: 'how', label: '怎么办', options, value: options[0][0], required: true }], ok: '继续', cancel: '取消',
+    });
+    if (!v?.how) return null;
+    return send(v.how === 'stop' ? { stopTerminal: true } : {});
+  }
   async function revertFile(p, turn, b) {
     const s = S0(); if (!s) return;
     const check = restoreCheck(s, b, turn, p); if (!check()) return;
-    if (!(await ask('撤销这个文件？', { text: `<span class="mono">${esc(p)}</span><br>${turn ? `退回到第 ${esc(turn)} 轮开始前的样子。` : '退回到这个会话开始前的样子。'}`, ok: '撤销' }))) return;
+    if (!(await ask('撤销这个文件？', { html: `<span class="mono">${esc(p)}</span><br>${turn ? `退回到第 ${esc(turn)} 轮开始前的样子。` : '退回到这个会话开始前的样子。'}`, ok: '撤销' }))) return;
     if (!check()) return;
     try {
-      const r = await api('revert', { action: 'revert-file', id: s.id, expectUpd: s.upd, path: p, ...(turn && { turn: Number(turn) }) });
+      const r = await revertAskTerminal((more) => api('revert', { action: 'revert-file', id: s.id, expectUpd: s.upd, path: p, ...(turn && { turn: Number(turn) }), ...more }));
+      if (!r) return;
       toast(r.action === 'unchanged' ? '这个文件已经是原样了' : r.paired ? `已撤销（改名的两头一起退回：${r.paired.join(' → ')}）` : '已撤销', 'ok');
     } catch (e) { fail(e); }
     refreshChanges(s);
@@ -3453,9 +3467,13 @@
   async function revertTurn(turn, b) {
     const s = S0(), t = s?.turns.find((x) => String(x.n) === String(turn)); if (!t) return;
     const check = restoreCheck(s, b, turn); if (!check()) return;
-    if (!(await ask(`撤销第 ${turn} 轮？`, { text: `这一轮改的文件都退回到这一轮开始前：${fileList(t.changedFiles || [])}别处也改过的文件会尽量只撤这一轮的改动；分不开的会提示冲突，这时一个都不动。`, ok: '撤销这一轮' }))) return;
+    if (!(await ask(`撤销第 ${turn} 轮？`, { html: `这一轮改的文件都退回到这一轮开始前：${fileList(t.changedFiles || [])}别处也改过的文件会尽量只撤这一轮的改动；分不开的会提示冲突，这时一个都不动。`, ok: '撤销这一轮' }))) return;
     if (!check()) return;
-    try { const r = await api('revert', { action: 'revert-turn', id: s.id, expectUpd: s.upd, turn: Number(turn) }); toast(`已撤销第 ${turn} 轮（${(r.files || []).length} 个文件）`, 'ok'); }
+    try {
+      const r = await revertAskTerminal((more) => api('revert', { action: 'revert-turn', id: s.id, expectUpd: s.upd, turn: Number(turn), ...more }));
+      if (!r) return;
+      toast(`已撤销第 ${turn} 轮（${(r.files || []).length} 个文件）`, 'ok');
+    }
     catch (e) {
       const raw = e?.status === 409 ? (Array.isArray(e.data?.conflicts) ? e.data.conflicts : Array.isArray(e.conflicts) ? e.conflicts : null) : null;
       const list = raw ? conflictPaths(raw) : [];
@@ -3536,7 +3554,7 @@
         const version = CM.version, page = LPT.version, upd = b.upd;
         const queue = b.queue?.length ? `和 ${b.queue.length} 条待发消息` : '';
         const files = b.forkOf?.copy ? '独立副本也会删掉，还没带回的改动会丢。请先把需要的改动带回原目录。' : '工作文件夹里的文件不动。';
-        if (!(await ask('删除这个会话？', { text: `「${esc(b.title)}」的对话记录${queue}会删掉。未发送的草稿也无法再打开。<br>${files}`, ok: b.forkOf?.copy ? '删除会话和副本' : '删除会话', cancel: '保留' }))) return;
+        if (!(await ask('删除这个会话？', { text: `「${b.title}」的对话记录${queue}会删掉。未发送的草稿也无法再打开。\n${files}`, ok: b.forkOf?.copy ? '删除会话和副本' : '删除会话', cancel: '保留' }))) return;
         const cur = CM.list?.find(x => x.id === id);
         if (version !== CM.version || page !== LPT.version || !cur || cur.upd !== upd || cur.running || cur.terminalOpen || (S0()?.id === id && S0().upd !== upd)) {
           loadList(true); return toast('会话已变化，请重新核对后再删。', 'warn');

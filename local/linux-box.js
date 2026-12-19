@@ -92,6 +92,7 @@ async function command(job, bin, args, { cwd, verify = false } = {}) {
   // 当单家目录在 tmpfs 家目录之上，副本放 /work；只读单的副本只读挂。
   if (!verify) base.push('--bind', job.home, workerHome, ...(job.executor === 'opencode' ? opencodeDeps() : []));
   base.push(job.read && !verify ? '--ro-bind' : '--bind', job.work, WORK);
+  if (!verify && job.codeMounts) base.push(...job.codeMounts);
   // 混合存底（视频文件夹）：原文件夹只读挂在原路径，这一单的输出文件夹可写（挂在它后面盖住只读）；验收不挂
   if (!verify) for (const b of job.binds || []) if (b && path.isAbsolute(b.src) && fs.existsSync(b.src)) base.push(b.ro ? '--ro-bind' : '--bind', b.src, b.src);
   // 只读依赖（node_modules / .venv / venv）按 VPS 同口径只读挂载，并给 node_modules 缓存目录挂临时盘。
@@ -165,6 +166,102 @@ function loginOptions(home, owner = os.homedir()) {
 }
 
 module.exports = { WORK, RUNTIME, supported, probe, prepare, command, innerPath, programMounts, opencodeDeps, readBack, loginOptions };
+
+// Code 是交互式长进程。异步准备好本轮代理和固定的程序前缀后，驱动的同步探测、
+// ACP 和 app-server 也必须经过同一层 bwrap；只允许在程序名之后追加参数。
+async function codeTurn({ state, owner, spec, work, refs, imgDir, bin, resourceLimits, spawn, execFileSync }) {
+  const { executor, slot = 'default' } = spec;
+  const { protocol } = require('../remote/code-driver.js').DRIVERS[executor];
+  const { limitCommand } = require('../remote/platform/linux.js');
+  const child = require('node:child_process');
+  const jobDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vpsc-code-'));
+  const home = path.join(jobDir, 'home');
+  let login, closeProxy;
+  async function close() {
+    try { await closeProxy?.(); }
+    finally {
+      try { await login?.finish(); }
+      finally { await fsp.rm(jobDir, { recursive: true, force: true }); }
+    }
+  }
+  try {
+    await fsp.mkdir(home, { mode: 0o700 });
+    // 每轮只复制所选号的登录文件，不沿用执行者写过的家目录或设置。
+    const profile = require('../remote/executor-caps.js').capsOf(executor).accounts.homeEnv === 'profile-dir'
+      ? require('../remote/node-proto.js').accountHome(owner, executor, slot || 'default') : owner;
+    if (profile !== owner && fs.realpathSync(profile) !== profile) throw Error('反重力账号目录不能是链接');
+    login = require('./win-box/job-home.js').prepare(state, { executor, accountSlot: slot || 'default' },
+      home, loginOptions(home, profile));
+    await login.start();
+    const job = await prepare({ state, executor, jobDir, work, home, read: spec.permMode === 'plan', vars: login.vars, resourceLimits });
+    const mounts = job.codeMounts = [];
+    const git = path.join(work, '.git'), stat = fs.lstatSync(git, { throwIfNoEntry: false });
+    if (stat) {
+      if (!stat.isDirectory() && !stat.isFile()) throw Error('Git 元数据不能是链接');
+      mounts.push('--ro-bind', git, WORK + '/.git');
+    }
+    const refDirs = refs.map((src, i) => {
+      const dest = '/run/vpsc-refs/' + i;
+      mounts.push('--ro-bind', src, dest);
+      return dest;
+    });
+    const imageDir = protocol === 'codex-app-server' && imgDir && '/run/vpsc-images';
+    if (imageDir) mounts.push('--ro-bind', imgDir, imageDir);
+    // 只跨轮保留同一项目、会话、执行者和账号的对话数据，宿主不解析沙箱留下的内容。
+    const history = path.join(state, 'code-box-sessions');
+    const key = require('node:crypto').createHash('sha256').update(JSON.stringify([work, spec.sessionId, executor, slot])).digest('hex');
+    const parts = {
+      'codex-app-server': ['codex/sessions'],
+      'claude-stream': ['claude/projects'],
+      acp: ['.gemini/antigravity-cli/brain', '.gemini/antigravity-cli/conversations'],
+    }[protocol];
+    for (const [i, part] of parts.entries()) {
+      const source = path.join(history, key + '-' + i);
+      for (const p of [history, source]) {
+        try { await fsp.mkdir(p, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+        if (!(await fsp.lstat(p)).isDirectory()) throw Error('Code 历史目录不能是链接');
+      }
+      mounts.push('--bind', source, path.posix.join(workerHome, part));
+    }
+    const [cmd, prefix, cleanup] = await module.exports.command(job, bin.cmd, bin.args, { cwd: work });
+    closeProxy = cleanup;
+    const permSocket = protocol === 'claude-stream' ? path.join(jobDir, 'perm.sock') : '';
+    const permFile = path.join(jobDir, 'perm.json');
+    let permReady = false;
+    function wrap(run) {
+      return (exe, args, opts = {}) => {
+        if (exe !== bin.cmd || bin.args.some((v, i) => args[i] !== v)) throw Error('Code 执行程序不匹配');
+        const flags = prefix.slice();
+        // 探测从临时盘启动，不能在拍轮前快照之前写项目。
+        if (opts.cwd !== WORK) {
+          const mount = flags.findIndex((v, i) => v === work && flags[i + 1] === WORK && ['--bind', '--ro-bind'].includes(flags[i - 1]));
+          if (mount < 1 || !flags.includes('--chdir')) throw Error('Code 沙箱缺少工作区');
+          flags[flags.indexOf('--chdir') + 1] = '/tmp';
+          flags[mount - 1] = '--ro-bind';
+        }
+        const env = opts.env || {};
+        if (permSocket && env.VPSC_CODE_PERM_TOKEN) {
+          // 每轮独享，只把回调地址和临时令牌交给本轮 MCP；不带入命令行及宿主环境。
+          if (!permReady) {
+            if (!require('../remote/jsonfile.js').writeJson(permFile, { callbackUrl: env.VPSC_CODE_PERM_URL,
+              token: env.VPSC_CODE_PERM_TOKEN, sessionId: spec.sessionId, turnN: spec.turnN })) throw Error('无法准备本轮批准桥');
+            permReady = true;
+          }
+          flags.splice(flags.indexOf('--remount-ro'), 0, '--ro-bind', permSocket, '/run/vpsc-code-perm.sock',
+            '--ro-bind', permFile, '/run/vpsc-code-perm.json',
+            '--ro-bind', path.join(__dirname, '..', 'remote', 'code-perm-mcp.js'), '/run/vpsc-code-perm.js');
+        }
+        const [program, argv] = limitCommand(cmd, [...flags, ...args.slice(bin.args.length)], resourceLimits);
+        return run(program, argv, { ...opts, cwd: '/', env: cleanEnv, shell: false });
+      };
+    }
+    return { close, refDirs, imageDir, sensitive: login.sensitive, driverOptions: {
+      HOME: workerHome, permSocket, getBins: () => ({ [executor]: bin }), baseEnv: () => ({}),
+      spawn: wrap(spawn || child.spawn), execFileSync: wrap(execFileSync || child.execFileSync),
+    } };
+  } catch (e) { await close(); throw e; }
+}
+module.exports.codeTurn = codeTurn;
 
 // 用一次性空家目录、只读工作区和公网代理做目录上架检查。HTTP 也走同一沙箱。
 async function catalogCheck(state, spec, signal) {

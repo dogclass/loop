@@ -1,6 +1,6 @@
 'use strict';
 // ---------------------------------------------------------------- 同步页（后端 local/sync-folders.js；引擎 local/sync.js）
-const SY = { sum: null, timer: null, form: null, pick: null, cf: null, cfAt: 0, cfBusy: false, bin: { id: '', side: 'local', q: '', data: null, busy: false } };
+const SY = { sum: null, timer: null, form: null, pick: null, cf: null, cfAt: 0, cfBusy: false, bin: { id: '', side: 'local', q: '', data: null, key: '', request: null } };
 const SY_ENG = {
   up: ['已连上', 'ok'], connecting: ['正在连接', 'warn'], tunnel: ['同步通道没通', 'warn'], fetching: ['正在取同步程序', 'warn'],
   starting: ['正在启动', 'warn'], 'no-remote': ['VPS 没就绪', 'off'], error: ['出错', 'off'], off: ['已关闭', ''], waiting: ['等隧道连上', ''], down: ['程序退出了，稍后自动重启', 'warn'],
@@ -18,7 +18,11 @@ function syncPage() {
 async function loadSync() {
   if (SY.loading) return;
   SY.loading = true;
-  try { SY.sum = await api('/api/sync/summary'); } catch (e) { $('#sy-list').innerHTML = `<p class="muted">读取失败：${esc(friendlyErr(e))}</p>`; return; } finally { SY.loading = false; }
+  try { SY.sum = await api('/api/sync/summary'); } catch (e) {
+    $('#sy-top').textContent = '同步状态未知';
+    $('#sy-list').innerHTML = `<p class="muted">读取失败：${esc(friendlyErr(e))}</p>`;
+    return;
+  } finally { SY.loading = false; }
   renderSyTop(); renderSyList();
   if (SY.form) renderSyFormNote();
   const twoWay = SY.sum.folders.some((f) => f.mode === 'two');
@@ -33,7 +37,11 @@ function renderSyTop() {
   const r = s.remote || {};
   const d = r.disk, minGB = r.minFreeGB || 5;
   const freeGB = d ? d.free / 2 ** 30 : null;
-  const live = s.folders.filter((f) => /同步中|扫描/.test(syFState(f)[0])).length;
+  const states = s.folders.map(syFState);
+  const live = states.filter(([name]) => /同步中|扫描/.test(name)).length;
+  const summary = s.pending?.length ? '有 ' + s.pending.length + ' 项设置尚未完成'
+    : r.error ? 'VPS 状态未知' : !e.connected ? '未连接' : !states.length ? '暂无同步文件夹'
+    : live ? live + ' 个正在同步' : states.every(([, cls]) => cls === 'ok') ? '都已同步' : '请核对下方状态';
   const nCf = (SY.cf || []).filter((c) => !c.partial).length;
   const lim = s.limits, limTxt = lim.send || lim.recv ? `限速 ↑${lim.send ? lim.send + ' KB/s' : '不限'} ↓${lim.recv ? lim.recv + ' KB/s' : '不限'}` : '不限速';
   $('#sy-top').innerHTML = `
@@ -51,18 +59,22 @@ function renderSyTop() {
       <div class="sub">${freeGB != null && freeGB < minGB ? `<b class="sy-bad">低于 ${minGB} GB，VPS 已暂停接收文件</b>` : `低于 ${minGB} GB 时 VPS 自动暂停接收`}</div></div>
     <div class="card stat"><h3>同步文件夹</h3>
       <div class="big">${s.folders.filter((f) => !f.parent).length}<span class="sub">个</span></div>
-      <div class="sub">${live ? live + ' 个正在同步' : '都已同步'}${nCf ? ` · <button class="link danger" data-act="sy-goto-cf">${nCf} 个冲突</button>` : ''}</div></div>`;
-  const ping = $('#sy-ping'); if (ping) ping.hidden = !nCf && !s.folders.some((f) => syFState(f)[1] === 'off');
+      <div class="sub">${summary}${nCf ? ` · <button class="link danger" data-act="sy-goto-cf">${nCf} 个冲突</button>` : ''}</div></div>`;
+  const ping = $('#sy-ping'); if (ping) ping.hidden = !nCf && !s.pending?.length && !s.folders.some(f => f.mismatch || syFState(f)[1] === 'off');
 }
 
 // ---------------------------------------------------------------- 文件夹状态
 function syFState(f) {
   const e = SY.sum.engine, L = f.local.status || {}, R = (f.remote && f.remote.status) || {};
+  if (f.pending) return ['设置尚未完成', 'warn'];
+  if (f.mismatch) return ['两端设置不一致', 'warn'];
+  if (SY.sum.remote?.error) return ['VPS 状态未知', 'warn'];
   if (f.local.paused) return ['已暂停', ''];
   if (!f.remote) return [e.connected ? 'VPS 上没有这个文件夹' : '未连接', e.connected ? 'off' : 'warn'];
   if (f.remote.paused) return ['VPS 那边暂停了', 'warn'];
   if (L.state === 'error' || R.state === 'error' || (L.pullErrors || 0) + (R.pullErrors || 0) > 0 || f.local.err || f.remote.err) return ['出错', 'off'];
   if (!e.connected) return ['未连接', 'warn'];
+  if (!L.state || !R.state) return ['同步状态未知', 'warn'];
   const useL = f.mode !== 'up', useR = f.mode !== 'down'; // 只上传时本机不收、只下载时 VPS 不收
   const need = (useL ? L.needBytes || 0 : 0) + (useR ? R.needBytes || 0 : 0);
   const needN = (useL ? (L.needFiles || 0) + (L.needDeletes || 0) : 0) + (useR ? (R.needFiles || 0) + (R.needDeletes || 0) : 0);
@@ -94,11 +106,14 @@ function syIssues(f) {
   };
   errs('本机', f.local, L);
   if (f.remote) errs('VPS', f.remote, R);
-  if (!f.remote && SY.sum.engine.connected) out.push(`<div class="sy-err">VPS 上没有这个同步文件夹（可能 VPS 重装过）。<button class="link" data-act="sy-fix" data-id="${f.id}">按本机记的设置补上</button></div>`);
-  if (f.mode === 'down' && L.receiveOnlyChangedFiles > 0) out.push(`<div class="sy-warn">本机改了 ${L.receiveOnlyChangedFiles} 个文件（只下载的文件夹，不会传到 VPS）<button class="link" data-act="sy-do" data-a="revert-local" data-id="${f.id}">还原成 VPS 的版本</button></div>`);
-  if (f.mode === 'up' && R.receiveOnlyChangedFiles > 0) out.push(`<div class="sy-warn">VPS 上改了 ${R.receiveOnlyChangedFiles} 个文件（只上传的文件夹，不会传回本机）<button class="link" data-act="sy-do" data-a="revert-remote" data-id="${f.id}">撤销 VPS 上的改动</button></div>`);
-  if (f.mode === 'up' && f.local.type === 'sendonly' && (L.needFiles || 0) > 0) out.push(`<div class="sy-warn">VPS 那边有 ${L.needFiles} 处不一样<button class="link" data-act="sy-do" data-a="override-local" data-id="${f.id}">以本机为准覆盖过去</button></div>`);
-  if (f.mode === 'down' && f.remote && f.remote.type === 'sendonly' && (R.needFiles || 0) > 0) out.push(`<div class="sy-warn">本机那边有 ${R.needFiles} 处不一样<button class="link" data-act="sy-do" data-a="override-remote" data-id="${f.id}">以 VPS 为准覆盖过来</button></div>`);
+  if (!SY.sum.remote?.error && SY.sum.engine.connected && (f.mismatch || !f.remote)) {
+    const why = f.mismatch ? '两端设置不一致。' : 'VPS 上没有这个同步文件夹。';
+    out.push(`<div class="sy-err">${why}${f.managed ? `<button class="link" data-act="sy-fix" data-id="${esc(f.id)}">按保存的设置核对并修复</button>` : ''}</div>`);
+  }
+  if (f.mode === 'down' && L.receiveOnlyChangedFiles > 0) out.push(`<div class="sy-warn">本机改了 ${L.receiveOnlyChangedFiles} 个文件（只下载的文件夹，不会传到 VPS）<button class="link" data-act="sy-do" data-a="revert-local" data-id="${esc(f.id)}">还原成 VPS 的版本</button></div>`);
+  if (f.mode === 'up' && R.receiveOnlyChangedFiles > 0) out.push(`<div class="sy-warn">VPS 上改了 ${R.receiveOnlyChangedFiles} 个文件（只上传的文件夹，不会传回本机）<button class="link" data-act="sy-do" data-a="revert-remote" data-id="${esc(f.id)}">撤销 VPS 上的改动</button></div>`);
+  if (f.mode === 'up' && f.local.type === 'sendonly' && (L.needFiles || 0) > 0) out.push(`<div class="sy-warn">VPS 那边有 ${L.needFiles} 处不一样<button class="link" data-act="sy-do" data-a="override-local" data-id="${esc(f.id)}">以本机为准覆盖过去</button></div>`);
+  if (f.mode === 'down' && f.remote && f.remote.type === 'sendonly' && (R.needFiles || 0) > 0) out.push(`<div class="sy-warn">本机那边有 ${R.needFiles} 处不一样<button class="link" data-act="sy-do" data-a="override-remote" data-id="${esc(f.id)}">以 VPS 为准覆盖过来</button></div>`);
   return out.join('');
 }
 function syModeBadge(m) { const [n, a] = SY_MODE[m] || [m, '']; return `<span class="badge sy-m-${m}" title="${esc((SY_MODE[m] || [])[2] || '')}">${n} ${a}</span>`; }
@@ -107,43 +122,54 @@ function renderSyList() {
   const s = SY.sum, box = $('#sy-list');
   if (!s.engine.on) { box.innerHTML = '<div class="card"><p class="muted">同步已关闭。点上面「打开同步」后再添加文件夹。</p></div>'; return; }
   if (!s.engine.localId) { box.innerHTML = `<div class="card"><p class="muted">同步引擎还没起来（${esc((SY_ENG[s.engine.state] || [s.engine.state])[0])}）…</p></div>`; return; }
-  const tops = s.folders.filter((f) => !f.parent || !s.folders.some((p) => p.id === f.parent));
+  const pending = (s.pending || []).map(p => `<div class="card sy-warn"><b>${esc(p.label)}</b> · ${p.kind === 'remove' ? '停止同步' : '同步设置'}尚未完成。重连后会继续核对。
+    <button class="link" data-act="sy-fix" data-id="${esc(p.id)}" data-op="${esc(p.op)}">重试</button>
+    ${p.settings ? `<button class="link" data-act="sy-edit" data-id="${esc(p.id)}" data-op="${esc(p.op)}">修改方向和规则</button>` : ''}</div>`).join('');
+  const tops = s.folders.filter(f => !f.pending && (!f.parent || !s.folders.some(p => p.id === f.parent)));
   const other = s.otherServer ? `<p class="small muted">另有 ${s.otherServer} 个同步文件夹属于别的服务器，这里不列出；切回那台服务器后接着同步。</p>` : '';
-  if (!tops.length) { box.innerHTML = '<div class="card sy-empty"><p>还没有同步文件夹。点「添加同步文件夹」，选<b>代码项目</b>（源码双向、打包输出只下载）或<b>视频项目</b>（素材只上传、成片只下载）。</p>' + other + '</div>'; return; }
-  box.innerHTML = tops.map((f) => {
+  if (!tops.length && !pending) { box.innerHTML = '<div class="card sy-empty"><p>还没有同步文件夹。点「添加同步文件夹」，选<b>代码项目</b>（源码双向、打包输出只下载）或<b>视频项目</b>（素材只上传、成片只下载）。</p>' + other + '</div>'; return; }
+  box.innerHTML = pending + tops.map((f) => {
     const [st, cls, pct] = syFState(f);
-    const kids = s.folders.filter((k) => k.parent === f.id);
+    const kids = s.folders.filter(k => !k.pending && k.parent === f.id);
     const part = f.include.length ? `只传勾选的 ${f.include.length} 项` : '';
     return `<div class="card sy-f">
       <div class="sy-fh"><b class="sy-name">${esc(f.label)}</b>${syModeBadge(f.mode)}<span class="badge ${cls}">${esc(st)}</span>${part ? `<span class="badge">${esc(part)}</span>` : ''}${f.managed ? '' : '<span class="badge" title="不是在这个页面建的，部分功能不可用">外部建的</span>'}<span class="grow"></span>
-        <button class="btn sm" data-act="sy-do" data-a="scan" data-id="${f.id}" title="两边立刻重新扫一遍">立即扫描</button>
-        <button class="btn sm" data-act="sy-pause" data-id="${f.id}" data-p="${f.local.paused ? '' : '1'}">${f.local.paused ? '继续' : '暂停'}</button>
-        ${f.managed ? `<button class="btn sm" data-act="sy-edit" data-id="${f.id}">设置</button>` : ''}
-        <button class="btn sm" data-act="sy-bin" data-id="${f.id}">回收站</button>
-        <button class="btn sm danger" data-act="sy-del" data-id="${f.id}">停止同步</button></div>
-      <div class="sy-paths"><button class="link" data-act="sy-open" data-id="${f.id}" title="在资源管理器里打开">${esc(f.local.path)}</button><span class="sy-arrow">${f.mode === 'up' ? '→' : f.mode === 'down' ? '←' : '⇄'}</span><code>VPS ${esc(syHome(f.remote ? f.remote.path : ''))}</code></div>
+        <button class="btn sm" data-act="sy-do" data-a="scan" data-id="${esc(f.id)}" title="两边立刻重新扫一遍">立即扫描</button>
+        <button class="btn sm" data-act="sy-pause" data-id="${esc(f.id)}" data-p="${f.local.paused ? '' : '1'}">${f.local.paused ? '继续' : '暂停'}</button>
+        ${f.managed ? `<button class="btn sm" data-act="sy-edit" data-id="${esc(f.id)}">设置</button>` : ''}
+        ${f.managed && f.remote && !f.mismatch && s.engine.connected ? `<button class="btn sm" data-act="sy-fix" data-id="${esc(f.id)}" title="按已保存的设置核对两端，包括忽略规则">核对并修复</button>` : ''}
+        <button class="btn sm" data-act="sy-bin" data-id="${esc(f.id)}">回收站</button>
+        <button class="btn sm danger" data-act="sy-del" data-id="${esc(f.id)}">停止同步</button></div>
+      <div class="sy-paths"><button class="link" data-act="sy-open" data-id="${esc(f.id)}" title="在资源管理器里打开">${esc(f.local.path)}</button><span class="sy-arrow">${f.mode === 'up' ? '→' : f.mode === 'down' ? '←' : '⇄'}</span><code>VPS ${esc(syHome(f.remote ? f.remote.path : ''))}</code></div>
       ${pct != null ? meter('', pct, '') : ''}
       <div class="small muted">${esc(syProgress(f))}</div>
       ${syIssues(f)}
-      ${kids.map((k) => { const [ks, kc] = syFState(k); return `<div class="sy-kid"><span class="small">成品</span><b>${esc(k.local.path.slice(f.local.path.length).replace(/^\\/, '') || k.label)}</b>${syModeBadge(k.mode)}<span class="badge ${kc}">${esc(ks)}</span><span class="small muted">${esc(syProgress(k))}</span><span class="grow"></span><button class="btn sm" data-act="sy-open" data-id="${k.id}">打开</button><button class="btn sm" data-act="sy-bin" data-id="${k.id}">回收站</button></div>${syIssues(k)}`; }).join('')}
+      ${kids.map((k) => { const [ks, kc] = syFState(k); return `<div class="sy-kid"><span class="small">成品</span><b>${esc(k.local.path.slice(f.local.path.length).replace(/^\\/, '') || k.label)}</b>${syModeBadge(k.mode)}<span class="badge ${kc}">${esc(ks)}</span><span class="small muted">${esc(syProgress(k))}</span><span class="grow"></span><button class="btn sm" data-act="sy-open" data-id="${esc(k.id)}">打开</button><button class="btn sm" data-act="sy-bin" data-id="${esc(k.id)}">回收站</button></div>${syIssues(k)}`; }).join('')}
     </div>`;
   }).join('') + other;
 }
 
 // ---------------------------------------------------------------- 添加 / 设置表单（放在列表外面：列表每 2 秒重画，不打断输入）
+// 刷新状态或切换预设时，不能把已经填写的路径和规则交给刚连上的另一台设备。
+function syDevices() {
+  const { localId, remoteId } = SY.sum?.engine || {};
+  return { localDevice: localId, remoteDevice: remoteId };
+}
 function syOpenNew(preset = 'code') {
   const P = (SY.sum && SY.sum.presets[preset]) || { mode: 'two', outputs: [], exclude: [] };
   const old = SY.form && SY.form.kind === 'new' ? SY.form : {};
   SY.form = {
+    devices: old.devices || syDevices(),
     kind: 'new', preset, label: old.label || '', localPath: old.localPath || '', remotePath: old.remotePath || '', remoteEdited: Boolean(old.remoteEdited),
     mode: P.mode, outputs: P.outputs.join(', '), exclude: P.exclude.join('\n'), pickOn: Boolean(P.pick), tree: null,
   };
   SY.pick = null;
   renderSyForm();
 }
-function syOpenEdit(id) {
-  const f = SY.sum.folders.find((x) => x.id === id); if (!f) return;
-  SY.form = { kind: 'edit', id, label: f.label, mode: f.mode, outputs: f.outputs.join(', '), exclude: f.exclude.join('\n'), pickOn: f.include.length > 0, tree: null, f };
+function syOpenEdit(id, op) {
+  const f = op ? SY.sum.pending?.find(p => p.id === id && p.op === op)?.settings : SY.sum.folders.find(x => x.id === id);
+  if (!f) return;
+  SY.form = { kind: 'edit', devices: syDevices(), id, op, label: f.label, mode: f.mode, outputs: f.outputs.join(', '), exclude: f.exclude.join('\n'), pickOn: f.include.length > 0, tree: null, f };
   SY.pick = null;
   if (SY.form.pickOn) syTreeNew(f.include);
   renderSyForm();
@@ -289,23 +315,33 @@ function renderSyConflicts() {
         <div><span class="badge">正文</span> ${esc(info(c.origStat))}</div>
         <div><span class="badge warn">冲突副本</span> ${esc(info(c.copyStat))} · ${esc(c.when)} 发现冲突</div>
       </div>
-      <div class="row wrap"><button class="btn sm" data-act="sy-cf-keep" data-k="orig" data-f="${c.folder}" data-c="${esc(c.copy)}">留正文（删副本）</button><button class="btn sm" data-act="sy-cf-keep" data-k="copy" data-f="${c.folder}" data-c="${esc(c.copy)}">用副本替换正文</button><button class="btn sm" data-act="sy-cf-open" data-f="${c.folder}" data-c="${esc(c.copy)}">在文件夹里看</button></div>
+      <div class="row wrap"><button class="btn sm" data-act="sy-cf-keep" data-k="orig" data-f="${esc(c.folder)}" data-c="${esc(c.copy)}">留正文（删副本）</button><button class="btn sm" data-act="sy-cf-keep" data-k="copy" data-f="${esc(c.folder)}" data-c="${esc(c.copy)}">用副本替换正文</button><button class="btn sm" data-act="sy-cf-open" data-f="${esc(c.folder)}" data-c="${esc(c.copy)}">在文件夹里看</button></div>
     </div>`).join('') + partial;
 }
 
 // ---------------------------------------------------------------- 回收站
+function syBinKey() {
+  const { localId, remoteId } = SY.sum.engine;
+  return JSON.stringify([localId, remoteId, SY.bin.id, SY.bin.side]);
+}
 function renderSyBinHead() {
-  const fs = SY.sum.folders, B = SY.bin;
-  if (!fs.length) { $('#sy-bin').innerHTML = '<p class="muted">还没有同步文件夹。</p>'; return; }
-  if (!B.id || !fs.some((f) => f.id === B.id)) B.id = fs[0].id;
+  const fs = SY.sum.folders.filter(f => !f.pending), B = SY.bin;
+  if (!fs.some(f => f.id === B.id)) B.id = fs[0]?.id || '';
+  if (B.key && B.key !== syBinKey()) {
+    B.data = B.request = null;
+    B.key = '';
+    const box = $('#sy-bin-list');
+    if (box) box.textContent = '';
+  }
+  if (!fs.length) { $('#sy-bin').innerHTML = '<p class="muted">暂无可查看的同步文件夹。</p>'; return; }
   if ($('#sy-bin-f')) { // 已画过：只更新下拉框选项
     const sel = $('#sy-bin-f');
     const want = fs.map((f) => f.id + '|' + f.label).join(',');
-    if (sel.dataset.k !== want) { sel.innerHTML = fs.map((f) => `<option value="${f.id}">${esc(f.label)}</option>`).join(''); sel.dataset.k = want; sel.value = B.id; }
+    if (sel.dataset.k !== want) { sel.innerHTML = fs.map((f) => `<option value="${esc(f.id)}">${esc(f.label)}</option>`).join(''); sel.dataset.k = want; sel.value = B.id; }
     return;
   }
   $('#sy-bin').innerHTML = `
-    <div class="row wrap sy-binh"><select id="sy-bin-f" data-k="${esc(fs.map((f) => f.id + '|' + f.label).join(','))}">${fs.map((f) => `<option value="${f.id}" ${f.id === B.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select>
+    <div class="row wrap sy-binh"><select id="sy-bin-f" data-k="${esc(fs.map((f) => f.id + '|' + f.label).join(','))}">${fs.map((f) => `<option value="${esc(f.id)}" ${f.id === B.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select>
       <span class="seg" id="sy-bin-side"><button data-act="sy-bin-side" data-v="local" class="${B.side === 'local' ? 'on' : ''}">本机回收站</button><button data-act="sy-bin-side" data-v="remote" class="${B.side === 'remote' ? 'on' : ''}">VPS 回收站</button></span>
       <input id="sy-bin-q" placeholder="按文件名筛选" spellcheck="false" value="${esc(B.q)}"><button class="btn sm" data-act="sy-bin-load">查看</button></div>
     <p class="small muted" id="sy-bin-tip"></p>
@@ -317,10 +353,21 @@ function syBinTip() {
   el.textContent = SY.bin.side === 'local' ? '本机回收站：VPS 那边改掉 / 删掉，本机被换下来的旧版本（例如 Claude 在 VPS 上删了文件）。找回后会按同步方向再传过去。' : 'VPS 回收站：本机这边改掉 / 删掉，VPS 上被换下来的旧版本（例如你在本机删了文件）。';
 }
 async function loadSyBin() {
-  const B = SY.bin; if (!B.id || B.busy) return;
-  B.busy = true; $('#sy-bin-list').innerHTML = '<p class="muted">读取中…</p>';
-  try { B.data = await api(`/api/sync/versions?id=${encodeURIComponent(B.id)}&side=${B.side}`); } catch (e) { B.data = null; $('#sy-bin-list').innerHTML = `<p class="muted">读取失败：${esc(friendlyErr(e))}</p>`; return; } finally { B.busy = false; }
-  renderSyBin();
+  const B = SY.bin, key = syBinKey();
+  if (!B.id || B.request && B.key === key) return;
+  // 允许在读取中换目录或换端。即使又切回原处，也只接收最后一次请求的结果。
+  const request = B.request = {};
+  B.key = key;
+  B.data = null;
+  $('#sy-bin-list').innerHTML = '<p class="muted">读取中…</p>';
+  try {
+    const data = await api(`/api/sync/versions?id=${encodeURIComponent(B.id)}&side=${B.side}`);
+    if (B.request !== request || key !== syBinKey()) return;
+    B.data = data;
+    renderSyBin();
+  } catch (e) {
+    if (B.request === request && key === syBinKey()) $('#sy-bin-list').innerHTML = `<p class="muted">读取失败：${esc(friendlyErr(e))}</p>`;
+  } finally { if (B.request === request) B.request = null; }
 }
 function renderSyBin() {
   const B = SY.bin, d = B.data, box = $('#sy-bin-list'); if (!box || !d) return;
@@ -381,16 +428,16 @@ Object.assign(ACTS, {
     syReadForm();
     const F = SY.form;
     const include = F.pickOn && F.tree ? [...F.tree.sel] : [];
-    if (F.pickOn && !include.length && !(await ask('一项都没勾', { text: '没勾任何内容就是<b>整个文件夹</b>都同步。确定吗？', ok: '整个同步' }))) return;
+    if (F.pickOn && !include.length && !(await ask('一项都没勾', { html: '没勾任何内容就是<b>整个文件夹</b>都同步。确定吗？', ok: '整个同步' }))) return;
     const exclude = syLines(F.exclude);
     if (F.kind === 'new') {
-      const body = { preset: F.preset, label: F.label.trim(), localPath: F.localPath.trim(), remotePath: F.remotePath.trim(), mode: F.mode, include, exclude, outputs: F.mode === 'down' ? [] : String(F.outputs || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean) };
+      const body = { ...F.devices, preset: F.preset, label: F.label.trim(), localPath: F.localPath.trim(), remotePath: F.remotePath.trim(), mode: F.mode, include, exclude, outputs: F.mode === 'down' ? [] : String(F.outputs || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean) };
       if (!body.label) return toast('先起个名字', 'err');
       if (!body.localPath || !body.remotePath) return toast('本机和 VPS 的文件夹都要填', 'err');
       await api('/api/sync/folder', { method: 'POST', body });
       toast('已开始同步：' + body.label, 'ok');
     } else {
-      const body = { id: F.id, include, exclude };
+      const body = { ...F.devices, id: F.id, op: F.op, include, exclude };
       if (F.mode !== F.f.mode) {
         if (!(await ask('改同步方向？', { text: `从「${SY_MODE[F.f.mode][0]}」改成「${SY_MODE[F.mode][0]}」。${F.mode === 'two' ? '两边各自多出来的改动会互相传过去。' : F.mode === 'up' ? '以后 VPS 上的改动不再传回本机。' : '以后本机的改动不再传到 VPS。'}`, ok: '改' }))) return;
         body.mode = F.mode;
@@ -401,12 +448,12 @@ Object.assign(ACTS, {
     SY.form = null; SY.pick = null; renderSyForm();
     await loadSync();
   },
-  'sy-edit': (b) => syOpenEdit(b.dataset.id),
+  'sy-edit': (b) => syOpenEdit(b.dataset.id, b.dataset.op),
   'sy-pause': async (b) => { await api('/api/sync/folder', { method: 'POST', body: { id: b.dataset.id, paused: Boolean(b.dataset.p) } }); await loadSync(); },
   'sy-del': async (b) => {
     const f = SY.sum.folders.find((x) => x.id === b.dataset.id); if (!f) return;
     const kids = SY.sum.folders.filter((k) => k.parent === f.id);
-    if (!(await ask('停止同步「' + f.label + '」？', { text: `两边的文件<b>都不会删</b>，只是以后不再同步${kids.length ? '（成品子文件夹也一起停）' : ''}。`, ok: '停止同步' }))) return;
+    if (!(await ask('停止同步「' + f.label + '」？', { html: `两边的文件<b>都不会删</b>，只是以后不再同步${kids.length ? '（成品子文件夹也一起停）' : ''}。`, ok: '停止同步' }))) return;
     await api('/api/sync/folder', { method: 'POST', body: { id: f.id, remove: true } });
     toast('已停止同步', 'ok'); await loadSync();
   },
@@ -422,7 +469,7 @@ Object.assign(ACTS, {
     await api('/api/sync/act', { method: 'POST', body: { id: b.dataset.id, a } });
     toast(a === 'scan' ? '已让两边重新扫描' : '已执行', 'ok'); await loadSync();
   },
-  'sy-fix': async (b) => { const r = await api('/api/sync/act', { method: 'POST', body: { id: b.dataset.id, a: 'repair' } }); toast(r.note || '已在 VPS 上补上', 'ok'); await loadSync(); },
+  'sy-fix': async (b) => { const r = await api('/api/sync/act', { method: 'POST', body: { id: b.dataset.id, op: b.dataset.op, a: 'repair' } }); toast(r.note || '两端设置已核对', 'ok'); await loadSync(); },
   'sy-open': (b) => api('/api/sync/reveal', { method: 'POST', body: { folder: b.dataset.id } }),
   'sy-limits': async () => {
     const l = (SY.sum && SY.sum.limits) || { send: 0, recv: 0 };
@@ -445,9 +492,11 @@ Object.assign(ACTS, {
   'sy-bin-side': (b) => { SY.bin.side = b.dataset.v; $$('#sy-bin-side button').forEach((x) => x.classList.toggle('on', x.dataset.v === SY.bin.side)); syBinTip(); return loadSyBin(); },
   'sy-bin-load': () => loadSyBin(),
   'sy-restore': async (b) => {
-    const v = SY.bin.data && SY.bin.data.list[Number(b.dataset.i)]; if (!v) return;
-    if (!(await ask('找回这个版本？', { text: `<code>${esc(v.path)}</code>（${esc(fmtTime(v.time))} 换下）放回原处；那里现在的文件会先挪进回收站。`, ok: '找回' }))) return;
-    await api('/api/sync/restore', { method: 'POST', body: { id: SY.bin.id, side: SY.bin.side, items: [{ path: v.path, time: v.time }] } });
+    const { id, side, data, key } = SY.bin;
+    const v = data?.list[Number(b.dataset.i)]; if (!v || key !== syBinKey()) return;
+    if (!(await ask('找回这个版本？', { html: `<code>${esc(v.path)}</code>（${esc(fmtTime(v.time))} 换下）放回原处；那里现在的文件会先挪进回收站。`, ok: '找回' }))) return;
+    if (key !== syBinKey() || data !== SY.bin.data) return toast('同步目录或回收站已切换，请重新核对', 'err');
+    await api('/api/sync/restore', { method: 'POST', body: { id, side, items: [{ path: v.path, time: v.time }] } });
     toast('已找回：' + v.path, 'ok'); await loadSyBin();
   },
 });

@@ -7,8 +7,127 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('./helpers/wait-for.js');
 const flow = require('../flow');
 const { testWindow } = require('./fixtures/window.js');
+
+test('合入闸门按改名两端和真实 mode 检查，正常源文件和补丁正文里的示例不受影响', async t => {
+  const { mergeBlock, mergeFileRisks } = require('../flow-allow.js');
+  for (const name of ['.claude/settings.json', '子目录/.claude-team/settings.local.json',
+    'sub\\.CLAUDE2\\SeTTings.extra.JsOn', '.claude_dev/settings-test.json', '.mcp.json', 'sub\\.MCP.JSON']) {
+    for (const files of [[{ path: name }], [{ from: name, path: 'new.txt' }]]) {
+      assert.match(mergeBlock(files), /Claude|MCP/, name);
+      assert.match(mergeFileRisks(files).join(''), /Claude|MCP/, name);
+    }
+  }
+  const ok = [{ path: 'src/settings.json' }, { path: '.claude/README.md' }, { path: 'x.mcp.json' }];
+  assert.deepEqual(mergeFileRisks(ok), []);
+  assert.equal(mergeBlock(ok, '+new file mode 120000\n+diff --git a/.mcp.json b/.mcp.json\n'), '');
+  for (const line of ['new file mode 120000', 'new mode 120000', 'index 0000001..a123456 120000'])
+    assert.match(mergeBlock(ok, 'diff --git a/link b/link\n' + line + '\r\n'), /符号链接/);
+  // 直接构造索引，Windows 不需开启文件链接权限。
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-link-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  gitRepo(cwd, { target: 'text' });
+  const git = args => require('node:child_process').execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const hash = git(['hash-object', '-w', 'target']).toString().trim();
+  const link = name => git(['update-index', '--add', '--cacheinfo', '120000,' + hash + ',' + name]);
+  link('old');
+  const before = git(['write-tree']).toString().trim();
+  git(['update-index', '--force-remove', 'old']);
+  link('new');
+  const after = git(['write-tree']).toString().trim();
+  const snapshot = await require('../flow-view.js').treePatch(git, before, after, () => false);
+  assert.doesNotMatch(snapshot.bytes.toString(), /120000/);
+  assert.deepEqual(snapshot.files, [{ st: 'R', from: 'old', path: 'new', add: 0, del: 0, bin: false, mode: '120000' }]);
+  assert.match(mergeBlock(snapshot.files), /符号链接/);
+});
+
+test('执行机回执里的配置与软链不自动合并，MCP 和手机按实际字节拦下，签名窗口核对后仍能批准', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-gates-'));
+  const f = flow({ HOME: home, CONF_DIR: home }, { offlineExecutors: true, noTimers: true });
+  t.after(() => { f._t.saveNow(); fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); });
+  const sign = testWindow(home);
+  const node = 'worker', project = 'demo';
+  const call = (route, data) => f.nodes.handle(node, '/node/' + route, { v: 1, ...data });
+  await f.nodes.register({ action: 'add', name: node });
+  await call('hello', { node, version: '1', platform: 'linux', sandboxed: 'bwrap', requiresApproval: false, concurrency: 1,
+    executors: [{ id: 'codex' }], projects: [{ id: project, label: project, path: '/project' }] });
+  f.cfg().verify['node:worker/demo'] = 'npm test';
+  const submit = async (name, mode) => {
+    const j = await f._t.create({ node, project, executor: 'codex', mode: 'write', prompt: '改一行', batch: false, pre_review: false });
+    const [spec] = (await call('poll', { running: [] })).jobs;
+    assert.equal(spec.id, j.id);
+    const bytes = Buffer.from('diff --git a/' + name + ' b/' + name + '\nnew file mode ' + mode + '\n--- /dev/null\n+++ b/' + name + '\n@@ -0,0 +1 @@\n+target\n');
+    await call('result', { id: j.id, attempt: spec.attempt, status: 'ok', rounds: 1, answer: '完成',
+      files: [{ path: name, st: 'A', add: 1, del: 0, bin: false }], verifies: [{ code: 0, at: Date.now(), out: 'ok' }],
+      patch: bytes.toString('base64'), sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
+    return j;
+  };
+  for (const [name, mode, why] of [['link', '120000', /符号链接/], ['nested/.Claude-v2/settings.local.json', '100644', /Claude/],
+    ['.MCP.JSON', '100644', /MCP/]]) {
+    const j = await submit(name, mode);
+    assert.equal(j.status, 'awaiting', j.log);
+    assert.match(j.risk.join(''), why);
+    const body = { action: 'approve', id: j.id, sha256: j.sha256 };
+    // 模拟升级前的老单：没有风险记录，清单也没报 mode，只能靠合入前核对实际字节。
+    delete j.patchBlock;
+    j.risk = [];
+    for (const source of ['mcp', 'feishu']) {
+      const [code, r] = await f.handle('/flow/action', 'POST', new URLSearchParams(), () => body, source);
+      assert.equal(code, 403, source);
+      assert.match(r.error, /控制台|电脑/, source);
+      assert.equal(j.status, 'awaiting');
+    }
+    const [, detail] = await f.handle('/flow/job', 'GET', new URLSearchParams({ id: j.id }), null, 'console');
+    assert.equal(detail.hardBlock, undefined);
+    assert.equal(detail.windowCanApprove, true);
+    assert.match(detail.risk.join(''), why);
+    // 风险表项不是红线硬挡：用户在签名窗口核对后照常批准。
+    const [code, r] = await f.handle('/flow/action', 'POST', new URLSearchParams(), () => sign(body), 'console');
+    assert.equal(code, 200, r.error);
+    assert.equal(j.status, 'applying');
+    const [applySpec] = (await call('poll', { running: [] })).apply;
+    assert.equal(applySpec.id, j.id);
+    await call('applied', { id: j.id, attempt: applySpec.attempt, ok: true, commit: 'a'.repeat(40) });
+    assert.equal(j.status, 'applied');
+  }
+  const normal = await submit('src/settings.json', '100644');
+  assert.equal(normal.status, 'applying', normal.log);
+  assert.deepEqual((await call('poll', { running: [] })).apply.map(s => s.id), [normal.id]);
+});
+
+test('VPS 切换旧检查点按当轮补丁重算风险，MCP 批不了软链轮次，切回普通版本能签名合入', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-round-'));
+  const store = path.join(dir, 'flow'), cwd = path.join(dir, 'repo');
+  fs.mkdirSync(store);
+  fs.mkdirSync(cwd);
+  const good = gitRepo(cwd, { text: 'before\n' }, { autocrlf: false, patch: { text: 'after\n' } });
+  const bad = 'diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+target\n';
+  const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const rounds = [{ n: 1, files: [{ path: 'link' }], sha256: hash(bad) },
+    { n: 2, files: [{ path: 'text' }], final: true, sha256: hash(good) }];
+  fs.writeFileSync(path.join(store, 'job.r1.patch'), bad);
+  fs.writeFileSync(path.join(store, 'job.patch'), good);
+  fs.writeFileSync(path.join(store, 'jobs.json'), JSON.stringify([{ id: 'job', sha256: hash(good), status: 'awaiting',
+    root: cwd, cwd, executor: 'codex', mode: 'write', files: rounds[1].files, round: 2, rounds, log: '' }]));
+  const f = flow({ HOME: dir, CONF_DIR: dir }, { noTimers: true }), sign = testWindow(dir);
+  t.after(() => { f._t.saveNow(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); });
+  const action = data => f.handle('/flow/action', 'POST', new URLSearchParams(), () => data, 'console');
+  const select = n => action({ id: 'job', action: 'use-round', n });
+  const approve = bytes => action(sign({ id: 'job', action: 'approve', sha256: hash(bytes) }));
+  const r1 = (await select(1))[1];
+  assert.match(r1.risk.join(''), /符号链接/);
+  assert.equal(r1.hardBlock, undefined, '风险表项不是红线硬挡，窗口核对后可批');
+  const viaMcp = await f.handle('/flow/action', 'POST', new URLSearchParams(), () => ({ id: 'job', action: 'approve', sha256: hash(bad) }), 'mcp');
+  assert.equal(viaMcp[0], 403);
+  assert.equal(fs.lstatSync(path.join(cwd, 'link'), { throwIfNoEntry: false }), undefined);
+  const r2 = (await select(2))[1];
+  assert.doesNotMatch(r2.risk.join(''), /符号链接/);
+  assert.equal(r2.windowCanApprove, true);
+  assert.equal((await approve(good))[1].status, 'applied');
+  assert.equal(fs.readFileSync(path.join(cwd, 'text'), 'utf8'), 'after\n');
+});
 
 test('派单身份不能改目录验收和批准开关；低风险单可经 MCP 批准，开关关掉后只认窗口', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-roles-'));
@@ -66,6 +185,31 @@ test('派单身份不能改目录验收和批准开关；低风险单可经 MCP 
   assert.match((await post('window-action', signed, 'console'))[1].error, /已使用/);
   assert.equal((await post('window-action', sign({ ...resume, id: 'r2' }), 'client'))[0], 200);
 });
+test('用例数下降进合并风险表：单子等批准、MCP 批不了，用例数不降的同款单不受影响', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-drop-'));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = fs.realpathSync(dir), store = path.join(dir, 'flow');
+  fs.mkdirSync(store);
+  const files = [{ st: 'M', path: 'src/app.js', add: 2, del: 1 }, { st: 'D', path: 'test/old.test.js', add: 0, del: 20 }];
+  const base = { status: 'awaiting', cwd, files, sha256: 'a'.repeat(64), verify: 'npm test', verifySource: 'saved' };
+  const dropped = { ...base, id: 'j-drop', verifyResult: { code: 0, testsDrop: { base: 5, current: 3 } } };
+  const kept = { ...base, id: 'j-kept', verifyResult: { code: 0 } };
+  fs.writeFileSync(path.join(store, 'jobs.json'), JSON.stringify([dropped, kept]));
+  const api = flow({ HOME: cwd, CONF_DIR: dir }, { noTimers: true });
+  const post = (p, fields, source) => api.handle('/flow/' + p, 'POST', new URLSearchParams(), () => ({
+    actor: 'you', by: 'you', via: '控制台', from: 'page', ...fields,
+  }), source);
+  assert.equal((await post('config', { dir: cwd, verify: base.verify }, 'console'))[0], 200);
+  const why = api._t.assess(api._t.jobs()[0]);
+  assert.ok(why.includes('用例数下降 2 条（起点 5 条，本次 3 条；删了测试文件：test/old.test.js）'), why.join('\n'));
+  assert.ok(!why.includes('验收没通过'), '用例数下降不算验收失败');
+  const [rc, data] = await post('action', { action: 'approve', id: dropped.id, sha256: dropped.sha256 }, 'mcp');
+  assert.equal(rc, 403);
+  assert.match(data.error, /用例数下降 2 条/);
+  // 反例：同样的改动、用例数没降，风险表里没有这条
+  assert.ok(!api._t.assess(api._t.jobs()[1]).some(r => r.startsWith('用例数下降')));
+});
+
 test('签过的窗口请求可批准人工流程中核对过的实际补丁', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-signed-merge-'));
   t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
@@ -107,11 +251,10 @@ test('签过的窗口请求可批准人工流程中核对过的实际补丁', as
   assert.equal(accepted.accepted.root, b.id);
   assert.equal(fs.readFileSync(file, 'utf8'), 'after\n');
   assert.equal((await post('window-action', signed, 'client'))[0], 403);
-  let rec;
-  for (let i = 0; i < 50 && !rec; i++) {
-    await delay(20);
-    try { rec = fs.readFileSync(path.join(store, 'usage.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse).find(r => r.kind === 'decide'); } catch { /* 还没写 */ }
-  }
+  const rec = await waitFor(() => {
+    try { return fs.readFileSync(path.join(store, 'usage.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse).find(r => r.kind === 'decide'); }
+    catch { return null; }
+  }, { timeout: 5000, step: 10, message: '批准后记一条「你花的时间」' });
   assert.ok(rec, '批准后记一条「你花的时间」');
   assert.deepEqual([rec.id, rec.act, rec.by, rec.team], [b.id, 'approve', 'you', '流程']);
   assert.ok(rec.wait >= 0 && rec.look >= 0 && rec.total >= rec.look);
@@ -326,4 +469,56 @@ exec sh edit
       assert.equal((await approve(j, 'console', j.sha256))[1].status, 'applied');
     }
   });
+});
+
+test('L1-03 pipes 委托携带 via 且 agy 流程 continue 拦截对 pipes / 缺 via 生效，非 agy 与 stop 不受影响', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-l103-'));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = path.join(dir, 'repo'), store = path.join(dir, 'flow');
+  fs.mkdirSync(cwd); fs.mkdirSync(store);
+  const runs = [
+    { id: 'r-agy-1', status: 'waiting', via: '反重力', steps: [{ type: 'job', job: { executor: 'agy' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
+    { id: 'r-agy-2', status: 'waiting', via: '反重力', steps: [{ type: 'job', job: { executor: 'agy' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
+    { id: 'r-agy-stop', status: 'waiting', via: '反重力', steps: [{ type: 'job', job: { executor: 'agy' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
+    { id: 'r-ok-mcp', status: 'waiting', via: 'Claude 终端 / 工作台', steps: [{ type: 'job', job: { executor: 'codex' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
+    { id: 'r-ok-page', status: 'waiting', via: '控制台', steps: [{ type: 'job', job: { executor: 'codex' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
+    { id: 'r-agy-page', status: 'waiting', via: '反重力', steps: [{ type: 'job', job: { executor: 'agy' } }, { type: 'confirm' }], i: 2, wait: { kind: 'confirm' } },
+  ];
+  fs.writeFileSync(path.join(store, 'runs.json'), JSON.stringify(runs));
+  const api = flow({ HOME: cwd, CONF_DIR: dir }, { noTimers: true });
+  const sign = testWindow(dir);
+  const { createRegistry } = require('../actions.js');
+  const seenBodies = [];
+  const actions = createRegistry({
+    callFlow: async (route, method, q, body, source) => {
+      seenBodies.push({ route, method, body, source });
+      return api.handle(route, method, q, () => body, source);
+    },
+  });
+
+  // 正例 1：pipes 委托对 agy 单 continue 被拒并给可读原因，且委托载荷明确带 via='pipes'
+  await assert.rejects(
+    () => actions.act('pipes', { source: 'mcp' }, { action: 'continue', id: 'r-agy-1' }),
+    (e) => e.status === 403 && /反重力|控制台/.test(e.message)
+  );
+  assert.equal(seenBodies.at(-1).body.via, 'pipes');
+
+  // 正例 2：缺 via 直接调用对 agy 单 continue 同样被拒
+  const [noViaCode, noViaData] = await api.handle('/flow/runs', 'POST', new URLSearchParams(), () => ({ action: 'continue', id: 'r-agy-2' }), 'mcp');
+  assert.equal(noViaCode, 403);
+  assert.match(noViaData.error, /反重力|控制台/);
+
+  // 反例 1：主控 / 页面正常 continue 非 agy 单照常成功
+  const [mcpOk] = await api.handle('/flow/runs', 'POST', new URLSearchParams(), () => ({ action: 'continue', id: 'r-ok-mcp', via: 'Claude 终端 / 工作台' }), 'mcp');
+  assert.equal(mcpOk, 200);
+  const [pageOk] = await api.handle('/flow/window-action', 'POST', new URLSearchParams(), () => sign({ action: 'continue', id: 'r-ok-page' }), 'console');
+  assert.equal(pageOk, 200);
+  // 反例 1b：用户在控制台窗口（签名）继续反重力流程照常成功
+  const [agyPageOk] = await api.handle('/flow/runs', 'POST', new URLSearchParams(), () => sign({ action: 'continue', id: 'r-agy-page' }), 'console');
+  assert.equal(agyPageOk, 200);
+
+  // 反例 2：pipes 委托对 agy 单 stop 照常成功
+  const stopped = await actions.act('pipes', { source: 'mcp' }, { action: 'stop', id: 'r-agy-stop' });
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(seenBodies.at(-1).body.via, 'pipes');
 });

@@ -142,7 +142,7 @@
   const fmtAt = (t) => new Date(t).toLocaleDateString() + ' ' + (typeof fcTime === 'function' ? fcTime(t) : new Date(t).toLocaleTimeString());
   // 回环没接 VPS 公共目录时：一次性的接法。登记要在 VPS 控制台窗口里点（节点令牌只能那边发），这里只讲步骤
   function syncHowto() {
-    ask('让回环跟着 VPS 的目录走', { ok: '知道了', cancel: '关闭', text: '接上以后，目录跟着 VPS 每天凌晨 3 点的刷新走，本机每 6 小时同步一次；「立即刷新」在 VPS 控制台窗口的「服务器」页。<br><br>'
+    ask('让回环跟着 VPS 的目录走', { ok: '知道了', cancel: '关闭', html: '接上以后，目录跟着 VPS 每天凌晨 3 点的刷新走，本机每 6 小时同步一次；「立即刷新」在 VPS 控制台窗口的「服务器」页。<br><br>'
       + '1. 在 VPS 控制台窗口的「AI」页点「本机节点设置」，在「远程执行节点」里给回环起一个单独的节点名，点「登记远程节点」，保存生成的登记文件。<br>'
       + '2. 把登记文件改名为 <code>plan-node.json</code>，放进回环的网关目录 <code>%APPDATA%\\VPSCLoop\\control\\gateway\\</code>（用复制，别用剪切：复制进去才继承这个目录「只给自己可读」的权限；含节点令牌，原件随后删掉）。<br>'
       + '3. 在同一目录的 <code>gateway.json</code> 里加一项 <code>"planControlPort": 17690</code>，重启回环。<br><br>'

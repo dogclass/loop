@@ -15,11 +15,12 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
-const { VERSION, SHA, lockConfig, checkLocked } = require('../remote/sync-conf.js');
+const { writeText } = require('../remote/jsonfile.js');
+const { VERSION, SHA, lockConfig, checkLocked, deviceId } = require('../remote/sync-conf.js');
 
 const REMOTE_LISTEN = 22000; // VPS 上 vpsc-sync 听的口（remote/sync.js 的 LISTEN）
 
-module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agentReq, fwdProc }) {
+module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agentReq, fwdProc, sign }) {
   const DIR = path.join(STATE_DIR, 'sync');
   const exe = path.join(DIR, 'syncthing.exe');
   const home = path.join(DIR, 'home');
@@ -43,7 +44,7 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
     try { const k = fs.readFileSync(KEY_FILE, 'utf8').trim(); if (/^[A-Za-z0-9]{20,}$/.test(k)) return k; } catch { /* 第一次 */ }
     const k = crypto.randomBytes(24).toString('base64').replace(/[^A-Za-z0-9]/g, '').slice(0, 32);
     fs.mkdirSync(DIR, { recursive: true });
-    fs.writeFileSync(KEY_FILE, k);
+    if (!writeText(KEY_FILE, k)) throw new Error('本机同步管理口令保存失败');
     return k;
   }
   // 本机 Syncthing 管理接口
@@ -54,10 +55,11 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
         host: '127.0.0.1', port: ports().gui, path: p, method, timeout, agent: false,
         headers: { 'X-API-Key': apikey(), ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}) },
       }, (res) => {
+        res.on('error', reject);
         let s = ''; res.setEncoding('utf8'); res.on('data', (c) => { s += c; });
         res.on('end', () => {
           let j = s; try { j = JSON.parse(s); } catch { /* 非 JSON */ }
-          if (res.statusCode >= 400) reject(Object.assign(new Error((typeof j === 'string' ? j.trim() : j.error) || 'HTTP ' + res.statusCode), { status: res.statusCode }));
+          if (res.statusCode < 200 || res.statusCode >= 300) reject(Object.assign(new Error((typeof j === 'string' ? j.trim() : j?.error) || 'HTTP ' + res.statusCode), { status: res.statusCode }));
           else resolve(j);
         });
       });
@@ -66,10 +68,11 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
       r.end(data);
     });
   }
-  // VPS 的 Syncthing 管理接口（经 agent 代理）；404 返回 null
-  async function rrest(method, p, body) {
-    try { return await agentReq('/sync/api' + p, { method, body }); } catch (e) { if (e.status === 404 || /HTTP 404|not found|no such|no device/i.test(e.message)) return null; throw e; }
+  function pair() {
+    if (st.dead || !enabled() || !tun.remote || st.remoteTun !== tun.remote || !st.remote?.running || !st.localId) return {};
+    return { local: st.localId, remote: st.remote.id, home: st.remote.home };
   }
+  const rrest = remoteRest({ pair, sign, agentReq });
 
   // ---------------------------------------------------------------- 程序和配置
   let fetching = null;
@@ -107,7 +110,7 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
     const r = lockConfig(fs.readFileSync(cfgFile, 'utf8'), { gui: P.gui, listen: P.listen, apikey: apikey() });
     const bad = checkLocked(r.xml, P);
     if (bad.length) throw new Error('同步配置锁定没成功：' + bad.join('、'));
-    if (r.changed) { fs.writeFileSync(cfgFile + '.tmp', r.xml); fs.renameSync(cfgFile + '.tmp', cfgFile); }
+    if (r.changed && !writeText(cfgFile, r.xml)) throw new Error('本机同步配置保存失败');
   }
 
   // ---------------------------------------------------------------- 进程
@@ -125,7 +128,7 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
     st.proc = p; st.adopted = false; st.startedAt = Date.now(); st.state = 'starting';
     p.on('exit', (code) => {
       if (st.proc !== p) return;
-      st.proc = null; st.localId = ''; st.pairKey = '';
+      st.proc = null; st.localId = ''; st.pairKey = ''; st.connected = false;
       if (st.dead || !enabled()) { st.state = 'off'; return; }
       st.state = 'down'; st.err = `本机同步程序退出（${code}），稍后重启；日志：${LOG_FILE}`;
       log('同步：程序退出', code);
@@ -154,13 +157,16 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
   // ---------------------------------------------------------------- 配对：本机加 VPS（地址 = 同步通道），VPS 加本机（不拨本机）
   async function ensurePaired() {
     const rid = st.remote.id, lid = st.localId, addr = `tcp://127.0.0.1:${ports().fwd}`;
+    if (typeof rid !== 'string' || typeof lid !== 'string' || !deviceId.test(rid) || !deviceId.test(lid) || rid === lid) throw Error('同步设备号无效');
     const key = [rid, lid, addr].join('|');
     if (st.pairKey === key) return;
-    const ld = await lrest('GET', '/rest/config/devices/' + rid).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
-    if (!ld) await lrest('PUT', '/rest/config/devices/' + rid, { deviceID: rid, name: 'VPS', addresses: [addr], compression: 'metadata', autoAcceptFolders: false, paused: false });
+    const ld = await lrest('GET', '/rest/config/devices/' + rid).catch((e) => (e.status === 404 ? undefined : Promise.reject(e)));
+    if (ld === undefined) await lrest('PUT', '/rest/config/devices/' + rid, { deviceID: rid, name: 'VPS', addresses: [addr], compression: 'metadata', autoAcceptFolders: false, paused: false });
+    else if (ld?.deviceID !== rid) throw Error('没有读到正确的本机配对信息');
     else if (JSON.stringify(ld.addresses) !== JSON.stringify([addr]) || ld.paused) await lrest('PATCH', '/rest/config/devices/' + rid, { addresses: [addr], paused: false });
     const rd = await rrest('GET', '/rest/config/devices/' + lid);
-    if (!rd) await rrest('PUT', '/rest/config/devices/' + lid, { deviceID: lid, name: os.hostname() || '本机', addresses: ['dynamic'], compression: 'metadata', autoAcceptFolders: false, paused: false });
+    if (rd === null) await rrest('PUT', '/rest/config/devices/' + lid, { deviceID: lid, name: os.hostname() || '本机', addresses: ['dynamic'], compression: 'metadata', autoAcceptFolders: false, paused: false });
+    else if (rd?.deviceID !== lid) throw Error('没有读到正确的 VPS 配对信息');
     else if (rd.paused) await rrest('PATCH', '/rest/config/devices/' + lid, { paused: false });
     // 发行版换过服务器：上一台的设备也记着同一个通道地址，会拨到这台、证书对不上反复报错。
     // 改成 dynamic（发现已关 = 不拨），切回那台时上面会把地址改回来
@@ -178,11 +184,16 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
   async function tick() {
     if (st.busy || st.dead) return;
     if (!enabled()) { stopProc(); st.state = 'off'; st.err = ''; fwd.sync(); return; }
-    if (!tun.remote) { if (st.state === 'off') st.state = 'waiting'; return; }
+    if (!tun.remote) { st.connected = false; st.state = 'waiting'; return; }
     st.busy = true;
     try {
       // 隧道重连过（发行版可能换了服务器）就马上重取 VPS 的设备号，不等 60 秒
-      if (!st.remote || st.remoteTun !== tun.remote || Date.now() - st.remoteAt > 60e3 || !st.remote.running) { const remote = tun.remote; const info = await agentReq('/sync/info'); if (tun.remote !== remote) return; st.remote = info; st.remoteAt = Date.now(); st.remoteTun = remote; }
+      if (!st.remote || st.remoteTun !== tun.remote || Date.now() - st.remoteAt > 60e3 || !st.remote.running) {
+        const remote = tun.remote, info = await agentReq('/sync/info');
+        if (tun.remote !== remote) return;
+        if (!info.running || st.remoteTun !== remote || st.remote?.id !== info.id) { st.connected = false; st.pairKey = ''; }
+        st.remote = info; st.remoteAt = Date.now(); st.remoteTun = remote;
+      }
       if (!st.remote.installed || !st.remote.client) { st.state = 'no-remote'; st.err = 'VPS 上还没装同步程序：重新部署一次服务端'; return; }
       if (!st.remote.running) { st.state = 'no-remote'; st.err = 'VPS 上的同步服务没在跑：' + (st.remote.error || '') + '（systemctl --user status vpsc-sync）'; return; }
       if (!st.proc && !st.adopted) {
@@ -191,18 +202,25 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
         if (id) { st.adopted = true; st.localId = id; log('同步：接管还在跑的本机程序'); }
         else if (Date.now() >= st.nextStart) await startProc();
         else return;
-      } else if (st.adopted && !(await alive())) { st.adopted = false; st.localId = ''; st.pairKey = ''; return; }
+      } else if (st.adopted && await alive() !== st.localId) {
+        st.adopted = false; st.localId = ''; st.pairKey = ''; st.connected = false; st.state = 'waiting';
+        return;
+      }
+      if (!pair().local) return;
       fwd.sync();
       await ensurePaired();
       const c = await lrest('GET', '/rest/system/connections');
+      if (!pair().local) { st.connected = false; return; }
       const rc = c.connections && c.connections[st.remote.id];
+      const reconnect = !st.connected && rc?.connected;
       st.connected = Boolean(rc && rc.connected);
       st.state = st.connected ? 'up' : fwd.s.state === 'up' ? 'connecting' : 'tunnel';
       st.err = st.connected ? '' : fwd.s.err;
       if (st.connected) st.backoff = 2000;
+      if (reconnect) await folders.resumePending();
     } catch (e) {
       st.err = e.message;
-      if (st.state !== 'up') st.state = 'error';
+      st.connected = false; st.state = 'error';
     } finally { st.busy = false; }
   }
   const timer = setInterval(tick, 5000);
@@ -216,19 +234,6 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
       localId: st.localId, remoteId: r.id || '', remoteVersion: r.version || '', channel: fwd.s.state, ports: ports(),
     };
   }
-  // 本机管理接口代理（同步页用）：/api/sync/local/rest/...
-  function proxyLocal(req, res, sub) {
-    if (!/^\/rest\/(?!.*\.\.)[\w/.-]+$/.test(sub.split('?')[0])) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end('{"error":"bad path"}'); }
-    const headers = { 'X-API-Key': apikey() };
-    for (const h of ['content-type', 'content-length']) if (req.headers[h]) headers[h] = req.headers[h];
-    const pr = http.request({ host: '127.0.0.1', port: ports().gui, path: sub, method: req.method, headers, agent: false, timeout: sub.startsWith('/rest/events') ? 120e3 : 30e3 }, (pres) => {
-      res.writeHead(pres.statusCode, { 'content-type': pres.headers['content-type'] || 'application/json', 'cache-control': 'no-store' });
-      pres.pipe(res);
-    });
-    pr.on('timeout', () => pr.destroy(new Error('本机同步程序没响应')));
-    pr.on('error', (e) => { if (!res.headersSent) { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); } else res.destroy(); });
-    req.pipe(pr);
-  }
   async function setOn(on) {
     saveConfig({ sync: { ...(getCfg().sync || {}), on: Boolean(on) } });
     st.nextStart = 0; st.backoff = 2000;
@@ -239,7 +244,27 @@ module.exports = function ({ getCfg, saveConfig, tun, bulk, log, STATE_DIR, agen
   // 同步页：文件夹管理、进度、冲突、回收站（sync-folders.js）
   const folders = require('./sync-folders.js')({
     getCfg, saveConfig, lrest, rrest, agentReq, log,
-    ids: () => ({ local: st.localId, remote: (st.remote && st.remote.id) || '', home: (st.remote && st.remote.home) || '' }),
+    ids: pair,
   });
-  return { state, proxyLocal, setOn, stop, lrest, rrest, folders };
+  return { state, setOn, stop, lrest, rrest, folders };
 };
+
+// 只签内部处理器构造的请求。旧服务端没有此路由，不能把它的 404 当作设备或文件夹缺失。
+function remoteRest({ pair, sign, agentReq }) {
+  return async (method, path, body, expectedPath) => {
+    const { local, remote } = pair();
+    if (!local || !remote) throw Error('同步设备尚未连接');
+    const request = { action: 'sync-manage', id: local, values: { remote, method, path, body: body ?? null, expectedPath } };
+    let reply;
+    try { reply = await agentReq('/sync/api', { method: 'POST', body: { ...request, windowProof: sign(request) } }); }
+    catch (e) {
+      if (e.status === 404) throw Error('请更新 VPS 服务端后再使用同步管理');
+      throw e;
+    }
+    const current = pair();
+    if (local !== current.local || remote !== current.remote) throw Error('同步设备已切换，请刷新后重试');
+    if (reply?.ok !== true || !Object.hasOwn(reply, 'value')) throw Error('同步管理没有返回确认');
+    return reply.value;
+  };
+}
+module.exports.remoteRest = remoteRest;

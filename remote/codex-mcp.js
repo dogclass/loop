@@ -105,8 +105,18 @@ function runCodex(id, a) {
     p.stderr.on('data', (d) => { errTail = (errTail + d).slice(-2000); });
     const timer = setTimeout(() => { out.err = out.err || '超过 1 小时，已结束'; kill(p); }, MAX_MS);
     p.on('error', (e) => { clearTimeout(timer); running.delete(id); reject(new Error('启动 codex 失败：' + e.message)); });
+    // 'exit' 时输出管道里可能还有没读完的最后几行（回复、用量）：等两个管道读完再汇总；
+    // 孙进程占着管道不放时最多再等 2 秒，不能让整次调用卡住
     p.on('exit', (code, sig) => {
       clearTimeout(timer); running.delete(id);
+      let left = 2, finished = false;
+      const fin = () => { if (finished) return; finished = true; clearTimeout(cap); finish(code, sig); };
+      const cap = setTimeout(fin, 2000);
+      for (const s of [p.stdout, p.stderr]) {
+        if (s.readableEnded || s.destroyed) { if (!--left) fin(); } else s.once('close', () => { if (!--left) fin(); });
+      }
+    });
+    function finish(code, sig) {
       if (buf) onLine(buf);
       const lines = [];
       lines.push(out.msgs.length ? out.msgs[out.msgs.length - 1] : '（Codex 没有给出回复）');
@@ -119,7 +129,7 @@ function runCodex(id, a) {
       if (failed) meta.push('出错：' + (out.err || (sig ? '被结束（' + sig + '）' : `退出码 ${code}`) + (errTail.trim() ? '\n' + errTail.trim().split('\n').slice(-5).join('\n') : '')));
       if (/not logged in|login|auth/i.test(errTail) && failed) meta.push('提示：VPS 上的 Codex 可能没登录，在终端里运行 codex login');
       resolve({ content: [{ type: 'text', text: lines.join('\n') + '\n\n---\n' + meta.join('\n') }], isError: Boolean(failed && !out.msgs.length) });
-    });
+    }
   });
 }
 function kill(p) { try { process.kill(-p.pid, 'SIGTERM'); } catch { /* 已退出 */ } setTimeout(() => { try { process.kill(-p.pid, 'SIGKILL'); } catch { /* 已退出 */ } }, 3000).unref(); }
@@ -129,7 +139,8 @@ function reply(id, result, error) {
   process.stdout.write(JSON.stringify(error ? { jsonrpc: '2.0', id, error } : { jsonrpc: '2.0', id, result }) + '\n');
 }
 async function handle(m) {
-  const { id, method, params = {} } = m;
+  const { id, method } = m;
+  const params = m.params && typeof m.params === 'object' ? m.params : {}; // params: null 时取 requestId 会抛出
   if (method === 'notifications/cancelled') { const p = running.get(params.requestId); if (p) kill(p); return; }
   if (id === undefined) return; // 其它通知不用回
   try {
@@ -147,17 +158,22 @@ async function handle(m) {
     return reply(id, null, { code: -32601, message: 'Method not found: ' + method });
   } catch (e) { return reply(id, null, { code: -32603, message: e.message }); }
 }
-let inBuf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (d) => {
-  inBuf += d;
-  let i;
-  while ((i = inBuf.indexOf('\n')) >= 0) {
-    const l = inBuf.slice(0, i).trim(); inBuf = inBuf.slice(i + 1);
-    if (!l) continue;
-    let m; try { m = JSON.parse(l); } catch { continue; }
-    handle(m);
-  }
-});
-process.stdin.on('end', () => { for (const p of running.values()) kill(p); setTimeout(() => process.exit(0), 200); });
-for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { for (const p of running.values()) kill(p); process.exit(0); });
+module.exports = { TOOLS };
+
+if (require.main === module) {
+  let inBuf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    inBuf += d;
+    let i;
+    while ((i = inBuf.indexOf('\n')) >= 0) {
+      const l = inBuf.slice(0, i).trim(); inBuf = inBuf.slice(i + 1);
+      if (!l) continue;
+      let m; try { m = JSON.parse(l); } catch { continue; }
+      if (!m || typeof m !== 'object') continue; // "null"、数字：解构会抛出，未处理的拒绝会让整个桥退出
+      handle(m);
+    }
+  });
+  process.stdin.on('end', () => { for (const p of running.values()) kill(p); setTimeout(() => process.exit(0), 200); });
+  for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { for (const p of running.values()) kill(p); process.exit(0); });
+}

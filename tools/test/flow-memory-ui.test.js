@@ -142,7 +142,7 @@ test('先提示打码数，拒绝时不创建下载，确认时只保存白名�
   assert.equal(blobs.length, 0); assert.equal(h.clicked.length, 0);
   h.ctx.ask = yes;
   await h.act['mem-export']();
-  assert.match(h.questions[0].text, /打码了 7 处/);
+  assert.match(h.questions[0].html, /打码了 7 处/);
   assert.deepEqual(h.clicked, [{ url: 'blob:memory', download: 'loop-memory-demo.json' }]);
   assert.deepEqual(JSON.parse(await blobs[0].text()), file);
   assert.equal(h.calls.at(-1)[1].action, 'memory-export'); assert.equal(h.calls.at(-1)[1].id, repo);
@@ -182,7 +182,7 @@ test('选文件、另选落点、三栏默认只勾新增。取消确认不写�
   assert.equal(h.calls.filter(([, b]) => b).length, 1);
   h.ctx.ask = yes;
   await h.act['mem-apply']();
-  assert.match(h.questions[0].text, /执行以下命令[\s\S]*new check &lt;b&gt;/);
+  assert.match(h.questions[0].html, /执行以下命令[\s\S]*new check &lt;b&gt;/);
   assert.deepEqual(structuredClone(h.calls.filter(([, b]) => b)), [
     ['/flow/memory', { action: 'memory-preview', id: second, values: { file } }],
     ['/flow/memory', { action: 'memory-import', id: second, values: { token: 'once', selected: [2] } }],

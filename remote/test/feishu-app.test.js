@@ -1,5 +1,6 @@
 'use strict';
 const { gitRepo } = require('./helpers/git-fixture.js');
+const { waitFor } = require('./helpers/wait-for.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -13,14 +14,18 @@ function fixture(t, opts = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-phone-')));
   const dir = path.join(home, '.config', 'vpsc');
   fs.mkdirSync(path.join(dir, 'flow'), { recursive: true });
-  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }));
+  let now = Date.now(), app, flow, tokens = 0;
+  t.after(async () => {
+    app?.stop();
+    flow?._t.saveNow();
+    await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
   const run = { id: 'r1', wait: { kind: 'confirm', why: '确认继续', at: Date.now() },
     status: 'waiting', steps: [{ type: 'confirm' }], i: 1, name: '测试流程', log: [], jobs: [] };
   const review = { ...run, id: 'manual', wait: { kind: 'approve', job: 'j1', at: Date.now(), manual: true } };
   fs.writeFileSync(path.join(dir, 'flow/runs.json'), JSON.stringify([run, review]));
   const sign = testWindow(dir), messages = [], chats = [], endpoints = [], sockets = [];
-  let now = Date.now(), app, tokens = 0;
-  const flow = makeFlow({ CONF_DIR: dir, HOME: home, getFeishu: () => app, ...(opts.loop && { edition: 'loop', localControl: true }) },
+  flow = makeFlow({ CONF_DIR: dir, HOME: home, getFeishu: () => app, ...(opts.loop && { edition: 'loop', localControl: true }) },
     { noTimers: true, offlineExecutors: opts.offlineExecutors });
   const chat = opts.chat || { handle: async (p, m, q, body) => {
     if (m === 'GET') return [200, { id: 'c1', slot: 'one', cwd: opts.chatCwd, msgs: [{ n: 1, role: 'assistant', text: '这次的完整回复' }] }];
@@ -48,7 +53,6 @@ function fixture(t, opts = {}) {
     if (opts.loop) app.start();
   };
   restart();
-  t.after(() => app.stop());
   const call = (method, b, from = 'console', route = 'feishu-app') =>
     flow.handle('/flow/' + route, method, new URLSearchParams(), () => b, from);
   const set = (id, fields = {}) => call('POST', sign({ action: 'feishu-app', id, ...fields }), 'client', 'window-action');
@@ -883,8 +887,10 @@ test('真实隔离工作流按档选择 agy 模型，只读发完成卡，写单
     await f.msg('me', text);
     const j = f.flow._t.jobs().at(-1);
     assert.ok(j, f.messages.at(-1).content); assert.ok(f.messages.at(-1).content.includes(j.id));
-    const until = Date.now() + 15000;
-    while (['queued', 'preparing', 'running', 'verifying', 'settling'].includes(j.status) && Date.now() < until) await new Promise(r => setTimeout(r, 20));
+    await waitFor(async () => {
+      if (['queued', 'preparing', 'running', 'verifying', 'settling'].includes(j.status) || !j.endedAt) return false;
+      return (await f.flow.usage.readAll()).some(r => r.kind === 'job' && r.id === j.id);
+    }, { timeout: 15000, step: 20 }).catch(() => {});
     assert.equal(j.status, status, j.log);
     assert.equal(j.account, 'auto'); assert.equal(j.pick.auto, true); assert.equal(j.from, 'feishu');
     return j;

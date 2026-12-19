@@ -141,17 +141,45 @@ function verify(dir, files, repo) {
   for (const db of dbs) check(db, () => database(path.join(dir, db)));
   return { ok, patchesChecked };
 }
+const RESTORE_UNITS = ['vpsc-*.timer', 'vpsc-agent.service', 'vpsc-gateway.service', 'vpsc-sync.service', 'vpsc-cloudcli.service', 'freellmapi.service'];
+function checkApplyConflicts(dir, files, home) {
+  const conflicts = [];
+  for (const rel of files) {
+    const src = path.join(dir, rel), dest = path.join(home, rel);
+    const st = fs.lstatSync(src);
+    const parts = rel.split('/');
+    let parentConflict = false;
+    for (let i = 1; i < parts.length; i++) {
+      const anc = path.join(home, ...parts.slice(0, i));
+      const ast = fs.lstatSync(anc, { throwIfNoEntry: false });
+      if (ast && !ast.isDirectory()) {
+        conflicts.push('目标父路径存在链接或文件：' + parts.slice(0, i).join('/'));
+        parentConflict = true;
+        break;
+      }
+    }
+    if (parentConflict) continue;
+    const old = fs.lstatSync(dest, { throwIfNoEntry: false });
+    if (st.isDirectory()) {
+      if (old && !old.isDirectory()) conflicts.push('目标目录存在链接或文件：' + rel);
+    } else if (old && (old.isDirectory() || old.isSymbolicLink())) {
+      conflicts.push('目标文件位置存在目录或链接：' + rel);
+    }
+  }
+  if (conflicts.length) throw Error(conflicts[0] + (conflicts.length > 1 ? `（共 ${conflicts.length} 处冲突）` : ''));
+}
 function apply(dir, files, home) {
   if (process.platform !== 'linux') throw Error('--apply 需在 VPS Linux 上运行');
+  checkApplyConflicts(dir, files, home);
   const ctl = (...args) => execFileSync('systemctl', ['--user', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  const units = ctl('list-units', '--state=active,activating,reloading', '--no-legend', '--plain',
-    'vpsc-*.timer', 'vpsc-agent.service', 'vpsc-sync.service', 'vpsc-cloudcli.service', 'freellmapi.service')
+  const units = ctl('list-units', '--state=active,activating,reloading', '--no-legend', '--plain', ...RESTORE_UNITS)
     .trim().split('\n').filter(Boolean).map(l => l.trim().split(/\s+/)[0]);
   if (units.length) { console.log('写回前停止 ' + units.join(' ')); ctl('stop', ...units); }
   for (const rel of files) {
     const src = path.join(dir, rel), dest = path.join(home, rel), st = fs.statSync(src);
     const old = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (st.isDirectory()) {
+      // 写入前已整批核对；这里留着防预检后目标被换掉
       if (old && !old.isDirectory()) throw Error('目标目录存在链接或文件：' + rel);
       if (!old) fs.mkdirSync(dest, { mode: 0o700 });
     } else {
@@ -202,4 +230,4 @@ async function main(args, readPass = password) {
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 if (require.main === module) main(process.argv.slice(2)).catch(e => { console.error(e.message); process.exitCode = 1; });
-module.exports = { main, decrypt, verify, database, deviceID, password };
+module.exports = { main, decrypt, verify, database, deviceID, password, apply, checkApplyConflicts, RESTORE_UNITS };

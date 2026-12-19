@@ -105,6 +105,108 @@ function setupControlPlane(t, opts = {}) {
   };
 }
 
+test('逐单节点的 Code 创建、发送与审批都要窗口确认，转发的签名覆盖最终指令', async t => {
+  const { codeWindow, windowSigner } = require('../../local/window-sign.js');
+  const { acceptAction } = require('../../local/node-approval.js');
+  const { codeAction } = require('../window-proof.js');
+  const dir = mkTemp(t), signer = windowSigner(dir);
+  const h = setupControlPlane(t, { codeWindow: codeWindow(dir) });
+  t.after(() => h.cleanup());
+  await h.registerNode('win', { platform: 'win32', extra: { requiresApproval: true } });
+  const p = '/flow/code/session';
+  const sign = b => ({ ...b, windowProof: signer.sign(codeAction('code-request', p, b)) });
+  const create = { action: 'create', env: 'node:win', project: 'demo', executor: 'claude', permMode: 'ask' };
+  assert.equal((await h.post(p, create))[0], 403);
+  assert.equal((await h.post(p, { ...sign(create), permMode: 'auto' }))[0], 403);
+  const [status, session] = await h.post(p, sign(create));
+  assert.equal(status, 200);
+  const id = session.id, send = { action: 'send', id, text: '先看一下' };
+  assert.equal((await h.post(p, send))[0], 403);
+  const fromWindow = sign(send);
+  assert.equal((await h.post(p, fromWindow))[0], 200);
+  assert.equal((await h.post(p, fromWindow))[0], 403);
+  const [turn] = (await h.nodePost('win', 'poll', { running: [] })).codeTurns;
+  const verify = (kind, value) => acceptAction(dir, signer.publicKey, codeAction(kind, 'win', value), value.windowProof);
+  assert.throws(() => verify('code-turn', { ...turn, prompt: '改成任意命令' }), /签名/);
+  verify('code-turn', turn);
+  const run = { sessionId: id, turnN: turn.turnN, seq: turn.seq };
+  const aid = 'ap-window-1', qid = 'qa-window-1';
+  const decision = async (b, waitingId) => {
+    assert.equal((await h.post(p, b))[0], 403);
+    assert.equal((await h.post(p, sign(b)))[0], 200);
+    const poll = await h.nodePost('win', 'poll', { running: [], codeRunning: [{ ...run, waitingId }] });
+    const item = poll.codeDecisions.find(d => d.id === waitingId);
+    assert.ok(item?.windowProof);
+    assert.throws(() => verify('code-decision', { ...item, seq: 99 }), /签名/);
+    verify('code-decision', item);
+    return item;
+  };
+  await h.nodePost('win', 'events', { ...run, kind: 'code', items: [
+    { evSeq: 1, at: h.clock(), op: 'approval', approval: { aid, turnN: 1, tool: 'Bash', kind: 'execute',
+      title: 'npm test', detail: 'npm test', command: 'npm test', options: ['allow', 'reject'], createdAt: h.clock() } },
+  ] });
+  assert.equal((await decision({ action: 'approve', id, aid, decision: 'allow' }, aid)).decision, 'allow');
+  await h.nodePost('win', 'events', { ...run, kind: 'code', items: [
+    { evSeq: 2, at: h.clock(), op: 'approval_done', aid },
+    { evSeq: 3, at: h.clock(), op: 'question', question: { qid, turnN: 1, createdAt: h.clock(),
+      questions: [{ id: 'q', header: '选项', question: '哪一种？', multiSelect: false, options: [{ label: 'A', description: '快' }] }] } },
+  ] });
+  assert.deepEqual((await decision({ action: 'answer', id, qid, answers: { q: 'A' } }, qid)).answers, { q: 'A' });
+});
+
+test('窗口即时操作的防重放记录十分钟后清掉，开跑批准记录留三天，坏行丢弃，总条数有上限', t => {
+  const { windowSigner } = require('../../local/window-sign.js');
+  const { acceptAction, NONCE_MAX } = require('../../local/node-approval.js');
+  const { codeAction } = require('../window-proof.js');
+  const dir = mkTemp(t), signer = windowSigner(dir), file = path.join(dir, 'code-request-nonces.json');
+  const act = codeAction('code-request', '/flow/code/session', { action: 'send', id: 'cs1', text: '看看' });
+  const now = Date.now(), first = signer.sign(act);
+  acceptAction(dir, signer.publicKey, act, first, now);
+  assert.throws(() => acceptAction(dir, signer.publicKey, act, first, now + 1000), /重放/);
+  fs.writeFileSync(file, JSON.stringify({ stale: { at: now - 11 * 60e3, action: 'code-request' },
+    approve: { at: now - 2 * 864e5, hash: 'h', attempt: 1, count: 1 }, bad: { at: 'x' }, fresh: { at: now - 60e3, action: 'code-request' } }));
+  const second = signer.sign(act);
+  acceptAction(dir, signer.publicKey, act, second, now);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).sort(), ['approve', 'fresh', second.nonce].sort());
+  fs.writeFileSync(file, JSON.stringify(Object.fromEntries(Array.from({ length: NONCE_MAX }, (_, i) => ['n' + i, { at: now, action: 'code-request' }]))));
+  assert.throws(() => acceptAction(dir, signer.publicKey, act, signer.sign(act), now), /过多/);
+});
+
+test('逐单节点的 Code 会话里，已配对手机的追问和拒绝由控制面按同一绑定签名，未配对手机仍被拦', async t => {
+  const { codeWindow, windowSigner } = require('../../local/window-sign.js');
+  const { acceptAction } = require('../../local/node-approval.js');
+  const { codeAction } = require('../window-proof.js');
+  const dir = mkTemp(t), signer = windowSigner(dir);
+  const h = setupControlPlane(t, { codeWindow: codeWindow(dir) });
+  t.after(() => h.cleanup());
+  await h.registerNode('win', { platform: 'win32', extra: { requiresApproval: true } });
+  const p = '/flow/code/session';
+  const sign = b => ({ ...b, windowProof: signer.sign(codeAction('code-request', p, b)) });
+  const [, session] = await h.post(p, sign({ action: 'create', env: 'node:win', project: 'demo', executor: 'claude', permMode: 'ask' }));
+  const id = session.id, send = { action: 'send', id, text: '手机上追问一句' };
+  h.phones.delete(h.phoneId);
+  assert.equal((await h.post(p, send, 'phone'))[0], 403);
+  h.phones.add(h.phoneId);
+  const [status, sent] = await h.post(p, send, 'phone');
+  assert.equal(status, 200, sent.error);
+  const [turn] = (await h.nodePost('win', 'poll', { running: [] })).codeTurns;
+  const verify = (kind, value) => acceptAction(dir, signer.publicKey, codeAction(kind, 'win', value), value.windowProof);
+  assert.equal(turn.sessionId, id);
+  assert.throws(() => verify('code-turn', { ...turn, permMode: 'bypass' }), /签名/);
+  verify('code-turn', turn);
+  const run = { sessionId: id, turnN: turn.turnN, seq: turn.seq }, aid = 'ap-phone-1';
+  await h.nodePost('win', 'events', { ...run, kind: 'code', items: [
+    { evSeq: 1, at: h.clock(), op: 'approval', approval: { aid, turnN: 1, tool: 'Bash', kind: 'execute',
+      title: 'npm test', detail: 'npm test', command: 'npm test', options: ['allow', 'reject'], createdAt: h.clock() } },
+  ] });
+  assert.equal((await h.post(p, { action: 'approve', id, aid, decision: 'reject', reason: '先别跑' }, 'phone'))[0], 200);
+  const poll = await h.nodePost('win', 'poll', { running: [], codeRunning: [{ ...run, waitingId: aid }] });
+  const item = poll.codeDecisions.find(d => d.id === aid);
+  assert.equal(item.decision, 'reject');
+  assert.throws(() => verify('code-decision', { ...item, decision: 'allow' }), /签名/);
+  verify('code-decision', item);
+});
+
 test('节点会话一轮收发、流式事件去重、任务清单、/context 分项、续接与停止', async (t) => {
   const h = setupControlPlane(t);
   t.after(() => h.cleanup());
@@ -740,7 +842,7 @@ test('手机 Code 本机节点能核对普通文件，目录、链接和展示�
   const { codeTurns: [spec] } = await h.nodePost(node, 'poll', { running: [] });
   const dir = path.join(h.home, 'worker');
   fs.mkdirSync(dir);
-  const runner = require('../../local/node-code-session.js').createNodeCodeSessions({
+  const runner = require('./fixtures/window.js').approvedCodeRunner({
     dir, owner: h.home, gitBin: 'unused', post: (route, payload) => h.nodePost(node, route, payload),
   });
   t.after(async () => { await runner.stop(); await h.cleanup(); });
@@ -1084,9 +1186,16 @@ test('节点会话改动 / 文件 / 预览 / 撤销 / 回到这里 / 编辑重�
   assert.match(vSess.hint, /快照/);
 
   // 2. files / file 走节点 codeReads + /node/code-read 通道
+  async function pollRead(kind) {
+    const end = Date.now() + 5000;
+    const poll = () => h.nodePost('worker', 'poll', { running: [] });
+    let p = await poll();
+    while (!p.codeReads?.length && Date.now() < end) { await delay(10); p = await poll(); }
+    assert.ok(p.codeReads?.length, '节点未收到 ' + kind + ' 读取请求');
+    return p;
+  }
   const filesReq = h.get('/flow/code/files', { id: b.id, tree: '1' });
-  await delay(20);
-  const pFiles = await h.nodePost('worker', 'poll', { running: [] });
+  const pFiles = await pollRead('files');
   assert.equal(pFiles.codeReads.length, 1);
   assert.equal(pFiles.codeReads[0].kind, 'files');
   await h.nodePost('worker', 'code-read', {
@@ -1098,8 +1207,7 @@ test('节点会话改动 / 文件 / 预览 / 撤销 / 回到这里 / 编辑重�
   assert.equal(filesRes.files[0].changed, true);
 
   const fileReq = h.get('/flow/code/file', { id: b.id, path: 'src/a.js' });
-  await delay(20);
-  const pFile = await h.nodePost('worker', 'poll', { running: [] });
+  const pFile = await pollRead('file');
   assert.equal(pFile.codeReads[0].kind, 'file');
   await h.nodePost('worker', 'code-read', {
     id: pFile.codeReads[0].id, ok: true,
@@ -1312,11 +1420,13 @@ test('UX-C ①a 新节点：按轮快照随结果回来，撤销 / 回到这里 
 
   // 看这一轮差异：节点按快照算
   const vReq = h.get('/flow/code/view', { id: b.id, scope: 'turn', turn: '2' });
-  await viaNode(vReq, 'session-view', { scope: 'turn', turn: 2, isGit: true, canRevert: true, fileList: [{ path: 'src/b.js' }] }, (r) => {
+  await viaNode(vReq, 'session-view', { scope: 'turn', turn: 2, isGit: true, canRevert: true, fileList: [{ path: 'src/b.js' }],
+    patch: 'diff --git a/.env b/.env\n+private-value\ndiff --git a/src/b.js b/src/b.js\n+visible\n' }, (r) => {
     assert.equal(r.session.turns[1].startCommit, D);
     assert.equal(r.turn, 2);
   });
   assert.equal((await vReq)[1].fileList[0].path, 'src/b.js');
+  assert.equal((await vReq)[1].patch, 'diff --git a/src/b.js b/src/b.js\n+visible\n');
 
   // 按轮撤销
   const rtReq = h.post('/flow/code/revert', { action: 'revert-turn', id: b.id, turn: 1 });

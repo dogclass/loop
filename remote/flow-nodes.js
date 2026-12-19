@@ -32,7 +32,7 @@ function actFrom(prev = {}, a, t) {
   return { ...step, tools: a.tools ?? prev.tools ?? 0, files: a.files ?? prev.files ?? 0, seen: t - (a.quietMs || 0),
     ...(a.alive ? { alive: t } : prev.alive && { alive: prev.alive }), ...(a.busy !== undefined && { busy: a.busy }), ...(a.blind && { blind: true }) };
 }
-module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations, onReport, onNodeRemove, jobs, local, onlyNode, localName = 'vps', nodeWeights = () => ({}), setWeight, edition, prepareAccount, nodeIdleWindow, nodePriceWindow, priceScheduling, nodeSensitive, releaseAccount, onSettling, turnPrompt, resolvePending, makeSpec, startNotice, budgetNotice, finish, applySpec, applied, reportRevert, onRestore, onFreeHealth, notifyNode, referenceVersions = () => ({}), badVersions = () => ({}), offlineMinutes = () => 10, listTimeoutMs = 20000, log, save, beat, storePatch, storeTrace = (id, trace) => traces.store(dir, id, trace), now = Date.now }) {
+module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations, onReport, onNodeRemove, jobs, local, onlyNode, localName = 'vps', nodeWeights = () => ({}), setWeight, edition, prepareAccount, nodeIdleWindow, nodePriceWindow, priceScheduling, nodeSensitive, isMerging = () => false, releaseAccount, onSettling, turnPrompt, resolvePending, makeSpec, startNotice, budgetNotice, finish, applySpec, applied, reportRevert, onRestore, onFreeHealth, notifyNode, referenceVersions = () => ({}), badVersions = () => ({}), offlineMinutes = () => 10, listTimeoutMs = 20000, log, save, beat, storePatch, storeTrace = (id, trace) => traces.store(dir, id, trace), now = Date.now }) {
   const root = path.join(dir, 'nodes');
   const sessions = new Map(), pending = new Map(), waiters = new Map();
   const tokens = new Map(), lockChecks = new Map();
@@ -48,7 +48,18 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
     return { ...presence.describe(name, name === onlyNode || name === localName),
       weight: Object.hasOwn(config, name) ? config[name] : 'normal' };
   }
-  const center = require('./gateway-sync.js').coordinator(dir, now);
+  const center = require('./gateway-sync.js').coordinator(dir, now, {
+    gatewayDir: onlyNode ? require('./platform/index.js').nodeGatewayDir(dir) : dir,
+    demand(name, provider, groups) {
+      const assigned = jobs().filter(j => {
+        if (j.node !== name || !usesGateway(j)) return false;
+        const ref = j.model.slice(5);
+        return ref.startsWith('group/') ? groups[ref.slice(6)]?.some(r => r.startsWith(provider + '/'))
+          : ref.startsWith(provider + '/');
+      });
+      return { active: assigned.filter(executing).length, waiting: assigned.some(j => j.status === 'queued') };
+    },
+  });
   function names() {
     let registered = [];
     try {
@@ -628,7 +639,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       info.projects.some(p => p.id === j.project)).slice(0, slots);
     const apply = applying.map(applySpec).filter(Boolean); // flow.js 对原目录对不上的单跳改派单返回 null（该单已判失败），不下发
     const diskLow = info.disk && info.disk.free < info.disk.minimum;
-    const queued = own.filter(j => j.status === 'queued' && !j.waitingPick && !j.pendingProject && !j.pendingLock && !j.pendingAccount && !(j.batchUntil > 0));
+    const queued = own.filter(j => j.status === 'queued' && !j.waitingPick && !j.pendingProject && !j.pendingLock && !j.pendingAccount && !(j.batchUntil > 0) && !isMerging(j.id));
     const room = poll.effective;
     const ceiling = Math.min(info.concurrency, room?.n ?? info.concurrency);
     if (room) {
@@ -912,6 +923,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
   }
   async function handle(name, route, b, wait, authorized = () => Boolean(token(name))) {
     if (!authorized()) throw fault('节点令牌无效', 401);
+    proto.checkErrors(b);
     if (route === '/node/tools-inventory') {
       if (onlyNode) throw fault('仅 VPS 汇总目录版本', 403);
       const file = path.join(root, name + '.tools-inventory.json');
@@ -941,7 +953,9 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
     }
     if (route === '/node/plan-sync') {
       if (onlyNode || b?.v !== proto.V || Object.keys(b).some(k => !['v','planSync'].includes(k))) throw fault('套餐同步字段无效');
-      return { planSync: center.exchange(name, b.planSync) };
+      const planSync = center.exchange(name, b.planSync);
+      if (planSync.offline) throw fault('节点没有已授权的合账套餐', 403);
+      return { planSync };
     }
     if (route === '/node/hello') {
       proto.checkHello(b);
@@ -1316,7 +1330,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       return;
     }
     if (req.method !== 'POST') return send(res, 405, { error: '节点接口需要 POST' });
-    const limit = route === '/node/result' ? 64 << 20 : route === '/node/file-check' || route === '/node/view-check' || route === '/node/code-read' ? 32 << 20 : route === '/node/events' ? 256 << 10 : 1 << 20;
+    const limit = route === '/node/result' ? 64 << 20 : route === '/node/file-check' || route === '/node/view-check' || route === '/node/code-read' ? 32 << 20 : route === '/node/events' || route === '/node/plan-sync' ? 256 << 10 : 1 << 20;
     try {
       const chunks = []; let size = 0;
       const tooLarge = () => fault('body 超过大小上限');
@@ -1328,6 +1342,7 @@ module.exports = function nodes({ dir, catalogIds, onNominate, onListNominations
       }
       let b;
       try { b = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw fault('body JSON 格式无效'); }
+      proto.checkErrors(b); // HTTP 路径在扫描整份回执里的凭据之前就截短报错
       if (route === '/node/result' || route === '/node/poll') proto.dropMessageTraces(b, route === '/node/poll', containsSecret);
       if (route === '/node/result' && Array.isArray(b?.checkpoints)) {
         for (const [index, cp] of b.checkpoints.entries()) {

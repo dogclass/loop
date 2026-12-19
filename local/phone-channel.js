@@ -171,7 +171,7 @@ function journal({ dir, platform, phone, key, now, seal, unseal }) {
   return { fresh, once, has: id => receipts.has(id), get failed() { return failed; } };
 }
 
-function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, queue, directReady }) {
+function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, queue, directReady, isApp = () => false }) {
   const clients = new Map();
   function client(phone) {
     if (!clients.has(phone)) {
@@ -217,7 +217,8 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
     // 界面文件缺失也要应答，手机才能区分「本次校验失败」和「老版本电脑」。
     let manifest;
     try { manifest = currentUI(c).manifest; } catch { manifest = []; }
-    queue(phone, { k: 'welcome', ref: msg.ref, tiers: access.tiers, manifest, direct });
+    // 浏览器配对的手机拿降过档的清单，界面不露批准、新建会话这些按钮（审计 C4-1）。
+    queue(phone, { k: 'welcome', ref: msg.ref, tiers: isApp(phone) ? access.tiers : access.browserTiers, manifest, direct });
     return true;
   }
   function assets(c, req) {
@@ -230,7 +231,7 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
 
   function legacy(phone, ref, body) {
     const c = client(phone), signal = c.stop.signal;
-    const run = () => handle('/flow/action', 'POST', null, () => body, 'relay', null, { signal });
+    const run = () => handle('/flow/action', 'POST', null, () => body, 'relay', null, { signal, phoneId: c.phoneId, app: isApp(c.phoneId) });
     // 旧网页用 ref 对应按钮和回执，没有 ref 的早期客户端仍只做随机数防重放。
     return ref ? c.log.once({ id: digest('4c:' + ref), body }, run, signal) : run();
   }
@@ -252,7 +253,9 @@ function channel({ dir, now, handle, platform, features, seal, unseal, keyOf, qu
         const raw = req.encoding === 'base64' ? Buffer.from(body, 'base64') : body;
         if (Buffer.isBuffer(raw) && raw.toString('base64') !== body) return error(400, '文件内容不完整。', 'integrity');
         const read = raw === undefined ? null : () => raw;
-        const r = await handle(p, method, new URLSearchParams(query), read, 'phone', null, { signal, headers, phoneId: c.phoneId, step: timer?.step });
+        // app：本机配对记录说这台是回环 App 配的（审计 C4-1），不看手机发来的任何字段。
+        const r = await handle(p, method, new URLSearchParams(query), read, 'phone', null,
+          { signal, headers, phoneId: c.phoneId, app: isApp(c.phoneId), step: timer?.step });
         if (signal.aborted) return access.revoked();
         if (!r) return error(404, '没有这个功能', 'missing');
         if (r[0] === 403) return access.pcOnly(r[1]?.error, r[1]?.usable,

@@ -124,8 +124,8 @@ async function removeAiAccounts(tool, slot) {
   AI.busy[tool] = true;
   try {
     const title = slot ? `移除 ${AI_NAME[tool]} 账号 ${slot}` : `移除 ${AI_NAME[tool]} 全部重复账号（${rows.length} 个）`;
-    const names = rows.map((a) => esc(a.slot + (a.duplicateOf ? `（同 ${a.duplicateOf}）` : ''))).join('、');
-    if (!await ask(title, { text: names + '<br>会退出所选账号的登录，文件移到回收站保留 30 天。', ok: '移除' })) return;
+    const names = rows.map((a) => a.slot + (a.duplicateOf ? `（同 ${a.duplicateOf}）` : '')).join('、');
+    if (!await ask(title, { text: names + '\n会退出所选账号的登录，文件移到回收站保留 30 天。', ok: '移除' })) return;
     const failures = [];
     for (const a of rows) {
       try {

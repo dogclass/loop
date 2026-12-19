@@ -1,5 +1,5 @@
 'use strict';
-const { capsOf } = require('./executor-caps.js');
+const { capsOf, dropGatewayEnv } = require('./executor-caps.js');
 // Codex / 反重力的多账号 + 额度，三家（Claude / Codex）的用量统计。
 //
 // 账号约定（和 Claude 的 ~/.claude-名字 同一个思路，各账号凭证互不覆盖、可以同时开着）：
@@ -78,7 +78,7 @@ module.exports.parseAgyUsage = parseAgyUsage;
 module.exports.claudeCost = claudeCost; // 成本月账也按这张价目估
 
 function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat, clearClaudeQuota, balanceRequest,
-  loop = false, agyUsageCmd = null, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
+  loop = false, agyUsageCmd = null, spawn: spawnFn = spawn, platform = hostPlatform, features = require('./features.js').enabled(loop ? 'loop' : undefined), loginConsole = platform.loginConsole, accountProfileIssue = platform.accountProfileIssue, log = console.log, beat = () => {} }) {
   const { presets, readKey, storeDir } = require('./opencode-auth.js');
   const authStore = storeDir(HOME, loop && process.env.XDG_DATA_HOME);
   const providerKey = provider => readKey(authStore, provider);
@@ -192,7 +192,12 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       }
       // MCP 配置共用一份：协同卡片里「反重力能叫 Codex」开一次，所有反重力账号都生效
       const mcp = path.join(HOME, '.gemini/config/mcp_config.json');
-      if (!fs.existsSync(mcp)) { await fsp.mkdir(path.dirname(mcp), { recursive: true }); await fsp.writeFile(mcp, '{"mcpServers":{}}\n'); }
+      if (!fs.existsSync(mcp)) {
+        await fsp.mkdir(path.dirname(mcp), { recursive: true });
+        // 建目录期间另一账号或插件页可能已写好配置，只允许首次创建。
+        try { platform.privateWrite(mcp, '{"mcpServers":{}}\n', { exclusive: true }); }
+        catch (e) { if (e.code !== 'EEXIST' || !fs.statSync(mcp).isFile()) throw e; }
+      }
       await fsp.symlink(mcp, path.join(h, '.gemini/config/mcp_config.json')).catch(() => {});
     }
     return { ok: true, slot: name };
@@ -205,7 +210,9 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       const bin = loop ? cli('codex') : CODEX;
       if (!bin) return resolve({ error: '本机找不到 Codex，请在节点设置中选择程序' });
       const [exe, args] = platform.accountCommand(bin, ['app-server']);
-      const p = spawn(exe, args, { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, CODEX_HOME: home }, windowsHide: true }); // 回环在 Windows 上查额度时不弹控制台窗口
+      const env = dropGatewayEnv({ ...process.env }, true);
+      env.CODEX_HOME = home;
+      const p = spawnFn(exe, args, { stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true }); // 回环在 Windows 上查额度时不弹控制台窗口
       const got = {}; let buf = '';
       // Windows 上经 codex.cmd 起时 p 是 cmd.exe，只杀它会把 app-server 留成残留进程：整树结束
       const done = (err) => { clearTimeout(timer); try { if (platform.processGroup === false && p.pid) platform.killTree(p.pid); else p.kill(); } catch { /* 已退出 */ } resolve(err ? { error: err } : got); };
@@ -349,6 +356,21 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
 
   // ------------------------------------------------------------ 统计（增量读）
   const files = new Map(); // 绝对路径 -> { off, recs: Map(key -> rec), ctx }
+  const readLocks = new Map(); // 按文件路径串行，避免并发重复读取同一增量段
+  const lockKeyOf = (file) => {
+    const r = path.resolve(String(file));
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  function withReadLock(file, fn) {
+    const key = lockKeyOf(file);
+    const prev = readLocks.get(key) || Promise.resolve();
+    const next = prev.then(fn);
+    const tail = next.catch(() => { /* 上一次读取失败不阻塞后续调用，避免未处理拒绝 */ }).finally(() => {
+      if (readLocks.get(key) === tail) readLocks.delete(key);
+    });
+    readLocks.set(key, tail);
+    return next;
+  }
   async function walk(dir, re, out, depth = 0) {
     let es; try { es = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of es) {
@@ -358,25 +380,27 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
     }
   }
   async function readNew(file, onLine) {
-    const st = await fsp.stat(file);
-    let f = files.get(file);
-    if (!f || st.size < f.off) { f = { off: 0, recs: new Map(), ctx: {} }; files.set(file, f); }
-    if (st.size === f.off) return f;
-    const fh = await fsp.open(file, 'r');
-    try {
-      const len = Math.min(st.size - f.off, 64 << 20);
-      const b = Buffer.alloc(len);
-      await fh.read(b, 0, len, f.off);
-      const last = b.lastIndexOf(10);
-      if (last < 0) return f;
-      for (const line of b.subarray(0, last).toString('utf8').split('\n')) {
-        if (!line) continue;
-        let o; try { o = JSON.parse(line); } catch { continue; }
-        onLine(o, f);
-      }
-      f.off += last + 1;
-    } finally { await fh.close(); }
-    return f;
+    return withReadLock(file, async () => {
+      const st = await fsp.stat(file);
+      let f = files.get(file);
+      if (!f || st.size < f.off) { f = { off: 0, recs: new Map(), ctx: {} }; files.set(file, f); }
+      if (st.size === f.off) return f;
+      const fh = await fsp.open(file, 'r');
+      try {
+        const len = Math.min(st.size - f.off, 64 << 20);
+        const b = Buffer.alloc(len);
+        await fh.read(b, 0, len, f.off);
+        const last = b.lastIndexOf(10);
+        if (last < 0) return f;
+        for (const line of b.subarray(0, last).toString('utf8').split('\n')) {
+          if (!line) continue;
+          let o; try { o = JSON.parse(line); } catch { continue; }
+          onLine(o, f);
+        }
+        f.off += last + 1;
+      } finally { await fh.close(); }
+      return f;
+    });
   }
   async function claudeRecs() {
     const out = [];
@@ -474,7 +498,7 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       ...(platform.windows && { reapDir: (tool, dir) => platform.reapAccount(tool, cli(tool), dir) }) }), homeOf, slotPaths, current, log, beat,
     unavailable,
     names: (tool) => capsOf(tool).accounts.homeEnv === 'CLAUDE_CONFIG_DIR' ? listSlotNames() : slotNames(tool),
-    busy: (tool, slot) => flow?.accountInUse(tool, slot) || (capsOf(tool).accounts.homeEnv === 'CLAUDE_CONFIG_DIR' && busyChat?.(slot)),
+    busy: (tool, slot) => flow?.accountInUse(tool, slot) || (capsOf(tool).roles.includes('master') && busyChat?.(slot, tool)),
     clear(tool, slot) {
       const key = tool + ':' + slot;
       qCache.delete(key);
@@ -588,5 +612,5 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
   function duplicateMap(tool) {
     try { return Object.fromEntries(dedupe.preview(tool).accounts.filter((a) => a.duplicateOf).map((a) => [a.slot, a.duplicateOf])); } catch { return {}; }
   }
-  return { handle, current, homeOf, list, quota, groupForModel, duplicateMap, removeAccount, cleanAccountTrash: dedupe?.clean };
+  return { handle, current, homeOf, list, quota, groupForModel, duplicateMap, removeAccount, cleanAccountTrash: dedupe?.clean, _t: { readNew, codexRpc } };
 };

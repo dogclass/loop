@@ -728,6 +728,7 @@ label.lps-field > input[type="checkbox"] { order: -1; flex: none; margin: 3px 0 
 .lps-key .mono { word-break: break-all; }
 .lps-li .lps-acts { margin-left: auto; flex-wrap: wrap; max-width: 100%; gap: 4px; }
 .lps-li .lps-acts .btn { margin-left: 0; }
+.lps-li .lps-hooks { flex: 1 0 100%; margin: 0; }
 #lps-cloud-adv summary { cursor: pointer; color: var(--muted); font-size: var(--fs-ui); }
 #lps-cloud-adv > * + * { margin-top: 8px; }
 .lps-sw p { margin: 2px 0 0; color: var(--muted); font-size: var(--fs-ui); }

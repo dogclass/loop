@@ -8,23 +8,15 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const flowChat = require('../flow-chat.js');
 const createCodeSession = require('../code-session.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function rmDir(dir) {
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
 }
 // 临时目录等整个文件跑完再删（t.after 按注册顺序跑，目录会先于关进程被删，Windows 上 EBUSY）
 const tmpDirs = [];
 after(async () => { for (const d of tmpDirs) await fsp.rm(d, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }).catch(() => { /* 尽力清理 */ }); });
-async function until(fn, msg = '等待超时') {
-  const end = Date.now() + 8000;
-  while (Date.now() < end) {
-    const v = await fn();
-    if (v) return v;
-    await sleep(20);
-  }
-  assert.fail(msg);
-}
+const until = (fn, msg = '等待超时') => waitFor(fn, { timeout: 8000, step: 20, message: msg });
 
 // ============================================================================
 // 主控对话（/flow/chat）草稿箱测试

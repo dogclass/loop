@@ -41,7 +41,7 @@ function req(method, p, body) {
   return new Promise((resolve, reject) => {
     let token = '';
     try { token = (localControl ? platform.privateRead(TOKEN_FILE) : fs.readFileSync(TOKEN_FILE, 'utf8')).trim(); } catch { return reject(new Error('读不到工作流桥专用令牌，请更新并启动 VPS 控制台服务')); }
-    const data = body ? JSON.stringify(method === 'POST' && !p.startsWith('/board/') ? { from: 'claude', ...body, via: ['agy', '反重力'].includes(process.env.VPSC_FLOW_VIA) ? '反重力' : body.via || process.env.VPSC_FLOW_VIA || 'Claude 终端 / 工作台', ...(process.env.VPSC_FLOW_CHAT ? { chat: process.env.VPSC_FLOW_CHAT } : {}) } : body) : null;
+    const data = body ? JSON.stringify(method === 'POST' && !p.startsWith('/board/') ? { ...body, from: 'claude', via: ['agy', '反重力'].includes(process.env.VPSC_FLOW_VIA) ? '反重力' : body.via || process.env.VPSC_FLOW_VIA || 'Claude 终端 / 工作台', ...(process.env.VPSC_FLOW_CHAT ? { chat: process.env.VPSC_FLOW_CHAT } : {}) } : body) : null;
     const r = http.request({ host: '127.0.0.1', port: PORT, method, path: p, headers: { 'x-vpsc-token': token, ...(data ? { 'content-type': 'application/json' } : {}) }, timeout: p === '/flow/action' && body?.action === 'handoff' ? WAIT_MS : 30e3 }, (res) => {
       res.setEncoding?.('utf8');
       let s = ''; res.on('data', (d) => { s += d; });
@@ -352,10 +352,6 @@ const TOOLS = [
         level: { type: 'string', enum: ['light', 'mid', 'heavy'] },
         needs_approval: { type: 'boolean' },
         check: { type: 'string', description: '检查命令（可选）：通过就不派单，没通过才派' },
-        ...(localControl && {
-          kind: { type: 'string', enum: ['job', 'code'], description: 'job=到点派一单（默认）；code=到点新开一个 Code 会话（只用 claude / codex / agy；直接在项目目录里改，不走副本和批准）' },
-          perm_mode: { type: 'string', enum: ['auto', 'auto-edit', 'ask', 'plan'], description: 'kind=code 时的权限档，默认 auto；本机不是 git 仓库时到点自动降成 ask' },
-        }),
       },
       required: ['action'],
     },
@@ -838,10 +834,12 @@ async function runTool(rid, name, a) {
       return s.list.length ? s.list.map(schedLine).join('\n') : '还没有定时任务';
     }
     if (a.action === 'add' || a.action === 'update') {
+      if (a.kind === 'code') throw Error('请在控制台设置定时 Code 会话');
       let b = { ...a };
       if (a.action === 'update') {
         const old = (await req('GET', '/flow/schedules')).list.find((x) => x.id === a.id);
         if (!old) throw new Error('没有这个定时任务：' + a.id);
+        if (old.kind === 'code') throw Error('请在控制台设置定时 Code 会话');
         const w = old.when;
         const timeGiven = a.at !== undefined || a.every_minutes !== undefined;
         b = { title: old.title, ...(old.kind && { kind: old.kind }), ...old.job, ...(timeGiven ? (a.at !== undefined && a.days === undefined && w.kind === 'daily' ? { days: w.days } : {}) : w.kind === 'every' ? { every_minutes: w.mins } : { at: w.at, days: w.days }), ...a };

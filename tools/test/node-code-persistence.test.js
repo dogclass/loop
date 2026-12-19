@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createNodeCodeSessions } = require('../../local/node-code-session.js');
+const { approvedCodeRunner: createNodeCodeSessions } = require('../../remote/test/fixtures/window.js');
 
 const spec = {
   sessionId: 'cs1234567890', turnN: 1, seq: 1, project: 'demo', subdir: '',
@@ -37,6 +37,166 @@ function waitForStage(runner, ready, results) {
   return Promise.race([ready, task.then(() => { throw Error(results.at(-1)?.errText || '未进入预期阶段就已结束'); })]);
 }
 
+test('逐单 Code 在执行前核对窗口签名，伪造的轮次、批准和回答不能越过等待', async t => {
+  const { root, dir, project } = projectDirs();
+  const { codeAction } = require('../../remote/window-proof.js');
+  const sign = require('../../remote/test/fixtures/window.js').testWindow(dir);
+  const cfg = { name: 'win', projects: [{ id: spec.project, path: project }] };
+  const signed = (kind, value, at) => ({ ...value, windowProof: sign(codeAction(kind, cfg.name, value), at).windowProof });
+  const results = [];
+  let mode = 'window';
+  const runner = require('../../local/node-code-session.js').createNodeCodeSessions({
+    dir, owner: root, hostPlatform: 'win32', publicKey: sign.publicKey, gitBin: 'unused',
+    executionMode: () => mode,
+    post: async (route, b) => { if (route === 'result') results.push(b); },
+  });
+  closeProjectAfter(t, root, runner);
+  const d = runner._t.driver;
+  const probe = t.mock.method(d, 'ensurePermProbed', async () => {});
+  t.mock.method(d, 'validatePermMode', () => ({ cap: {} }));
+  t.mock.method(require('../../remote/code-view.js'), 'snapshotTree', async () => ({}));
+  let approval, answer, notifyApproval, notifyQuestion;
+  const asking = new Promise(resolve => { notifyApproval = resolve; });
+  const choosing = new Promise(resolve => { notifyQuestion = resolve; });
+  const run = t.mock.method(d, 'runTurn', async ctx => {
+    const a = ctx.requestApproval({ tool: 'Bash', kind: 'execute', command: 'npm test' });
+    notifyApproval(runner.running()[0].waitingId);
+    approval = await a;
+    const q = ctx.requestQuestion([{ id: 'q', question: '继续？' }]);
+    notifyQuestion(runner.running()[0].waitingId);
+    answer = await q;
+    return {};
+  });
+  const good = signed('code-turn', spec);
+  for (const bad of [spec, { ...good, permMode: 'auto' }, { ...good, prompt: '任意命令' },
+    { ...good, sessionAllows: ['tool:Bash'] }, signed('code-turn', spec, Date.now() - 180000)]) {
+    runner.startTurn(bad, cfg);
+    assert.equal(runner.hasActive(), false);
+    assert.match(results.at(-1).errText, /签名|时间无效/);
+  }
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal(runner._t.dedupSet.size, 0);
+  runner.startTurn(good, cfg);
+  const aid = await waitForStage(runner, asking, results);
+  mode = 'bwrap'; // 原来这轮在 Windows 上，节点设置变化也不能让决定免签。
+  const turn = { sessionId: spec.sessionId, turnN: 1, seq: 1 };
+  const bare = { ...turn, id: aid, kind: 'approval', decision: 'allow' };
+  const allow = signed('code-decision', bare);
+  runner.applyDecisions([bare, { ...allow, decision: 'allow_session' }, { ...allow, seq: 2 }]);
+  assert.equal(runner._t.pendingApprovals.has(aid), true);
+  runner.applyDecisions([allow]);
+  const qid = await waitForStage(runner, choosing, results);
+  assert.equal(approval.decision, 'allow');
+  const choice = signed('code-decision', { ...turn, id: qid, kind: 'question', answers: { q: '否' } });
+  runner.applyDecisions([{ ...choice, answers: { q: '是' } }]);
+  assert.equal(runner._t.pendingQuestions.has(qid), true);
+  runner.applyDecisions([choice]);
+  await Promise.all(runner.tasks());
+  assert.deepEqual(answer.answers, { q: '否' });
+  assert.equal(results.at(-1).status, 'completed');
+  runner.startTurn(good, cfg);
+  runner.startTurn({ ...spec, seq: 2 }, { ...cfg, isolation: 'bwrap' });
+  assert.match(results.at(-1).errText, /沙箱不可用/);
+  assert.equal(run.mock.callCount(), 1);
+});
+
+test('无人值守 Code 的探测和正式进程都经 bwrap，临时家目录与批准桥按轮清理，沙箱失败不降级', async t => {
+  const { root, dir, project } = projectDirs();
+  const http = require('node:http');
+  const { PassThrough } = require('node:stream');
+  const { EventEmitter } = require('node:events');
+  const ref = path.join(root, 'ref');
+  fs.mkdirSync(ref);
+  fs.mkdirSync(path.join(project, '.git'));
+  fs.mkdirSync(path.join(root, '.claude'));
+  const secret = 'fake-credential-for-test-only';
+  fs.writeFileSync(path.join(root, '.claude', '.credentials.json'), JSON.stringify({ accessToken: secret }));
+  const cfg = { name: 'linux', isolation: 'bwrap', resourceLimits: { cpuSeconds: 600 },
+    projects: [{ id: spec.project, path: project }, { id: 'ref', path: ref }] };
+  // 在 Windows 上也检查 Linux 命令构造。只替换系统边界，不要求测试机安装 bwrap 或有监听权限。
+  for (const name of ['getuid', 'getgid']) if (!process[name]) {
+    process[name] = () => 1000;
+    t.after(() => { delete process[name]; });
+  }
+  const sockets = [], calls = [], results = [], events = [];
+  let fail = false, perm, prompt = '';
+  t.mock.method(http.Server.prototype, 'listen', function(socket, done) {
+    if (fail) throw Error('测试代理启动失败');
+    sockets.push(socket);
+    queueMicrotask(done);
+    return this;
+  });
+  t.mock.method(require('../../remote/code-view.js'), 'snapshotTree', async () => ({}));
+  const runner = require('../../local/node-code-session.js').createNodeCodeSessions({
+    dir, owner: root, hostPlatform: 'linux', executionMode: () => 'bwrap', gitBin: 'unused',
+    codeBins: { claude: { cmd: process.execPath, args: ['--test-cli'] } },
+    codeExecFileSync(exe, args, opts) {
+      calls.push({ exe, args, opts });
+      return '2.1.3 --permission-mode <mode> (default, auto) --permission-prompt-tool';
+    },
+    codeSpawn(exe, args, opts) {
+      calls.push({ exe, args, opts });
+      const p = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+      const main = args.includes('--mcp-config');
+      if (main) {
+        perm = JSON.parse(fs.readFileSync(args[args.indexOf('/run/vpsc-code-perm.json') - 1], 'utf8'));
+        p.stdin.on('data', b => { prompt += b.toString(); });
+      }
+      queueMicrotask(() => {
+        p.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', tools: ['Read'], session_id: 's-1' }) + '\n');
+        if (main) p.stdout.write(JSON.stringify({ type: 'result', result: '正常回复' }) + '\n');
+        p.emit('close', 0);
+      });
+      return p;
+    },
+    post: async (route, b) => { if (route === 'result') results.push(b); else if (route === 'events') events.push(...b.items); },
+  });
+  closeProjectAfter(t, root, runner);
+  assert.equal(await runner.probeCaps(), null);
+  assert.equal(calls.length, 0);
+  runner.startTurn({ ...spec, refProjects: ['ref'] }, cfg);
+  await Promise.all(runner.tasks());
+  assert.equal(results[0].status, 'completed', results[0].errText);
+  assert.equal(prompt, spec.prompt);
+  assert.ok(events.some(e => e.op === 'text' && e.text === '正常回复'));
+  assert.equal(calls.length, 3);
+  assert.ok(calls[0].args.includes('--help'));
+  assert.ok(calls[1].args.includes('--no-session-persistence'));
+  const { args } = calls[2];
+  const after = (a, k) => a[a.indexOf(k) + 1];
+  for (const { exe, args: a, opts } of calls) {
+    assert.equal(exe, '/usr/bin/prlimit');
+    assert.equal(after(a, '--'), '/usr/bin/bwrap');
+    assert.ok(a.includes('--unshare-net') && a.includes('--clearenv') && a.includes('--cpu=600:601'));
+    assert.equal(a[a.indexOf(project) - 1], a === args ? '--bind' : '--ro-bind');
+    assert.equal(after(a, project), '/work');
+    assert.equal(a[a.indexOf(path.join(project, '.git')) - 1], '--ro-bind');
+    assert.equal(a[a.indexOf(ref) - 1], '--ro-bind');
+    assert.equal(after(a, ref), '/run/vpsc-refs/0');
+    assert.equal(after(a, '--chdir'), a === args ? '/work' : '/tmp');
+    assert.ok(a.indexOf('--test-cli') > a.indexOf('/run/vpsc-relay.js'));
+    assert.equal(opts.cwd, '/');
+    assert.equal(opts.shell, false);
+    assert.deepEqual(opts.env, require('../../remote/sandbox.js').cleanEnv);
+    assert.equal(a.includes(root) || a.includes(dir) || a.includes(secret), false);
+  }
+  assert.equal(after(args, '--add-dir'), '/run/vpsc-refs/0');
+  assert.equal(after(args, 'CLAUDE_CONFIG_DIR'), '/home/worker/claude');
+  assert.equal(perm.sessionId, spec.sessionId);
+  assert.equal(perm.callbackUrl, 'http://unix/code-perm');
+  assert.match(perm.token, /^[0-9a-f]{48}$/);
+  assert.ok(!JSON.stringify(args).includes(perm.token));
+  assert.equal(sockets.length, 2);
+  assert.equal(after(args, sockets[1]), '/run/vpsc-code-perm.sock');
+  assert.equal(fs.existsSync(path.dirname(sockets[1])), false);
+  fail = true;
+  runner.startTurn({ ...spec, seq: 2 }, cfg);
+  await Promise.all(runner.tasks());
+  assert.equal(results[1].status, 'failed');
+  assert.match(results[1].errText, /测试代理启动失败/);
+  assert.equal(calls.length, 3);
+});
+
 function setup(t, raw) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-dedup-'));
   const file = path.join(dir, 'code-dedup.json'), posted = [];
@@ -62,9 +222,21 @@ test('R1211-B2 去重写入或同步失败不启动，不污染已记录的内�
   const saved = '{"keys":["cs1234567890:1:2"]}';
   for (const op of ['renameSync', 'fsyncSync']) {
     const { runner, file, posted } = setup(t, saved);
-    const mock = t.mock.method(fs, op, () => { throw Error('模拟写入失败'); });
+    // 窗口防重放记录也做 fsync，这里只让 code-dedup.json 的持久化失败。
+    const open = fs.openSync, original = fs[op];
+    let fd;
+    const opened = t.mock.method(fs, 'openSync', (p, ...args) => {
+      const result = open(p, ...args);
+      if (String(p).startsWith(file + '.')) fd = result;
+      return result;
+    });
+    const mock = t.mock.method(fs, op, (...args) => {
+      if (op === 'renameSync' ? args[1] === file : args[0] === fd) throw Error('模拟写入失败');
+      return original(...args);
+    });
     runner.startTurn(spec, {});
     mock.mock.restore();
+    opened.mock.restore();
     assert.equal(runner._t.active.size, 0);
     assert.deepEqual([...runner._t.dedupSet], ['cs1234567890:1:2']);
     assert.match(posted[0].errText, /去重.*写入/);

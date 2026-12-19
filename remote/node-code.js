@@ -13,7 +13,7 @@ const shared = [
   'platform/worker-ssh.js', 'platform/ssh-env.js', 'platform/account-lockers.ps1', 'platform/account-procs.js', 'platform/agy-credential.ps1',
   'platform/private-file.ps1', 'platform/ps-host.js', 'platform/ps-host.ps1', 'platform/proc-cpu.ps1', 'account-dedupe.js', 'ai-balance.js', 'codex-usage-files.js', 'features.js',
   'flow-acct.js', 'flow-size.js', 'gateway-core.js', 'gateway-trace.js', 'gateway-plan.js', 'gateway-sync.js', 'gateway.js', 'time.js',
-  'code-driver.js', 'acp-client.js', 'code-codex.js', 'code-perm-mcp.js', 'code-view.js', 'code-fork.js', 'flow-chat-pick.js'
+  'code-driver.js', 'acp-client.js', 'code-codex.js', 'code-perm-mcp.js', 'code-view.js', 'code-fork.js', 'flow-chat-pick.js', 'sensitive-places.js'
 ];
 function digestFiles(root, files, read = f => fs.readFileSync(path.join(root, f))) {
   const hash = createHash('sha256');

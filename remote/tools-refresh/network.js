@@ -13,7 +13,9 @@ function network({
   github,
   now = Date.now,
   wait = sleep,
-  budget = github.budget
+  budget = github.budget,
+  maxCacheEntries = 500,
+  cacheTtl = 7 * day
 }) {
   const missingCommitTtl = require('../tools-policy.js').params.missingCommitDays * day;
   const cache = path.join(dir, 'tools-refresh-cache');
@@ -21,6 +23,46 @@ function network({
     recursive: true,
     mode: 0o700
   });
+  const cacheIndex = new Map();
+  let lruSeq = 0;
+  function loadCacheIndex() {
+    let files;
+    try { files = fs.readdirSync(cache); } catch { return; }
+    for (const name of files) {
+      if (name.endsWith('.tmp')) continue;
+      const full = path.join(cache, name);
+      const hit = readJson(full);
+      if (!hit || typeof hit !== 'object') {
+        try { fs.unlinkSync(full); } catch { /* 损坏缓存可能已被并发清理 */ }
+        continue;
+      }
+      const expiresAt = hit.missingUntil || ((hit.at || 0) + (hit.ttl || cacheTtl));
+      cacheIndex.set(name, { usedAt: hit.at || 0, seq: ++lruSeq, expiresAt });
+    }
+  }
+  function pruneCache(at = now()) {
+    let removed = 0;
+    for (const [name, meta] of cacheIndex) {
+      if (meta.expiresAt <= at) {
+        try { fs.unlinkSync(path.join(cache, name)); } catch { /* 到期缓存文件可能已不存在 */ }
+        cacheIndex.delete(name);
+        removed++;
+      }
+    }
+    if (maxCacheEntries > 0 && cacheIndex.size > maxCacheEntries) {
+      const sorted = [...cacheIndex.entries()].sort((a, b) => (a[1].usedAt - b[1].usedAt) || (a[1].seq - b[1].seq));
+      const excess = cacheIndex.size - maxCacheEntries;
+      for (let i = 0; i < excess; i++) {
+        const [name] = sorted[i];
+        try { fs.unlinkSync(path.join(cache, name)); } catch { /* 淘汰缓存文件可能已不存在 */ }
+        cacheIndex.delete(name);
+        removed++;
+      }
+    }
+    return removed;
+  }
+  loadCacheIndex();
+  pruneCache();
   const last = new Map();
   let remaining = budget, requests = 0;
   const exhausted = new Map();
@@ -58,11 +100,22 @@ function network({
   } = {}) {
     const host = new URL(url).hostname;
     const gh = host === 'api.github.com';
-    const file = path.join(cache, digest(JSON.stringify([url, body, raw, range])));
+    const key = digest(JSON.stringify([url, body, raw, range]));
+    const file = path.join(cache, key);
     const hit = readJson(file);
     const reportedCommit = optional === 'reportedCommit';
-    if (reportedCommit && hit?.missingUntil > now()) return null;
-    if (hit && !hit.missingUntil && now() - hit.at < ttl) return range ? Buffer.from(hit.value, 'base64') : hit.value;
+    if (reportedCommit && hit?.missingUntil > now()) {
+      cacheIndex.set(key, { usedAt: now(), seq: ++lruSeq, expiresAt: hit.missingUntil });
+      return null;
+    }
+    if (hit && !hit.missingUntil && now() - hit.at < ttl) {
+      cacheIndex.set(key, { usedAt: now(), seq: ++lruSeq, expiresAt: hit.at + (hit.ttl || ttl) });
+      return range ? Buffer.from(hit.value, 'base64') : hit.value;
+    }
+    if (hit) {
+      try { fs.unlinkSync(file); } catch { /* 过期缓存文件可能已不存在 */ }
+      cacheIndex.delete(key);
+    }
     const resource = url.includes('/search/') ? 'search' : url.endsWith('/graphql') ? 'graphql' : 'core';
     if (gh && (remaining <= 0 || requests >= requestLimit || exhausted.get(resource) > now())) throw Object.assign(Error('GitHub 额度用完'), {
       limited: true
@@ -112,8 +165,13 @@ function network({
       limited: true
     });
     function missing() {
-      if (reportedCommit && !writeJson(file, { missingUntil: now() + missingCommitTtl }))
+      const missingUntil = now() + missingCommitTtl;
+      if (reportedCommit && !writeJson(file, { at: now(), missingUntil }))
         throw Error('刷新缓存写入失败');
+      if (reportedCommit) {
+        cacheIndex.set(key, { usedAt: now(), seq: ++lruSeq, expiresAt: missingUntil });
+        pruneCache();
+      }
       return null;
     }
     if (optional && res.status === 404) return missing();
@@ -124,15 +182,20 @@ function network({
     if (!res.ok || range && res.status !== 206) throw Error(host + ' HTTP ' + res.status);
     const bytes = await readBody(res, range ? range[1] - range[0] + 1 : 32 * 1024 * 1024);
     const value = range ? bytes.toString('base64') : raw ? bytes.toString('utf8') : JSON.parse(bytes.toString('utf8'));
+    const savedAt = now();
     if (!writeJson(file, {
-      at: now(),
+      at: savedAt,
+      ttl,
       value
     })) throw Error('刷新缓存写入失败');
+    cacheIndex.set(key, { usedAt: savedAt, seq: ++lruSeq, expiresAt: savedAt + ttl });
+    pruneCache(savedAt);
     return range ? Buffer.from(value, 'base64') : value;
   }
   function client(requestLimit = Infinity, reportQuota) {
     const read = (url, options) => get(url,{...options,requestLimit,reportQuota});
     return {get:read, gh:(route,options)=>read('https://api.github.com'+route,options), now,
+      pruneCache, cacheSize: () => cacheIndex.size,
       authenticated:github.authenticated, remaining:()=>Math.min(remaining, requestLimit-requests), used:()=>requests,
       slice(allowance, { allHosts = false } = {}) {
         // 上报预算只统计这个子客户端的实际出网，和目录自查共用 GitHub 官方剩余额度。

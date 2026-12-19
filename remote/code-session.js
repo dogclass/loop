@@ -376,10 +376,12 @@ module.exports = function codeSession({
   getCfg = () => ({}),
   getNodes = null,
   isPhonePaired = () => false,
+  isPhoneApp = null, // 回环本机版由 phone-relay 给：只有电脑上点「用回环 App 扫码」配的才算 App（审计 C4-1）
   onPhoneChange = null,
   nodes = null,
+  codeWindow = null,
   local = null,
-  redact = redactStyle,
+  redact: redactExact,
   sideChatAsk = null,
   onEvent = null,
   spawn = childProcess.spawn,
@@ -408,8 +410,11 @@ module.exports = function codeSession({
   now = Date.now,
   findSoloJobs = null,
   findSoloJob = null,
+  cmdProbeConcurrency = 2,
 } = {}) {
   const WIN = platformName === 'win32';
+  // agent 注入的令牌、飞书等原文替换与 Code 本身的凭据样式打码都要保留。
+  const redact = redactExact ? text => redactStyle(redactExact(text)) : redactStyle;
   const SESSIONS_DIR = path.join(CONF_DIR, 'flow', 'code-sessions');
   const USAGE_FILE = path.join(CONF_DIR, 'flow', 'usage.jsonl');
   const readNodesList = getNodes || (() => (nodes?.list ? nodes.list() : []));
@@ -614,6 +619,8 @@ module.exports = function codeSession({
     const ownedSnap = ownedKeys && ownedKeys.length
       ? Object.fromEntries(ownedKeys.map((k) => [k, s[k]]))
       : null;
+    // 入队、调序和取回草稿都原地修改数组。记录这次要写的队列顺序，写完才能判断是否仍有更新。
+    if (Array.isArray(ownedSnap?.queue)) ownedSnap.queue = ownedSnap.queue.slice();
     const requireLive = opts?.requireLive || null;
     return withSessionWriteLock(s.id, async () => {
       // 删除进行中（或刚删完）时，已不在内存里的会话一律不许再写盘，防止删完又被别的保存重新建出来
@@ -658,12 +665,10 @@ module.exports = function codeSession({
           delete merged._queueDirty;
           delete merged._queueHoldDirty;
           await writeSessionJsonAsync(file, merged);
-          s.upd = merged.upd;
-          if (!runs.has(s.id) && !s.running) {
-            Object.assign(s, merged);
-            for (const k of ownedKeys) {
-              if (ownedSnap[k] === undefined) delete s[k];
-            }
+          // merged 只供写盘。排队或改名期间，终端可能已补回对话，连本次字段也可能有更新。
+          s.upd = Math.max(Number(s.upd) || 0, merged.upd);
+          for (const k of ownedKeys) {
+            if (ownedSnap[k] === undefined && s[k] === undefined) delete s[k];
           }
         } else {
           if (!s._titleDirty && onDisk.title !== undefined) s.title = onDisk.title;
@@ -689,10 +694,15 @@ module.exports = function codeSession({
         delete clean._queueHoldDirty;
         await writeSessionJsonAsync(file, clean);
       }
-      delete s._titleDirty;
-      delete s._pinnedDirty;
-      delete s._queueDirty;
-      delete s._queueHoldDirty;
+      for (const k of ['title', 'pinned', 'queue', 'queueHold']) {
+        if (ownedSnap) {
+          if (!Object.hasOwn(ownedSnap, k)) continue;
+          if (k === 'queue' && Array.isArray(ownedSnap.queue)) {
+            if (s.queue?.length !== ownedSnap.queue.length || ownedSnap.queue.some((item, i) => item !== s.queue[i])) continue;
+          } else if (s[k] !== ownedSnap[k]) continue;
+        }
+        delete s['_' + k + 'Dirty'];
+      }
       corruptFiles.delete(s.id);
       if (droppedTurnNums.length && !isNodeSession(s) && s.isGit && s.cwd) {
         void codeView.cleanupTurnRefs(s.cwd, s.id, droppedTurnNums, { bin: gitBin }).catch(() => { /* 老轮次快照引用可能已清理 */ });
@@ -1000,6 +1010,30 @@ module.exports = function codeSession({
     if (fromList) return fromList;
     if (nodes?.isRegistered?.(nodeName)) return nodes.describe(nodeName);
     return null;
+  }
+
+  // 窗口先核准请求。只有验过的请求能签随后生成的完整轮次或决定。
+  // 队列中的授权只在内存里跟着该条消息走，重启后可从草稿箱重新点发送。
+  const queuedGrants = new WeakMap();
+  function windowGrant(route, b, phone) {
+    if (!codeWindow) return;
+    if (phone) {
+      // 手机身份只从控制面进程内传来（外部 HTTP 拿不到）；这里再认一次配对，手机分级在各动作里另查。签不了就按没授权处理。
+      if (!paired(phone.phoneId)) return;
+      // 浏览器扫码配对的手机（审计 C4-1）页面由云端下发：逐单批准节点上只代签「拒绝」，追问 / 回答 / 放行都回电脑。
+      const reject = route === '/flow/code/session' && b.action === 'approve' && b.decision === 'reject';
+      if ((phone.browser || browserPhone(phone.phoneId)) && !reject) return;
+      try { return codeWindow.phone?.(route, b); } catch { return; }
+    }
+    if (!b.windowProof) return;
+    try { return codeWindow(route, b); }
+    catch { throw fault(403, 'Code 窗口签名无效、已过期或已使用，请重新确认'); }
+  }
+  function requireGrant(info, grant, phone = null) {
+    if (!info?.requiresApproval || grant) return;
+    // 浏览器配对的手机拿不到代签（审计 C4-1），给它同一句「回电脑 / 改用 App」的说明。
+    if (phone && (phone.browser || browserPhone(phone.phoneId))) pcOnly(phoneAccess().BROWSER);
+    throw fault(403, '这台机器的 Code 会话需要在本机窗口确认');
   }
 
   // ---- 节点会话的快照 / 撤销 / 分叉 / 终端（UX-C ①a）：节点 hello 带了对应能力才发，旧节点照旧 501 ----
@@ -1417,7 +1451,7 @@ module.exports = function codeSession({
     };
   }
 
-  function sessionDetail(s, { after = 0, limit = 0, phone = false } = {}) {
+  function sessionDetail(s, { after = 0, limit = 0, phone = false, browser = false } = {}) {
     let msgs = s.msgs.filter((m) => m.n > after);
     let hasMoreMsgs = false;
     if (limit > 0 && msgs.length > limit) {
@@ -1443,7 +1477,7 @@ module.exports = function codeSession({
     return {
       ...brief,
       init: s.init || null,
-      pendingApproval: brief.hasPendingApproval ? approvalView(s.pendingApproval, phone) : null,
+      pendingApproval: brief.hasPendingApproval ? approvalView(s.pendingApproval, phone, browser) : null,
       pendingQuestion: brief.hasPendingQuestion ? s.pendingQuestion : null,
       pendingPlan: s.pendingPlan || null,
       context: buildContextObj(s),
@@ -1555,7 +1589,9 @@ module.exports = function codeSession({
       const cmd = card.command;
       if (toolKind !== 'run' || typeof cmd !== 'string' || !cmd.trim() || cmd.length > proto.APPROVAL_COMMAND_MAX || card.file) return unknown;
       if (normSlashPath(execCwd) !== normSlashPath(s.cwd)) return '没法确认命令还是在原来的工作文件夹里运行';
-      return phoneCommandBlock(cmd, target => !fileBlock(s, target, 'subdir', execCwd, true), phonePaths(s));
+      const paths = phonePaths(s);
+      if (card.tool.toLowerCase() === 'bash') paths.shell = 'posix';
+      return phoneCommandBlock(cmd, target => !fileBlock(s, target, 'subdir', execCwd, true), paths);
     }
     // 移动有源和目标两处，只有一个展示路径时无法确定另一处。
     if (!['edit', 'read', 'delete'].includes(card.kind) || card.command) return unknown;
@@ -1593,8 +1629,12 @@ module.exports = function codeSession({
     const once = !phoneBlock && (!canRemember(s, original) || original !== card && !canRemember(s, card));
     return { phoneBlock, ...(once && { phoneOnceOnly: true }) };
   }
-  function approvalView(card, phone) {
+  function approvalView(card, phone, browser = false) {
     if (!card) return null;
+    if (phone && browser) {
+      const why = browserApproveBlock(card);
+      return { ...card, ...(why && { phoneBlock: why }), options: card.options.filter(o => o !== 'allow_session') };
+    }
     if (phone) return card.phoneOnceOnly ? { ...card, options: card.options.filter(o => o !== 'allow_session') } : card;
     // 电脑卡仍按原来的长度和选项显示。
     const { phoneOnceOnly, ...view } = card;
@@ -1629,6 +1669,14 @@ module.exports = function codeSession({
   }
 
   const paired = id => typeof id === 'string' && id.length > 0 && isPhonePaired(id);
+  // 浏览器扫码配对的手机：页面由云端下发，只能批 test / build 这类检查命令，不能记「本会话都允许」，
+  // 以前记下的也不再生效；它排进队列的旧消息要回电脑核对后发。
+  const browserPhone = id => typeof isPhoneApp === 'function' && !isPhoneApp(id);
+  const phoneAccess = () => require('../local/phone-access.js');
+  function browserApproveBlock(card) {
+    const access = phoneAccess();
+    return card && !card.phoneBlock && access.checkCommand(card) ? '' : access.BROWSER_NOTE;
+  }
   // 排队和点「立即发送」的可能是不同的手机。出队后准备账号、目录期间也要能再次查配对。
   function queuedPhone(item, pick) {
     if (!item.fromPhone && !pick) return null;
@@ -1637,6 +1685,8 @@ module.exports = function codeSession({
       check() {
         if (item.fromPhone && !paired(item.fromPhone) || pick && !paired(pick.phoneId))
           throw fault(403, '手机配对已失效，请取回这条消息，核对后再发。');
+        if (item.fromPhone && browserPhone(item.fromPhone) || pick && browserPhone(pick.phoneId))
+          throw fault(403, '这条消息来自浏览器扫码配对的手机，请取回这条消息，核对后在电脑上发。');
         pick?.check?.();
       },
     };
@@ -1644,7 +1694,7 @@ module.exports = function codeSession({
 
   // 手机的「这个会话都允许」记在电脑上，每次都要先排除风险。不能让执行者把整个工具永久放开。
   function livePhoneAllows(s) {
-    return Array.isArray(s.phoneAllows) ? s.phoneAllows.filter(a => paired(a?.phoneId)) : [];
+    return Array.isArray(s.phoneAllows) ? s.phoneAllows.filter(a => paired(a?.phoneId) && !browserPhone(a.phoneId)) : [];
   }
   function allowedOnPhone(s, card) {
     return !card.phoneBlock && !card.phoneOnceOnly && card.options.includes('allow') &&
@@ -1665,12 +1715,19 @@ module.exports = function codeSession({
     }
     await Promise.all(writes);
   }
-  function nodeDecision(run, aid, decision, reason, fromPhone = false) {
-    run.pendingDecisions.set(aid, {
+  function queueDecision(run, value, grant) {
+    if (run.spec?.windowProof || findNodeInfo(run.node)?.requiresApproval) {
+      if (!grant) throw fault(403, '请在本机窗口确认这一步');
+      value.windowProof = grant('code-decision', run.node, value);
+    }
+    run.pendingDecisions.set(value.id, value);
+  }
+  function nodeDecision(run, aid, decision, reason, fromPhone = false, grant) {
+    queueDecision(run, {
       sessionId: run.sessionId, turnN: run.turnN, seq: run.seq, kind: 'approval', id: aid, decision,
       ...(fromPhone && decision === 'allow' && { fromPhone: true }),
       ...(reason && { reason }),
-    });
+    }, grant);
   }
 
   // 执行者收到拒绝后仍可继续答。只记人亲手拒绝的那一步，停止、断线、内部清理等待器不算。
@@ -1751,21 +1808,32 @@ module.exports = function codeSession({
         description: redact(String(typeof o === 'object' && o?.description ? o.description : '')).slice(0, 300),
       })),
     }));
-    s.pendingQuestion = { qid, turnN: turn.n, questions, createdAt: now() };
-    turn.status = 'waiting_question';
-    setActivity(s, 'waiting_question', '等你回答', questions[0]?.question || '模型提出问题');
+    const card = { qid, turnN: turn.n, questions, createdAt: now() };
+    const showQuestion = (q, t) => {
+      s.pendingQuestion = q;
+      t.status = 'waiting_question';
+      setActivity(s, 'waiting_question', '等你回答', q.questions[0]?.question || '模型提出问题');
+    };
+    // 连续提问按队列排队，界面一次只展示队首，避免覆盖前一个导致回调挂起或答错位
+    if (!(s.pendingQuestion && questionWaiters.has(s.pendingQuestion.qid))) showQuestion(card, turn);
     void saveSessionAsync(s, ['pendingQuestion', 'activity', 'turns', 'upd']).catch(() => { /* 写盘失败不影响等待器注册 */ });
 
     return new Promise((resolve) => {
       questionWaiters.set(qid, {
         sessionId: s.id,
+        card, turn,
         resolve: (outcome) => {
+          if (!questionWaiters.has(qid)) return;
           questionWaiters.delete(qid);
-          if (s.pendingQuestion?.qid === qid) s.pendingQuestion = null;
-          if (turn.status === 'waiting_question') turn.status = 'running';
           if (!outcome.cancelled) {
             recordQuestionAnswer(s, turn, qid, questions, outcome.answers);
           }
+          if (s.pendingQuestion?.qid === qid) {
+            const next = [...questionWaiters.values()].find((w) => w.sessionId === s.id && w.card);
+            if (next) showQuestion(next.card, next.turn);
+            else s.pendingQuestion = null;
+          }
+          if (!s.pendingQuestion && turn.status === 'waiting_question') turn.status = 'running';
           void saveSessionAsync(s, ['pendingQuestion', 'activity', 'turns', 'msgs', 'n', 'upd']).catch(() => { /* 写盘失败不影响问答回调结束 */ });
           resolve(outcome);
         },
@@ -1957,21 +2025,43 @@ module.exports = function codeSession({
   async function bringBackFork(s, { dryRun = false } = {}) {
     assertNoPendingRewind(s);
     if (!s.forkOf?.commit) throw fault(400, '这个会话不是带独立副本的分叉');
-    if (s.running || runs.has(s.id) || sendGap.has(s.id)) throw fault(409, '还在回复中，先停下再带回');
-    const src = sessions.get(s.forkOf.id);
-    if (src && (src.running || runs.has(src.id)) && (src.forkOf?.cwd || src.cwd) === (s.forkOf.cwd || src.cwd) && !src.forkId && !src.forkOf?.root) {
+    if (s.running || (runs.has(s.id) && !runs.get(s.id)?.dirLocked) || sendGap.has(s.id)) throw fault(409, '还在回复中，先停下再带回');
+    if (termBusy(s)) throw fault(409, '终端窗口忙，请先关闭终端窗口（节点终端点「聊完了，补回来」）');
+    const src0 = sessions.get(s.forkOf.id);
+    if (src0 && termBusy(src0)) throw fault(409, '原会话终端窗口忙，请先关闭终端窗口再带回');
+    if (src0 && (src0.running || runs.has(src0.id)) && (src0.forkOf?.cwd || src0.cwd) === (s.forkOf.cwd || src0.cwd) && !src0.forkId && !src0.forkOf?.root) {
       throw fault(409, '原会话正在原目录里改文件，等它这一轮结束再带回');
     }
-    const r = isNodeSession(s)
-      ? await nodeAct(s, 'bring-back', { commit: s.forkOf.commit, dryRun }, { timeoutMs: 120000 })
-      : await codeFork.bringBack({ forkCwd: s.cwd, baseCommit: s.forkOf.commit, cwd: s.forkOf.cwd, dryRun, bin: gitBin });
-    const files = (r.files || []).slice(0, 200).map((f) => ({ path: f.path, add: f.add, del: f.del, ...(f.bin && { bin: true }) }));
-    if (r.ok && !dryRun && !r.empty) {
-      s.forkOf.broughtAt = now();
-      pushMsg(s, 'sys', '已把独立副本里的 ' + files.length + ' 个文件改动带回原目录（' + (s.forkOf.cwd || s.project || '') + '）。');
-      await saveSessionAsync(s);
-    }
-    return { ok: Boolean(r.ok), ...(r.empty && { empty: true }), ...(r.conflict && { conflict: true, conflicts: r.conflicts || [] }), files };
+    const withTargetLock = (fn) => isNodeSession(s)
+      ? codeView.withDirLock(`node:${s.node}\0${s.project}\0${s.subdir || ''}\0`, fn, { rawKey: true })
+      : codeView.withDirLock(s.forkOf.cwd || s.cwd, fn);
+    return withTargetLock(async () => {
+      if (sessions.get(s.id) !== s) throw fault(404, '会话已删除');
+      assertNoPendingRewind(s);
+      if (s.running || runs.has(s.id) || sendGap.has(s.id)) throw fault(409, '还在回复中，先停下再带回');
+      if (termBusy(s)) throw fault(409, '终端窗口忙，请先关闭终端窗口（节点终端点「聊完了，补回来」）');
+      const src = sessions.get(s.forkOf.id);
+      if (src && termBusy(src)) throw fault(409, '原会话终端窗口忙，请先关闭终端窗口再带回');
+      if (src && (src.running || runs.has(src.id)) && (src.forkOf?.cwd || src.cwd) === (s.forkOf.cwd || src.cwd) && !src.forkId && !src.forkOf?.root) {
+        throw fault(409, '原会话正在原目录里改文件，等它这一轮结束再带回');
+      }
+      const lock = { locking: true, kind: 'bring-back', dirLocked: true };
+      runs.set(s.id, lock);
+      try {
+        const r = isNodeSession(s)
+          ? await nodeAct(s, 'bring-back', { commit: s.forkOf.commit, dryRun }, { timeoutMs: 120000 })
+          : await codeFork.bringBack({ forkCwd: s.cwd, baseCommit: s.forkOf.commit, cwd: s.forkOf.cwd, dryRun, bin: gitBin });
+        const files = (r.files || []).slice(0, 200).map((f) => ({ path: f.path, add: f.add, del: f.del, ...(f.bin && { bin: true }) }));
+        if (r.ok && !dryRun && !r.empty) {
+          s.forkOf.broughtAt = now();
+          pushMsg(s, 'sys', '已把独立副本里的 ' + files.length + ' 个文件改动带回原目录（' + (s.forkOf.cwd || s.project || '') + '）。');
+          await saveSessionAsync(s);
+        }
+        return { ok: Boolean(r.ok), ...(r.empty && { empty: true }), ...(r.conflict && { conflict: true, conflicts: r.conflicts || [] }), files };
+      } finally {
+        if (runs.get(s.id) === lock) runs.delete(s.id);
+      }
+    });
   }
   // 删会话 / 自动清理时把独立副本一起删（节点不在线就留着）
   async function dropForkCopy(s) {
@@ -2263,7 +2353,7 @@ module.exports = function codeSession({
       id: s.id, text: item.text, model: item.model, effort: item.effort, permMode: item.permMode,
       ...(item.attachments?.length && { attachments: item.attachments }),
       ...(item.messageKey && { messageKey: item.messageKey }),
-    }, s, { imageRefs: item.images, phone });
+    }, s, { imageRefs: item.images, phone, grant: queuedGrants.get(item) });
     if (!result.unsent) return result;
     // 点停止时这条已经从队列取走，还没有记进会话。连同原来的图片引用放回去。
     s.queue.splice(Math.min(index, s.queue.length), 0, item);
@@ -2320,6 +2410,7 @@ module.exports = function codeSession({
       turn.summary = summarizeSteps(turn.steps, turn.changedFiles, turn.overflowSummary);
     }
     run.pendingDecisions?.clear();
+    if (run.questionQueue) run.questionQueue.length = 0;
     s.running = false;
     s.status = 'disconnected';
     s.disconnectReason = reason;
@@ -2444,6 +2535,7 @@ module.exports = function codeSession({
       pushMsg(s, 'sys', '（已插话，这一轮先停下）', { turnN: turn.n });
     }
     run.pendingDecisions?.clear();
+    if (run.questionQueue) run.questionQueue.length = 0;
     s.running = false;
     s.status = turn.status === 'completed' ? 'idle' : turn.status;
     delete s.disconnectReason;
@@ -2628,7 +2720,7 @@ module.exports = function codeSession({
             ...(item.approval.command !== undefined && { command: redact(item.approval.command) }),
             ...(item.approval.file !== undefined && { file: redact(item.approval.file) }) };
           Object.assign(card, phoneApproval(s, card, item.approval));
-          if (allowedOnPhone(s, card)) {
+          if (!run.spec?.windowProof && !findNodeInfo(run.node)?.requiresApproval && allowedOnPhone(s, card)) {
             nodeDecision(run, card.aid, 'allow', '', true);
             nodes?.wake?.(s.node);
             continue;
@@ -2649,19 +2741,31 @@ module.exports = function codeSession({
           if (!s.pendingApproval && turn.status === 'waiting_approval') turn.status = 'running';
           dirtyKeys.add('pendingApproval'); dirtyKeys.add('turns');
         } else if (item.op === 'question') {
+          if (s.pendingQuestion && s.pendingQuestion.qid !== item.question.qid) {
+            (run.questionQueue ||= []).push(item.question);
+            continue;
+          }
           s.pendingQuestion = item.question;
           turn.status = 'waiting_question';
           setActivity(s, 'waiting_question', '等你回答', item.question.questions?.[0]?.question || '模型提出问题');
           dirtyKeys.add('pendingQuestion'); dirtyKeys.add('turns'); dirtyKeys.add('activity');
         } else if (item.op === 'question_done') {
           run.pendingDecisions.delete(item.qid);
-          const pendingQ = s.pendingQuestion?.qid === item.qid ? s.pendingQuestion : null;
+          const qIdx = (run.questionQueue || []).findIndex(q => q.qid === item.qid);
+          const queuedQ = qIdx >= 0 ? run.questionQueue.splice(qIdx, 1)[0] : null;
+          const pendingQ = s.pendingQuestion?.qid === item.qid ? s.pendingQuestion : queuedQ;
           if (!item.cancelled && pendingQ) {
             recordQuestionAnswer(s, turn, item.qid, pendingQ.questions, item.answers || {});
             dirtyKeys.add('msgs'); dirtyKeys.add('n');
           }
-          if (s.pendingQuestion?.qid === item.qid) s.pendingQuestion = null;
-          if (turn.status === 'waiting_question') turn.status = 'running';
+          if (s.pendingQuestion?.qid === item.qid) {
+            s.pendingQuestion = run.questionQueue?.shift() || null;
+            if (s.pendingQuestion) {
+              setActivity(s, 'waiting_question', '等你回答', s.pendingQuestion.questions?.[0]?.question || '模型提出问题');
+              dirtyKeys.add('activity');
+            }
+          }
+          if (!s.pendingQuestion && turn.status === 'waiting_question') turn.status = 'running';
           dirtyKeys.add('pendingQuestion'); dirtyKeys.add('turns');
         } else if (item.op === 'allow_session') {
           s.sessionAllows = [...new Set([...(s.sessionAllows || []), item.key])];
@@ -3003,6 +3107,7 @@ module.exports = function codeSession({
 
     if (parsedEnv.kind === 'node') {
       const nodeInfo = findNodeInfo(parsedEnv.node);
+      requireGrant(nodeInfo, internal?.grant);
       const resolved = resolveNodeProject(nodeInfo, b);
       const { mode: permMode } = validateNodePermMode(nodeInfo, executor, b.permMode || 'ask');
       s = {
@@ -3301,10 +3406,11 @@ module.exports = function codeSession({
         title: b.title || text.split('\n')[0].slice(0, 40),
         text, // 大文件夹按第一句话认子项目（N1）
         sched: opts.sched, // 只认内部调用（schedOpen）带的，接口上的 body 标不了
-      }, null, opts.soloMeta || { deferBase: true, step, signal });
+      }, null, opts.soloMeta || { deferBase: true, step, signal, grant: opts.grant });
       if (opts.soloMeta) createdSoloId = s.id;
     } else if (isNodeSession(s)) {
       const nodeInfo = findNodeInfo(s.node);
+      requireGrant(nodeInfo, opts.grant, opts.phone);
       if (!nodeInfo) throw fault(404, '节点未登记：' + s.node);
       if (!nodeInfo.codeSession) throw fault(501, '节点版本太旧，暂不支持在节点上运行 Code 会话', { code: 'NODE_CODE_UNSUPPORTED' });
       if (s.nodeTerm) throw fault(409, '终端里还在聊：在那边聊完后点「聊完了，补回来」，再在这里发');
@@ -3421,6 +3527,7 @@ module.exports = function codeSession({
         ...(opts.phone && { fromPhone: opts.phone.phoneId }),
         t: Math.max(now(), prevT + 1),
       };
+      if (opts.grant && isNodeSession(s)) queuedGrants.set(qItem, opts.grant);
       if (b.steer) {
         s.queue.unshift(qItem);
         s._queueDirty = true;
@@ -3441,6 +3548,7 @@ module.exports = function codeSession({
     if (isNodeSession(s)) {
       step('准备节点任务');
       const nodeInfo = findNodeInfo(s.node);
+      requireGrant(nodeInfo, opts.grant, opts.phone);
       if (!nodeInfo) throw fault(404, '节点未登记：' + s.node);
       if (!nodeInfo.codeSession) throw fault(501, '节点版本太旧，暂不支持在节点上运行 Code 会话', { code: 'NODE_CODE_UNSUPPORTED' });
       if (!isNodeOnline(s.node)) throw fault(409, '节点 ' + s.node + ' 不在线，等节点上线后再发送', { code: 'NODE_OFFLINE' });
@@ -3531,6 +3639,7 @@ module.exports = function codeSession({
         }
         // 节点按协议严格校验：控制面这边先过一遍，不合格当场报错，免得节点拒收后会话一直等
         try { proto.checkCodeTurnSpec(spec); } catch (e) { throw fault(400, '这一轮发不到节点：' + e.message, { code: 'NODE_SPEC_INVALID' }); }
+        if (nodeInfo.requiresApproval) spec.windowProof = opts.grant('code-turn', s.node, spec);
         step('记下消息');
         const userMsg = pushMsg(s, 'user', text, { turnN, ...(phoneKey && { messageKey: phoneKey }), ...(nImgRefs.length && { images: nImgRefs }) });
         const turn = {
@@ -3850,7 +3959,7 @@ module.exports = function codeSession({
     }
   }
 
-  async function sendPlan(s, b, phone, text, permMode) {
+  async function sendPlan(s, b, phone, text, permMode, grant) {
     const { turnN } = s.pendingPlan;
     const executing = b.action === 'plan-execute';
     const status = executing ? 'executed' : 'revising';
@@ -3862,7 +3971,7 @@ module.exports = function codeSession({
       await saveSessionAsync(s, ['pendingPlan', 'turns', 'permMode', 'beforePlanMode', 'upd']);
     };
     const result = await send({ id: s.id, permMode, text, startKey: b.startKey }, null,
-      { phone, markPlan: () => mark(status), ...(executing && { planTurn: turnN }) });
+      { phone, grant, markPlan: () => mark(status), ...(executing && { planTurn: turnN }) });
     // 没有记下新一轮时，原计划仍应可修改、执行或放弃，不能悄悄切到执行档。
     if (result.unsent && !s.running && s.pendingPlan?.turnN === turnN && s.pendingPlan.status === status) {
       s.permMode = prevMode;
@@ -3909,6 +4018,7 @@ module.exports = function codeSession({
       run.stopRequested = true;
       run.stopReason = steer ? 'steer' : 'stop';
       run.pendingDecisions?.clear();
+      if (run.questionQueue) run.questionQueue.length = 0;
       s.pendingApproval = null;
       s.pendingQuestion = null;
       if (!run.nodeAcked) {
@@ -4079,7 +4189,47 @@ module.exports = function codeSession({
       delete s.terminalOpenedAt;
       terminals.delete(s.id);
       await saveSessionAsync(s).catch(() => { /* 保留坏文件 */ });
+      const waiting = termWaiters.get(s.id);
+      termWaiters.delete(s.id);
+      for (const done of waiting || []) done();
     }
+  }
+
+  // 审计 L2-05：按轮 / 按文件撤销照旧不拦终端（M2 S1 裁定），前端带 checkTerminal 时先报一声，由用户选停掉 / 照样 / 取消。
+  const termWaiters = new Map();
+  function undoTerminalNotice(s, phone) {
+    const here = terminals.has(s.id);
+    return {
+      terminalBusy: true, reverted: false, where: here ? 'local' : 'node', ...(!here && s.node && { node: s.node }),
+      canStop: here && !phone, message: '终端还有命令在跑，撤销后它可能又改文件，要先停掉吗',
+    };
+  }
+  async function stopTerminalForUndo(s) {
+    const cur = terminals.get(s.id);
+    if (cur === undefined) {
+      if (s.nodeTerm) throw fault(409, `终端开在节点 ${s.node} 上，这里停不了：请到节点上关掉终端窗口、点「聊完了，补回来」，再撤销`, { code: 'TERMINAL_ON_NODE' });
+      return false;
+    }
+    const ended = new Promise((resolve) => termWaiters.set(s.id, [...(termWaiters.get(s.id) || []), resolve]));
+    if (cur !== 'importing') {
+      const pid = typeof cur === 'number' ? cur : cur?.pid;
+      try { if (Number.isSafeInteger(pid) && pid > 0) killTree(pid); else cur?.kill?.(); } catch { /* 已退出 */ }
+    }
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, finishWaitMs, 'late'); timer.unref?.(); });
+    const r = await Promise.race([ended, late]);
+    clearTimeout(timer);
+    if (r === 'late') throw fault(409, '终端没能停下来，请手动关掉终端窗口再撤销', { code: 'TERMINAL_STILL_RUNNING' });
+    return true;
+  }
+  async function undoTerminalGate(s, b, phone) {
+    if (b.stopTerminal === true) {
+      if (phone) pcOnly();
+      // 停终端会把那边聊的补进来、会话 upd 变了；用户已经核对过要撤，这里接着撤
+      if (await stopTerminalForUndo(s)) b.expectUpd = s.upd;
+      return null;
+    }
+    return b.checkTerminal === true && termBusy(s) ? undoTerminalNotice(s, phone) : null;
   }
 
   // ---------------------------------------------------------------- 回到这里 / 编辑重来
@@ -4861,7 +5011,7 @@ module.exports = function codeSession({
     });
   }
 
-  async function editRestartSession(s, { msgN, turn, text, revertFiles = true, overwrite, expectUpd } = {}) {
+  async function editRestartSession(s, { msgN, turn, text, revertFiles = true, overwrite, expectUpd } = {}, grant) {
     assertNoPendingRewind(s);
     if (s.running || runs.has(s.id)) throw fault(409, '请先停止当前回复再编辑重来');
     if (termBusy(s)) throw fault(409, '请先关闭终端窗口（节点终端点「聊完了，补回来」）');
@@ -4930,7 +5080,7 @@ module.exports = function codeSession({
 
       const handedClaim = accountClaimed;
       accountClaimed = false;
-      const brief = await send({ id: s.id, text: edited }, s, { preclaimed: { job, claimed: handedClaim, slot: claimedSlot } });
+      const brief = await send({ id: s.id, text: edited }, s, { grant, preclaimed: { job, claimed: handedClaim, slot: claimedSlot } });
       return {
         ok: true,
         session: brief,
@@ -5375,6 +5525,23 @@ module.exports = function codeSession({
   // 按「家 + 环境 + 工作目录」缓存最近一次会话报的清单；没起过会话时 Claude 空跑探一次，Codex 读提示词文件
   const cmdCache = new Map();
   const cmdProbing = new Map();
+  const CMD_PROBE_LIMIT = Math.max(1, Number(cmdProbeConcurrency) || 2);
+  let cmdProbeActive = 0;
+  const cmdProbeQueue = [];
+  function runWithCmdProbeLimit(fn) {
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        cmdProbeActive++;
+        Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+          cmdProbeActive--;
+          const next = cmdProbeQueue.shift();
+          if (next) next();
+        });
+      };
+      if (cmdProbeActive < CMD_PROBE_LIMIT) start();
+      else cmdProbeQueue.push(start);
+    });
+  }
   const cmdKey = (executor, env, cwd) => executor + '|' + (env || 'local') + '|' + (env && env !== 'local' ? String(cwd || '') : normCwdKey(cwd));
   function normCwdKey(cwd) {
     if (!cwd) return '';
@@ -5436,7 +5603,7 @@ module.exports = function codeSession({
     const bin = driver.resolveBinInfo(executor).bin;
     if (!bin) return { executor, env, commands: [], termCommands: [], source: 'none', why: '本机没找到 ' + DRIVERS[executor].name + ' CLI' };
     if (!cmdProbing.has(key)) {
-      cmdProbing.set(key, Promise.resolve(driver.probeClaudeCommands(executor, bin, cwd)).finally(() => cmdProbing.delete(key)));
+      cmdProbing.set(key, runWithCmdProbeLimit(() => driver.probeClaudeCommands(executor, bin, cwd)).finally(() => cmdProbing.delete(key)));
     }
     const got = await cmdProbing.get(key);
     if (!got) return { executor, env, commands: [], termCommands: [], source: 'none', why: '探测 ' + DRIVERS[executor].name + ' 的命令清单没拿到结果' };
@@ -5535,7 +5702,7 @@ module.exports = function codeSession({
         const s = await loadSessionByIdAsync(q.get('id'));
         const after = Number(q.get('after')) || 0;
         const limit = Number(q.get('limit')) || 0;
-        const detail = sessionDetail(s, { after, limit, phone: Boolean(phone) });
+        const detail = sessionDetail(s, { after, limit, phone: Boolean(phone), browser: Boolean(phone && (phone.browser || browserPhone(phone.phoneId))) });
         if (source === 'console') detail.phoneAllows = livePhoneAllows(s);
         return [200, phone || q.has('since') ? detailSince(detail, q.get('since'), detailHistory) : detail];
       }
@@ -5556,10 +5723,11 @@ module.exports = function codeSession({
         const turn = q.get('turn');
         if (isNodeSession(s)) {
           if (!['session', 'turn', 'work'].includes(scope)) throw fault(400, '查看范围无效，支持 session / turn / work');
+          const visible = view => codeView.visibleCodeView(view, { prefix: s.subdir, redact });
           if (scope === 'work') {
             if (!nodes?.codeRead) throw fault(501, '当前控制面未接入节点文件读取通道', { code: 'NODE_READ_UNSUPPORTED' });
             const view = await nodes.codeRead(s.node, { kind: 'work-view', ...nodeWhere(s) });
-            return [200, { ...view, canRevert: false }];
+            return [200, { ...visible(view), canRevert: false }];
           }
           const turnNum = scope === 'turn' ? Number(turn) : null;
           if (scope === 'turn') {
@@ -5568,7 +5736,7 @@ module.exports = function codeSession({
           }
           // 新节点有按轮快照：差异在节点上按快照算（和本机会话一样能撤销）
           if (nodeSnapReady(s)) {
-            return [200, await nodeAct(s, 'session-view', { session: nodeSessionState(s), scope, ...(scope === 'turn' && { turn: turnNum }) })];
+            return [200, visible(await nodeAct(s, 'session-view', { session: nodeSessionState(s), scope, ...(scope === 'turn' && { turn: turnNum }) }))];
           }
           return [200, {
             scope,
@@ -5578,7 +5746,7 @@ module.exports = function codeSession({
             hint: '节点会话不在远端创建按轮快照，仅展示本会话记录的改动文件清单；查看工作区实时差异请用 scope=work',
             patch: '',
             previewCut: false,
-            fileList: sessionTrackedFileList(s, turnNum),
+            fileList: visible({ fileList: sessionTrackedFileList(s, turnNum) }).fileList,
             sha256: '',
             commits: [],
           }];
@@ -5645,38 +5813,56 @@ module.exports = function codeSession({
           if (isNodeSession(s) && !nodeSnapReady(s)) {
             throw fault(501, '这个节点会话没有按轮快照（节点版本旧或不是 git 仓库），请在节点上用 Git 处理', { code: 'NODE_SNAPSHOT_UNSUPPORTED' });
           }
-          if (s.running || runs.has(s.id)) throw fault(409, '请先停止当前回复再撤销');
-          const lock = { locking: true, kind: 'revert-turn' };
-          runs.set(s.id, lock);
-          try {
-            if (isNodeSession(s)) return [200, await nodeAct(s, 'revert-turn', { session: nodeSessionState(s), turn: Number(b.turn) })];
-            return [200, await codeView.revertTurn(s.cwd, s, b.turn, { bin: gitBin })];
-          } finally {
-            if (runs.get(s.id) === lock) runs.delete(s.id);
-          }
+          if (s.running || (runs.has(s.id) && !runs.get(s.id)?.dirLocked)) throw fault(409, '请先停止当前回复再撤销');
+          // 负责人裁定（M2 S1 第 2 条）：按轮 / 按文件撤销不加终端占用检查；并发保护只靠会话目录锁串行
+          const termGate = await undoTerminalGate(s, b, phone);
+          if (termGate) return [200, termGate];
+          return [200, await withSessionDirLock(s, async () => {
+            if (sessions.get(s.id) !== s) throw fault(404, '会话已删除');
+            if (staleUpd(s, b.expectUpd)) throw fault(409, '会话已有新内容，请刷新后重新核对');
+            assertNoPendingRewind(s);
+            if (s.running || runs.has(s.id)) throw fault(409, '请先停止当前回复再撤销');
+            const lock = { locking: true, kind: 'revert-turn', dirLocked: true };
+            runs.set(s.id, lock);
+            try {
+              if (isNodeSession(s)) return await nodeAct(s, 'revert-turn', { session: nodeSessionState(s), turn: Number(b.turn) });
+              return await codeView.revertTurn(s.cwd, s, b.turn, { bin: gitBin });
+            } finally {
+              if (runs.get(s.id) === lock) runs.delete(s.id);
+            }
+          })];
         }
         if (b.action === 'revert-file') {
           assertNoPendingRewind(s);
           if (isNodeSession(s) && !nodeSnapReady(s)) {
             throw fault(501, '这个节点会话没有按轮快照（节点版本旧或不是 git 仓库），请在节点上用 Git 处理', { code: 'NODE_SNAPSHOT_UNSUPPORTED' });
           }
-          if (s.running || runs.has(s.id)) throw fault(409, '请先停止当前回复再撤销');
-          const lock = { locking: true, kind: 'revert-file' };
-          runs.set(s.id, lock);
-          try {
-            let res;
-            if (isNodeSession(s)) {
-              const hasTurn = b.turn !== undefined && b.turn !== null && b.turn !== '';
-              res = await nodeAct(s, 'revert-file', { session: nodeSessionState(s), path: String(b.path || ''), ...(hasTurn && { turn: Number(b.turn) }) });
-              const t = hasTurn ? (s.turns || []).find((x) => x.n === Number(b.turn)) : null;
-              if (t && Array.isArray(res?.revertedFiles)) t.revertedFiles = res.revertedFiles.filter((p) => typeof p === 'string');
-              if (res) delete res.revertedFiles;
-            } else res = await codeView.revertFile(s.cwd, s, b.path, { turn: b.turn, bin: gitBin });
-            await saveSessionAsync(s, ['turns', 'upd']).catch(() => { /* 已撤销状态落盘失败不影响回包 */ });
-            return [200, res];
-          } finally {
-            if (runs.get(s.id) === lock) runs.delete(s.id);
-          }
+          if (s.running || (runs.has(s.id) && !runs.get(s.id)?.dirLocked)) throw fault(409, '请先停止当前回复再撤销');
+          // 负责人裁定（M2 S1 第 2 条）：按轮 / 按文件撤销不加终端占用检查；并发保护只靠会话目录锁串行
+          const termGate = await undoTerminalGate(s, b, phone);
+          if (termGate) return [200, termGate];
+          return [200, await withSessionDirLock(s, async () => {
+            if (sessions.get(s.id) !== s) throw fault(404, '会话已删除');
+            if (staleUpd(s, b.expectUpd)) throw fault(409, '会话已有新内容，请刷新后重新核对');
+            assertNoPendingRewind(s);
+            if (s.running || runs.has(s.id)) throw fault(409, '请先停止当前回复再撤销');
+            const lock = { locking: true, kind: 'revert-file', dirLocked: true };
+            runs.set(s.id, lock);
+            try {
+              let res;
+              if (isNodeSession(s)) {
+                const hasTurn = b.turn !== undefined && b.turn !== null && b.turn !== '';
+                res = await nodeAct(s, 'revert-file', { session: nodeSessionState(s), path: String(b.path || ''), ...(hasTurn && { turn: Number(b.turn) }) });
+                const t = hasTurn ? (s.turns || []).find((x) => x.n === Number(b.turn)) : null;
+                if (t && Array.isArray(res?.revertedFiles)) t.revertedFiles = res.revertedFiles.filter((p) => typeof p === 'string');
+                if (res) delete res.revertedFiles;
+              } else res = await codeView.revertFile(s.cwd, s, b.path, { turn: b.turn, bin: gitBin });
+              await saveSessionAsync(s, ['turns', 'upd']).catch(() => { /* 已撤销状态落盘失败不影响回包 */ });
+              return res;
+            } finally {
+              if (runs.get(s.id) === lock) runs.delete(s.id);
+            }
+          })];
         }
         if (b.action === 'rewind') {
           return [200, await rewindSession(s, b)];
@@ -5692,20 +5878,23 @@ module.exports = function codeSession({
           return [200, await rewindAbandonSession(s, b)];
         }
         if (b.action === 'edit-restart') {
-          return [200, await editRestartSession(s, b)];
+          const grant = windowGrant(p, b, phone);
+          if (isNodeSession(s)) requireGrant(findNodeInfo(s.node), grant, phone);
+          return [200, await editRestartSession(s, b, grant)];
         }
         throw fault(400, '未知的撤销动作：' + b.action);
       }
       if (p === '/flow/code/session' && M === 'POST') {
         const b = await body0();
+        const grant = windowGrant(p, b, phone);
         if (b.action === 'create') {
-          const s = await createSession(b, phone);
+          const s = await createSession(b, phone, { grant });
           // 新建会话时就把额度读进缓存，发第一条时挑号不用当场等查询（不等结果）
           accounts?.warm?.({ id: s.id, executor: s.executor, account: s.slot && s.slot !== 'default' ? s.slot : '', model: s.pick || '' });
           return [200, sessionDetail(s)];
         }
         if (b.action === 'send') {
-          return [200, await send(b, null, { phone })];
+          return [200, await send(b, null, { phone, grant })];
         }
         if (b.action === 'stop' && !phone && b.startKey) {
           // 首次发送还没收到 id，或发送应答与点击停止交错：只停该编号的请求，不能误停下一轮。
@@ -5722,6 +5911,9 @@ module.exports = function codeSession({
         }
         const s = await loadSessionByIdAsync(b.id);
         phone?.check?.();
+        if (isNodeSession(s) && ['approve', 'answer', 'set', 'add-dir', 'queue-send', 'plan-execute', 'plan-revise', 'fork'].includes(b.action)) {
+          requireGrant(findNodeInfo(s.node), grant, phone);
+        }
         if (['fork', 'bring-back', 'delete'].includes(b.action) && staleUpd(s, b.expectUpd)) {
           throw fault(409, '会话已有新内容，请刷新后重新核对');
         }
@@ -5817,6 +6009,7 @@ module.exports = function codeSession({
           if (i >= s.queue.length) throw fault(b.expect !== undefined ? 409 : 400, b.expect !== undefined ? '队列已变化，请刷新后重试' : '队列下标越界');
           if (b.expect !== undefined && !matchesQueueExpect(s.queue[i], b.expect)) throw fault(409, '队列已变化，请刷新后重试');
           const sender = queuedPhone(s.queue[i], phone);
+          if (grant && isNodeSession(s)) queuedGrants.set(s.queue[i], grant);
           sender?.check();
           if (phone) checkPhoneQueue(s, s.queueHold ? [s.queue[i]] : [s.queue[i], ...s.queue.filter((_, n) => n !== i)]);
           if (s.running || activeRun) {
@@ -5974,6 +6167,9 @@ module.exports = function codeSession({
           const remember = phone && decision === 'allow_session';
           if (phone) {
             if (!card || card.aid !== aid) throw fault(409, '没有待处理的批准请求');
+            // 浏览器配对的手机只能单次放行 test / build 这类检查命令（审计 C4-1），拒绝照常。
+            if (decision !== 'reject' && (phone.browser || browserPhone(phone.phoneId)) &&
+                (remember || browserApproveBlock(card))) pcOnly(phoneAccess().BROWSER);
             if (decision !== 'reject') {
               const risk = permWaiters.get(aid)?.recheck?.(card) || phoneApproval(s, card);
               if (card.phoneBlock || risk.phoneBlock || !card.options?.includes(decision) ||
@@ -5991,7 +6187,7 @@ module.exports = function codeSession({
             }
             if (remember) rememberPhoneAllow(s, phone.phoneId, card);
             if (decision === 'reject') run.rejected = { after: s.n, reason: reason.trim() };
-            nodeDecision(run, aid, decision, reason, Boolean(phone));
+            nodeDecision(run, aid, decision, reason, Boolean(phone), grant);
             s.pendingApproval = run.approvalQueue?.shift() || null; // 还有排着的批准请求就亮下一张
             if (s.pendingApproval) setActivity(s, 'waiting_approval', '等你批准', s.pendingApproval.title);
             else {
@@ -6015,12 +6211,14 @@ module.exports = function codeSession({
           const badAnswers = !b.answers || typeof b.answers !== 'object' || Array.isArray(b.answers);
           if (isNodeSession(s)) {
             const run = runs.get(s.id);
-            if (!run?.remote || !s.pendingQuestion || s.pendingQuestion.qid !== qid) {
+            const qIdx = (run?.questionQueue || []).findIndex(q => q.qid === qid);
+            const targetQ = s.pendingQuestion?.qid === qid ? s.pendingQuestion : (qIdx >= 0 ? run.questionQueue[qIdx] : null);
+            if (!run?.remote || !targetQ) {
               throw fault(409, '没有待回答的提问');
             }
             if (badAnswers) throw fault(400, '请提供回答内容');
-            recordQuestionAnswer(s, run.turn, qid, s.pendingQuestion.questions, b.answers);
-            run.pendingDecisions.set(qid, {
+            recordQuestionAnswer(s, run.turn, qid, targetQ.questions, b.answers);
+            queueDecision(run, {
               sessionId: s.id,
               turnN: run.turnN,
               seq: run.seq,
@@ -6028,10 +6226,18 @@ module.exports = function codeSession({
               id: qid,
               cancelled: false,
               answers: b.answers,
-            });
-            s.pendingQuestion = null;
-            if (run.turn?.status === 'waiting_question') run.turn.status = 'running';
-            setActivity(s, 'tool', '正在将回答发回节点');
+            }, grant);
+            if (s.pendingQuestion?.qid === qid) {
+              s.pendingQuestion = run.questionQueue?.shift() || null;
+            } else if (qIdx >= 0) {
+              run.questionQueue.splice(qIdx, 1);
+            }
+            if (s.pendingQuestion) {
+              setActivity(s, 'waiting_question', '等你回答', s.pendingQuestion.questions?.[0]?.question || '模型提出问题');
+            } else {
+              if (run.turn?.status === 'waiting_question') run.turn.status = 'running';
+              setActivity(s, 'tool', '正在将回答发回节点');
+            }
             await saveSessionAsync(s, ['pendingQuestion', 'activity', 'turns', 'msgs', 'n', 'upd']);
             nodes?.wake?.(s.node);
             return [200, sessionBrief(s)];
@@ -6065,7 +6271,7 @@ module.exports = function codeSession({
             phone.check?.();
             if (s.pendingPlan?.status !== 'ready' || s.pendingPlan.turnN !== planTurnN || !noWider(targetPerm, beforePlan(s))) pcOnly();
           }
-          return [200, await sendPlan(s, b, phone, b.text ? String(b.text) : '请按刚才确认的计划开始执行。', targetPerm)];
+          return [200, await sendPlan(s, b, phone, b.text ? String(b.text) : '请按刚才确认的计划开始执行。', targetPerm, grant)];
         }
         if (b.action === 'plan-revise') {
           if (phone && isRunSettling(runs.get(s.id))) {
@@ -6078,7 +6284,7 @@ module.exports = function codeSession({
           const note = String(b.text || '').trim();
           if (!note) throw fault(400, '请输入修改计划的意见');
           if (phone) checkPhonePrompt(s, note);
-          return [200, await sendPlan(s, b, phone, note, 'plan')];
+          return [200, await sendPlan(s, b, phone, note, 'plan', grant)];
         }
         if (b.action === 'plan-discard') {
           if (!s.pendingPlan || s.pendingPlan.status !== 'ready') throw fault(409, '当前没有待处理的计划');
@@ -6127,6 +6333,9 @@ module.exports = function codeSession({
               if (termBusy(s)) throw fault(409, '请先关闭终端窗口（节点终端点「聊完了，补回来」）');
               await removeFile(sessionFile(s.id), { force: true });
               driver.cancelContextProbe(s.id);
+              for (const [, w] of [...questionWaiters.entries()]) {
+                if (w.sessionId === s.id) w.resolve({ cancelled: true, answers: {} });
+              }
               sessionEvents.delete(s.id);
               sessions.delete(s.id);
               deleted = true;
@@ -6190,6 +6399,8 @@ module.exports = function codeSession({
           id: s.id,
           aid: s.pendingApproval.aid,
           phoneBlock: s.pendingApproval.phoneBlock || '',
+          // 浏览器配对的手机也能批的检查命令。local/phone-access.js 的 decorate 据此给别的卡补原因，并去掉这个字段。
+          ...(!browserApproveBlock(s.pendingApproval) && { checkCmd: true }),
           title: s.title || 'Code 会话',
           executor: s.executor,
           ...(isNodeSession(s) && { env: s.env, node: s.node }),
@@ -6201,8 +6412,8 @@ module.exports = function codeSession({
     return out;
   }
 
-  function accountInUse(slot) {
-    const s = [...sessions.values()].find((x) => !isNodeSession(x) && x.slot === slot && (x.running || terminals.has(x.id)));
+  function accountInUse(slot, tool) {
+    const s = [...sessions.values()].find((x) => !isNodeSession(x) && (!tool || x.executor === tool) && x.slot === slot && (x.running || terminals.has(x.id)));
     return s ? 'Code 会话 ' + s.id : '';
   }
 
@@ -6214,6 +6425,7 @@ module.exports = function codeSession({
     invalidateCommands,
     pendingApprovals,
     approvalWaiters: (id) => [...permWaiters.values()].filter(w => w.sessionId === id).length, // 诊断 / 测试：本机该会话挂着几个批准请求（含排队的）
+    questionWaiters: (id) => [...questionWaiters.values()].filter(w => w.sessionId === id).length,
     accountInUse,
     diagSessions: () => [...sessions.values()],
     listCaps,
@@ -6226,6 +6438,8 @@ module.exports = function codeSession({
     close,
     _t: {
       sessions,
+      terminals,
+      waitForQuestion,
       sessionEvents,
       pruneOldSessions,
       rememberCommands,

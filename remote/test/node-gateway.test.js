@@ -137,6 +137,13 @@ test('Windows 本人身份的 OpenCode 网关单带 --standalone，Linux 不带'
   }
 });
 
+function sharedSlots(dir, maxJobsTotal, id = 'p', account = 'a') {
+  const plan = { account, nodes: ['a', 'b', 'vps'], unit: '分', window5h: 50, weekly: 500,
+    rate: { m: { input: 1, output: 2, cacheRead: 0 } } };
+  assert.ok(writeJson(path.join(dir, 'gateway.json'), { groups: { mid: [id + '/m'] }, providers: [
+    { id, kind: 'openai', models: ['m'], keyFile: 'unused', baseURL: 'https://example.invalid', plan, maxJobsTotal }
+  ] }));
+}
 test('同一套餐的跨机并发名额随租约分配，其他账号独立', async t => {
   const { coordinator } = require('../gateway-sync.js');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-slots-'));
@@ -144,6 +151,7 @@ test('同一套餐的跨机并发名额随租约分配，其他账号独立', as
   const { accountId } = require('../gateway-sync.js');
   assert.notEqual(accountId('a','plan'), accountId('b','plan'));
   assert.notEqual(accountId('a','plan'), accountId('a','other'));
+  sharedSlots(dir, 2, 'a', 'plan');
   let now = 10000;
   const center = coordinator(dir, () => now);
   const r = { account: accountId('a','plan'), epoch: require('crypto').randomUUID(), maxJobsTotal: 2, events: [] };
@@ -159,10 +167,86 @@ test('同一套餐的跨机并发名额随租约分配，其他账号独立', as
   assert.equal(grant('b'), 1); assert.equal(grant('a'), 1);
 });
 
+test('合账节点名单可选：不写时已登记节点照旧合账，写了只认名单，写坏谁都不收', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-nodes-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mod = require('../gateway-sync.js');
+  const center = mod.coordinator(dir, () => 50000);
+  const row = { account: mod.accountId('p', 'a'), epoch: require('crypto').randomUUID(), events: [] };
+  const write = nodes => assert.ok(writeJson(path.join(dir, 'gateway.json'), { groups: { mid: ['p/m'] }, providers: [
+    { id: 'p', kind: 'openai', models: ['m'], keyFile: 'unused', baseURL: 'https://example.invalid',
+      plan: { account: 'a', unit: '分', window5h: 50, weekly: 500, rate: { m: { input: 1, output: 2, cacheRead: 0 } },
+        ...(nodes !== undefined && { nodes }) } },
+  ] }));
+  write(undefined);
+  assert.equal(center.exchange('anyone', [row]).accounts[0].account, row.account);
+  write(['b']);
+  assert.deepEqual(center.exchange('anyone', [row]), { offline: true });
+  assert.equal(center.exchange('b', [row]).accounts.length, 1);
+  write('b');
+  assert.deepEqual(center.exchange('b', [row]), { offline: true });
+  assert.equal(center.exchange('b', [row], true).accounts.length, 1);
+});
+
+test('合账按控制面分配并发，伪造上限、占用和等位不抢别人的名额', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-untrusted-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mod = require('../gateway-sync.js');
+  const center = mod.coordinator(dir, () => 50000);
+  const row = { account: mod.accountId('p','a'), epoch: require('crypto').randomUUID(), events: [] };
+  assert.deepEqual(center.exchange('a', [row]), { offline: true });
+  sharedSlots(dir, 2);
+  const grant = (name, extra) => center.exchange(name, [{ ...row, ...extra }]).accounts[0].slots;
+  assert.equal(grant('b', {}), 2);
+  assert.equal(grant('a', { maxJobsTotal: 1, active: 1024, waiting: true }), 0);
+  assert.equal(grant('b', { maxJobsTotal: 1024 }), 1);
+});
+
+test('合账拒绝大数、窗口外时间、超量与反复换流，原流仍可重发和追加', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-replay-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  sharedSlots(dir, 2);
+  const mod = require('../gateway-sync.js'), { randomUUID } = require('crypto');
+  let now = 2e12;
+  const center = mod.coordinator(dir, () => now), file = path.join(dir, 'gateway-accounts.json');
+  const row = { account: mod.accountId('p','a'), epoch: randomUUID(), events: [] };
+  const exchange = (events, epoch = row.epoch) => center.exchange('a', [{ ...row, epoch, events }]).accounts[0];
+  const event = { seq: 1, at: now, points: 2 };
+  for (const extra of [{ points: 1e308 }, { points: null }, { points: -1 }, { at: now + 60000 },
+    { at: now - 15 * 86400000 }, { points: undefined, patch: { usedWeek: 1e308 } },
+    { points: undefined, patch: { weekResetAt: Number.MAX_SAFE_INTEGER } }]) {
+    assert.throws(() => exchange([{ ...event, ...extra }]), /同步/);
+  }
+  assert.throws(() => exchange(Array(257).fill(event)), /同步/);
+  assert.throws(() => center.exchange('a', Array.from({ length: 5 }, (_, i) =>
+    ({ ...row, account: mod.accountId('p', i), events: Array(256).fill(event) }))), /同步/);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(exchange([event]).ack, 1);
+  for (let i = 1; i < 8; i++) exchange([], randomUUID());
+  const previous = fs.readFileSync(file, 'utf8');
+  assert.throws(() => exchange([event], randomUUID()), /同步/);
+  assert.equal(fs.readFileSync(file, 'utf8'), previous);
+  assert.equal(exchange([event, { ...event, seq: 2 }]).local5h, 4);
+  const db = JSON.parse(fs.readFileSync(file));
+  db[row.account].events.push(...[1,2].map(seq => ({ ...event, seq, points: 1e308, source: 'node/a' })));
+  writeJson(file, db);
+  const reply = center.exchange('b', [row]);
+  assert.equal(reply.accounts[0].other.usedWeek, 4);
+  const s = { epoch: row.epoch, seq: 0, pending: [] };
+  const state = { planStreams: { [row.account]: s } };
+  assert.throws(() => mod.receive(state, { accounts: [{ ...reply.accounts[0], localWeek: 1e308 }] }, now), /同步/);
+  assert.equal(s.remote, undefined);
+  mod.receive(state, reply, now);
+  assert.equal(s.remote.base.used5h, 4);
+  now += 15 * 86400000;
+  assert.equal(exchange([{ ...event, at: now }], randomUUID()).localWeek, 2);
+});
+
 test('节点名为 vps 时与控制面分别计费并分配名额', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-source-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const { coordinator, accountId } = require('../gateway-sync.js');
+  sharedSlots(dir, 1);
   const center = coordinator(dir, () => 10000);
   const row = { account: accountId('p', 'a'), epoch: require('crypto').randomUUID(), maxJobsTotal: 1,
     events: [{ seq: 1, at: 10000, points: 2 }] };
@@ -223,9 +307,14 @@ test('已占用的套餐名额在原机器释放前不能重分给其他在线�
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const mod = require('../gateway-sync.js');
   let now = 1000;
-  const center = mod.coordinator(dir, () => now);
+  sharedSlots(dir, 2);
+  const assigned = new Map();
+  const center = mod.coordinator(dir, () => now, { demand: name => ({ active: assigned.get(name) }) });
   const r = { account: mod.accountId('p','a'), epoch: require('crypto').randomUUID(), maxJobsTotal: 2, events: [] };
-  const beat = (name, active) => center.exchange(name, [{ ...r, active }]).accounts[0].slots;
+  const beat = (name, active) => {
+    assigned.set(name, active);
+    return center.exchange(name, [{ ...r, active: 0 }]).accounts[0].slots;
+  };
   assert.equal(beat('a', 0), 2);
   for (let i = 0; i < 5; i++) {
     now += 30000;
@@ -285,9 +374,14 @@ test('总名额只有一个时，空闲机器让给正在等位的节点', t => 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-demand-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let now = 1000;
-  const mod = require('../gateway-sync.js'), center = mod.coordinator(dir, () => now);
+  sharedSlots(dir, 1);
+  const queued = new Set(), mod = require('../gateway-sync.js');
+  const center = mod.coordinator(dir, () => now, { demand: name => ({ waiting: queued.has(name) }) });
   const report = { account: mod.accountId('p','a'), epoch: require('crypto').randomUUID(), maxJobsTotal: 1, events: [] };
-  const beat = (name, waiting) => center.exchange(name, [{ ...report, active: 0, waiting }]).accounts[0].slots;
+  const beat = (name, waiting) => {
+    if (waiting) queued.add(name); else queued.delete(name);
+    return center.exchange(name, [{ ...report, active: 0, waiting: !waiting }]).accounts[0].slots;
+  };
   assert.equal(beat('a', false), 1);
   for (let i = 0; i < 4; i++) { now += 30000; beat('b', true); beat('a', false); }
   assert.equal(beat('b', true), 1);

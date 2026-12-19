@@ -584,8 +584,8 @@ test('O2：Key 没存成时重开弹窗，带回地址和模型、写上原因�
   const v = Object.fromEntries(asked[1].fields.map(f => [f.name, f.value]));
   assert.equal([v.name, v.baseURL, v.model].join('|'), '内网|https://llm.example.com/v1|m-1');
   assert.ok(!v.key, 'Key 不回填');
-  assert.match(asked[1].text, /class="lpa-key-err" role="alert">Key 不对或还没开通/);
-  assert.ok(!asked[1].text.includes(h.KEY));
+  assert.match(asked[1].html, /class="lpa-key-err" role="alert">Key 不对或还没开通/);
+  assert.ok(!asked[1].html.includes(h.KEY));
 });
 
 test('O2：新手清单第 2 步跳过来，高亮还没就绪的卡片，已就绪的不高亮', async () => {
@@ -639,4 +639,24 @@ test('O2 追加：本机回环能自动下载 OpenCode 时，「还差一步」�
   assert.ok(html.includes('data-lpa="oc-dl">重试</button>') && html.includes('data-lpa="detect" data-tool="opencode">重新检测'));
   assert.doesNotMatch(html, /网关/);
   assert.ok(!html.includes(h.KEY));
+});
+test('信号源列表标出回复回调和回调映射（第 7 批 A / C），链到云端账号页设置；回调地址转义，密钥不经本机', () => {
+  const h = page({ feishuSettings: async () => {}, showBackups: async () => {}, STATE_TEXT: {}, pvIp: String });
+  const settings = h.add('page-settings');
+  h.ctx.S.page = 'settings'; h.P.st = local;
+  const sources = [
+    { id: 's1', name: 'shop', ingestUrl: 'https://my-cloud.example.org/in/s1', replyHook: 'https://shop.example/<b>loop</b>/…', mapping: { title: '支付异常：{{event}}' } },
+    { id: 's2', name: 'app', ingestUrl: 'https://my-cloud.example.org/in/s2', replyHook: null, mapping: null },
+  ];
+  h.P.cloud = { loggedIn: true, base: 'https://my-cloud.example.org/x?y=1', email: 'a@example.org', space: { name: '我的空间' }, sources };
+  h.setPaint();
+  const html = settings.innerHTML;
+  assert.match(html, /data-i="s1">删除<\/button><\/span><span class="lpa-note lps-hooks">回复回调：已设 <span class="mono">https:\/\/shop\.example\/&lt;b&gt;loop&lt;\/b&gt;\/…<\/span> · 回调映射：已设 · <a href="https:\/\/my-cloud\.example\.org\/account" target="_blank" rel="noopener noreferrer">到网页设置 ↗<\/a>/);
+  assert.match(html, /data-i="s2">删除<\/button><\/span><span class="lpa-note lps-hooks">回复回调：没设（修好后只出草稿，你复制去发） · 回调映射：没设（按默认格式收）/);
+  assert.ok(!html.includes('<b>loop'), '回调地址按文字显示');
+  for (const base of ['javascript:alert(1)', 'https://user:pass@example.org', 'http://example.org']) {
+    h.P.cloud = { ...h.P.cloud, base }; h.setPaint();
+    assert.doesNotMatch(settings.innerHTML, /到网页设置/, base + ' 不给链接');
+  }
+  assert.match(source('loop/loop.css'), /\.lps-li \.lps-hooks \{[^}]*flex: 1 0 100%/);
 });

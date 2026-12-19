@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('crypto');
 const { readSecret } = require('./caller-auth.js');
-const { signedBytes, keyDir } = require('../remote/window-proof.js');
+const { signedBytes, keyDir, codeAction } = require('../remote/window-proof.js');
 
 function windowSigner(dir, create = true) {
   // RFC 8410 的 Ed25519 PKCS#8 前缀，后接独立生成的 32 字节私钥种子。
@@ -20,4 +20,34 @@ function windowSigner(dir, create = true) {
   }
   return { install, sign, privateText: text => text.includes(seed), publicKey: crypto.createPublicKey(privateKey) };
 }
-module.exports = { windowSigner };
+// 只接在回环本机控制面。用户点发送时还没有最终的会话号、快照和附件指纹。
+// 验过完整窗口请求才给这一次动作签最终指令；不接受请求提供的公钥，也不在控制面创建密钥。
+function codeWindow(dir) {
+  let signer;
+  const verify = (route, body) => {
+    signer ||= windowSigner(dir, false);
+    require('./node-approval.js').acceptAction(dir, signer.publicKey, codeAction('code-request', route, body), body.windowProof);
+    return grant(route, body);
+  };
+  // 已配对手机的请求只在控制面进程内经加密通道传进来，外部 HTTP 没有这个身份；
+  // 手机分级和配对校验由会话自己做，这里只按与窗口相同的绑定签这一次动作。
+  verify.phone = (route, body) => {
+    signer ||= windowSigner(dir, false);
+    return grant(route, body);
+  };
+  return verify;
+  function grant(route, body) {
+    const { action, id, env, aid, qid } = body;
+    const turn = route === '/flow/code/revert' ? action === 'edit-restart' :
+      route === '/flow/code/session' && ['send', 'queue-send', 'plan-execute', 'plan-revise'].includes(action);
+    const decisionId = route === '/flow/code/session' && (action === 'approve' ? aid : action === 'answer' ? qid : '');
+    return (kind, node, value) => {
+      if (id && id !== value.sessionId || !id && env !== 'node:' + node ||
+          !(turn && kind === 'code-turn' || decisionId && kind === 'code-decision' && decisionId === value.id)) {
+        throw Error('指令与窗口核准的 Code 操作不符');
+      }
+      return signer.sign(codeAction(kind, node, value));
+    };
+  }
+}
+module.exports = { windowSigner, codeWindow };

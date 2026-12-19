@@ -485,12 +485,13 @@ async function collectCatalog(io, source, existing, reviews) {
       facts
     };
     facts.license ||= gh.license?.spdx_id;
-    const cut = new Date(io.now() - params.activeDays * day).toISOString();
+    const hourIso = (ms) => new Date(Math.floor(ms / 3600000) * 3600000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const cut = hourIso(io.now() - params.activeDays * day);
     const activity = await repositoryActivity(io, e.repo, gh, cut);
     Object.assign(e.metrics, activity.metrics);
     e.metrics.lastRelease = [facts.lastRelease, activity.metrics.lastRelease].filter(Boolean).sort().pop();
     if (e.kind !== 'mcp') {
-      let pin = (await io.gh(base + '/commits?per_page=1&until=' + new Date(io.now() - params.pinCoolDays * day).toISOString()))[0];
+      let pin = (await io.gh(base + '/commits?per_page=1&until=' + hourIso(io.now() - params.pinCoolDays * day)))[0];
       if (!pin) {
         note('review', 'H-AGE', '没有满 ' + params.pinCoolDays + ' 天的提交');
         if (!existing && activity.head) pin = { sha: activity.head, commit: { committer: { date: activity.metrics.lastCommit } } };

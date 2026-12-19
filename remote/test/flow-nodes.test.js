@@ -11,6 +11,7 @@ const registry = require('../flow-nodes.js');
 const { testWindow } = require('./fixtures/window.js');
 const { connect } = require('./fixtures/http-wire.js');
 const { fixtureResult, fixtureApply, client } = require('./helpers/fake-node.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 const hello = { v: 1, node: 'worker', platform: 'linux', version: 'fake', concurrency: 1, requiresApproval: false,
   projects: [{ id: 'demo', label: '项目', path: '/display-only' }], executors: [{ id: 'cursor' }, { id: 'opencode' }] };
@@ -25,12 +26,12 @@ async function setup(t, options = {}) {
   // 事件日志是异步追加的：机器忙时可能在删除途中才落盘（ENOTEMPTY）。删不掉就等一下、重新列目录再删
   t.after(async () => {
     f._t.saveNow();
-    for (let i = 0; ; i++) {
-      try { fs.rmSync(home, { recursive: true, force: true }); return; } catch (e) {
-        if (e.code !== 'ENOTEMPTY' && e.code !== 'EBUSY' || i >= 20) throw e;
-        await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => {
+      try { fs.rmSync(home, { recursive: true, force: true }); return true; } catch (e) {
+        if (e.code !== 'ENOTEMPTY' && e.code !== 'EBUSY') throw e;
+        return false;
       }
-    }
+    }, { timeout: 5000, step: 50, message: '清理临时目录超时' });
   });
   const call = (route, b, source = 'console', query = q) => f.handle(route, b ? 'POST' : 'GET', query, () => b, source);
   const reg = (action, source) => call('/flow/nodes', sign({ id: 'worker', name: 'worker', action }), source);
@@ -47,6 +48,21 @@ function transport(a) {
   const server = require('./fixtures/agent-http.js').agentServer(a);
   return token => client('http://test', token, { createConnection: () => connect(server) });
 }
+test('非字符串差异错误回执被拒；超长报错入口截短后立即结清原请求并脱敏', async t => {
+  const a = await setup(t);
+  const send = transport(a)(a.token);
+  await send('hello', { ...hello, viewCheck: true });
+  const view = a.f.nodes.view({ node: 'worker', project: 'demo' }, 'work');
+  const settled = assert.rejects(view, { message: '项目查看失败 请重试' });
+  const [{ id }] = (await a.post('poll', poll)).viewChecks;
+  await assert.rejects(a.post('view-check', { id, ok: false, error: ['伪装'] }), /error 字段无效/);
+  // 不截短时 20 万个残缺括号进 sanitizeError 要卡几分钟；截到 8000 字并丢掉开头半截后只剩真正的报错
+  const started = Date.now();
+  const long = '{'.repeat(200000) + '\n项目查看失败 {"内部":"内容"} 请重试';
+  assert.deepEqual(await send('view-check', { id, ok: false, error: long }), { ok: true });
+  await settled;
+  assert.ok(Date.now() - started < 10000);
+});
 test('登记、签名绑定节点名，令牌权限、撤销和专用 HTTP 身份', async t => {
   const a = await setup(t);
   assert.equal(a.token.length, 64);
@@ -391,6 +407,45 @@ test('预审换一家：反重力 / Claude 进名单，作者不审自己，没�
     if (!want) assert.match(job.reviewRisk, /作者不审自己/);
   }
 });
+test('定时写单：重启到点、人工触发都沿用反重力主控限制并实际派出第三家终审', async t => {
+  for (const trigger of ['clock', 'manual', 'manual-agy']) {
+    const a = await setup(t);
+    const helloThree = { ...hello, executors: ['codex', 'opencode', 'agy'].map(id => ({ id })) };
+    await a.post('hello', helloThree);
+    const save = { action: 'save', node: 'worker', project: 'demo', executor: 'codex', prompt: '检查并修复',
+      mode: 'write', verify: 'node --test', every_minutes: 15, needs_approval: false };
+    const existing = trigger !== 'manual-agy';
+    const [code, saved] = await a.call('/flow/schedules', { ...save, ...(existing && { via: '反重力' }) }, existing ? 'mcp' : 'console');
+    assert.equal(code, 200, saved.error);
+    a.restart();
+    await a.post('hello', helloThree);
+    const [s] = a.f._t.scheds();
+    assert.equal(s.via || '', existing ? '反重力' : '');
+    if (trigger === 'clock') {
+      s.next = Date.now() - 1;
+      await a.f._t.tick();
+    } else {
+      const [rc, r] = await a.call('/flow/schedules', { action: 'run', id: s.id, via: existing ? 'Claude' : '反重力' }, 'mcp');
+      assert.equal(rc, 200, r.error);
+      assert.equal(s.via || '', existing ? '反重力' : '');
+    }
+    const j = a.f._t.jobs().find(x => x.id === s.lastJob);
+    assert.ok(j, s.note);
+    assert.equal(j.from, 'schedule');
+    assert.equal(j.via, '反重力');
+    assert.equal(j.needsApproval, true);
+    assert.equal(j.finalWant, true);
+    await a.post('result', fixtureResult((await a.post('poll', poll)).jobs[0]));
+    const [pre] = (await a.post('poll', poll)).jobs;
+    assert.equal(pre.executor, 'opencode');
+    await a.post('result', { v: 1, id: pre.id, attempt: pre.attempt, status: 'ok', answer: '结论：通过', rounds: 1, files: [], verifies: [] });
+    const [final] = (await a.post('poll', poll)).jobs;
+    assert.equal(final.executor, 'agy');
+    assert.equal(j.final.id, final.id);
+    assert.equal(j.status, 'awaiting');
+  }
+});
+
 test('终审：反重力当主控的写单，预审后再换第三家，不能自己点批准', async t => {
   const answer = (spec, text) => ({ v: 1, id: spec.id, attempt: spec.attempt, status: 'ok', answer: text, rounds: 1, files: [], verifies: [] });
   for (const [execs, finalAnswer, risk] of [
@@ -749,10 +804,17 @@ test('离线孤儿结算随心跳补报，重复收到不累加', async t => {
   }
 });
 
+function sharePlan(dir, nodes = ['worker']) {
+  const plan = { account: 'shared', nodes, unit: '分', window5h: 50, weekly: 500,
+    rate: { m: { input: 1, output: 2, cacheRead: 0 } } };
+  assert.ok(require('../jsonfile.js').writeJson(path.join(dir, 'gateway.json'), { groups: { mid: ['p/m'] },
+    providers: [{ id: 'p', baseURL: 'https://example.invalid', kind: 'openai', keyFile: 'unused', models: ['m'], plan }] }));
+  return require('../gateway-sync.js').accountId('p', 'shared');
+}
 test('节点轮询交换积分增量，只返回该账号的确认和其他机器用量', async t => {
   const a = await setup(t);
   await a.post('hello', hello);
-  const account = require('crypto').randomBytes(32).toString('hex'), epoch = require('crypto').randomUUID();
+  const account = sharePlan(a.conf), epoch = require('crypto').randomUUID();
   const planSync = [{ account, epoch, events: [{ seq: 1, at: Date.now(), points: 5 }] }];
   for (let i = 0; i < 2; i++) {
     const reply = await a.post('poll', { ...poll, planSync });
@@ -765,11 +827,27 @@ test('节点轮询交换积分增量，只返回该账号的确认和其他机�
 
 test('回环可只向 VPS 合账，不登记项目、不领远程任务', async t => {
   const a = await setup(t), send = transport(a)(a.token);
-  const r = { account: 'a'.repeat(64), epoch: require('crypto').randomUUID(), events: [{ seq: 1, at: Date.now(), points: 2 }] };
+  const r = { account: sharePlan(a.conf), epoch: require('crypto').randomUUID(), events: [{ seq: 1, at: Date.now(), points: 2 }] };
   const reply = await send('plan-sync', { v: 1, planSync: [r] });
   assert.equal(reply.planSync.accounts[0].localWeek, 2);
   assert.deepEqual(Object.keys(reply), ['planSync']);
   assert.equal(a.f.nodes.describe('worker').online, false);
+});
+
+test('登记令牌与自报路由都不能给自己增加合账账号，未授权不影响轮询', async t => {
+  const a = await setup(t), send = transport(a)(a.token);
+  const file = path.join(a.conf, 'gateway-accounts.json');
+  const account = sharePlan(a.conf, ['other']);
+  const r = { account, epoch: require('crypto').randomUUID(), events: [{ seq: 1, at: Date.now(), points: 2 }] };
+  await assert.rejects(send('plan-sync', { v: 1, planSync: [r] }), { status: 403 });
+  await a.post('hello', { ...hello, gateway: { mid: [{ ref: 'p/m', free: false }] } });
+  assert.deepEqual((await a.post('poll', { ...poll, planSync: [r] })).planSync, { offline: true });
+  assert.equal(fs.existsSync(file), false);
+  sharePlan(a.conf);
+  const fake = { ...r, account: 'a'.repeat(64) };
+  const reply = await a.post('poll', { ...poll, planSync: [r, fake] });
+  assert.deepEqual(reply.planSync.accounts.map(row => row.account), [account]);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file))), [account]);
 });
 
 test('保护字段按节点能力下发，软线去重，四类分诊只用本节点回执，登录提醒按节点清除', async t => {

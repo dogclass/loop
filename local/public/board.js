@@ -9,7 +9,7 @@ const bdCan = (m, p, a) => (typeof window !== 'undefined' && window.lpPhone ? lp
   : (typeof window === 'undefined' || !window.LoopPhone || typeof window.LoopPhone.can !== 'function' ? true : Boolean(a !== undefined ? window.LoopPhone.can(m, p, a) : window.LoopPhone.can(m, p))));
 // 接口拒绝新提交的凭据。旧记录、运行摘要及代理错误也只把可显示的文字交给页面。
 function bdPublicText(text) {
-  const credential = /\b(?:Bearer|Basic)\s+\S+|(?:sk-|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}|-----BEGIN [^\n]*PRIVATE KEY-----|(?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?[^\s*]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i;
+  const credential = /\b(?:Bearer|Basic)\s+\S+|(?:sk-|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}|-----BEGIN [^\n]*PRIVATE KEY-----|(?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?[^\s*]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+|(?:^|[^\w+.-])[a-z][\w+.-]{0,31}:\/\/[^\s/?#@:]{0,128}:[^\s/?#@]{1,256}@|\b(?:set-)?cookie["']?\s*[:=]\s*["']?[^\s=;"']+=/i;
   return credential.test(text) ? '（含凭据，已隐藏）' : text;
 }
 function bdPublicData(value) {
@@ -56,10 +56,48 @@ function bdWatchText(w) {
   if (w.state === 'gone') return ver + '上线后 ' + bdDays(w.until - w.liveAt) + ' 天没再出现，修复验证通过。';
   return ver + '上线后又出现了，第 ' + w.round + ' 轮修复没生效。';
 }
+// 第 7 批：信号的 refs 有两种。数组是旧清单 / 本机巡检的「去哪儿看详情」；数字是云端带来的回执码个数（能回复几个人）
+const bdRefCount = s => Number.isSafeInteger(s?.refs) && s.refs > 0 ? s.refs : 0;
+const bdRefLinks = s => Array.isArray(s?.refs) ? s.refs : [];
+// 影响人数（D）：来源方带了匿名用户哈希才有数；没带的显示「—」，不拿次数去猜
+const bdPeople = s => Number.isSafeInteger(s?.people) && s.people > 0 ? '影响 ' + s.people + ' 人' : '影响人数 —';
 function bdSignalCard(s) {
   const [label, color] = bdSeverity[s.severity];
   return `<span><span class="badge">${esc(s.source)}</span> <span class="badge ${color}">● ${label}</span>
-    ×${esc(s.count)} 次${s.watch ? ' ' + bdWatchBadge(s.watch) : ''}</span><small>最近 ${esc(flBj(s.lastAt))} 北京时间</small>`;
+    ×${esc(s.count)} 次 · ${esc(bdPeople(s))}${s.watch ? ' ' + bdWatchBadge(s.watch) : ''}</span><small>最近 ${esc(flBj(s.lastAt))} 北京时间</small>`;
+}
+// 回复反馈人（第 7 批 A）：修好关单后回环起草，人点发送；云端只把回执码 + 正文回调给来源方，来源方用自己的渠道发。
+// 草稿、错误都是外来文字，一律 esc；发送只在电脑窗口（手机按 M1 原则只看和复制）
+function bdReplyBox(t) {
+  const s = t.signal, r = s.reply, n = bdRefCount(s), replied = Number.isSafeInteger(s.replied) ? s.replied : 0;
+  const relapse = replied > 0 && s.watch?.state === 'still'
+    ? '<p class="bd-reply-relapse" role="status"><span class="badge bad">问题复发</span> 已回复过 ' + replied + ' 人，问题复发；再次修好关单后会起草一条更正回复。</p>' : '';
+  if (!r?.draft) {
+    if (s.drafting) return relapse + '<h3>回复反馈人</h3><p class="muted" role="status">正在起草回复…</p>';
+    if (n && t.status !== 'done') return relapse + '<p class="muted">有 ' + n + ' 位反馈人留了回执码，修好关单后回环会起草回复，你点发送才会发出。</p>';
+    return relapse;
+  }
+  const by = r.draftBy === 'model' ? '<span class="badge">AI 起草</span>' : '<span class="badge">固定模板</span>';
+  const mode = r.mode === 'followup' ? ' <span class="badge wait">复发后更正</span>' : '';
+  const counts = [r.delivered ? '送达 ' + r.delivered + ' 人' : '', r.failed ? '失败 ' + r.failed + ' 人' : '', r.pending ? r.pending + ' 人等重试' : ''].filter(Boolean).join(' · ');
+  const state = r.sentAt ? '<p role="status">已发送 · ' + esc(flBj(r.sentAt)) + ' 北京时间' + (counts ? ' · ' + esc(counts) : '') + '</p>' +
+      (r.error ? '<p role="alert">最后一次错误 · ' + esc(r.error) + '</p>' : '') : r.dismissed ? '<p class="muted" role="status">已选不回复</p>' : '';
+  const canSend = Boolean(s.canReply) && bdCan('POST', '/board/ticket');
+  const text = canSend ? '<label class="field">回复正文（最多 500 字，发出前可改）<textarea id="bd-reply-text" rows="4" maxlength="500">' + esc(r.draft) + '</textarea></label>'
+    : '<div class="bd-copy" id="bd-reply-draft">' + esc(r.draft) + '</div>';
+  const copy = bdButton('reply-copy', '复制');
+  let acts;
+  if (canSend) {
+    const count = Number.isSafeInteger(s.replyCount) && s.replyCount > 0 ? s.replyCount : n;
+    acts = bdButton('reply-send', '发送给 ' + count + ' 人') + (s.replyVerified ? '' : ' <span class="badge wait">还没验证修好</span>') +
+      ' ' + copy + ' ' + bdButton('reply-skip', '不回复');
+  } else {
+    const why = !s.replyHook || !n ? (s.source === 'mail' && !s.feed ? '邮件来的信号没有回执码，复制后自己回邮件。' : '来源没接回复回调，复制后用你自己的渠道发。')
+      : r.sentAt || r.dismissed ? '' : !bdCan('POST', '/board/ticket') ? '到电脑上发送' : t.status !== 'done' ? '单子重开了，修好关单后再发。'
+      : r.pending ? '还在投递，等云端重试结果。' : '现在发不了：请确认已登录回环云端、用的是这张单原来的空间，再刷新。';
+    acts = copy + (why ? ' <span class="muted">' + esc(why) + '</span>' : '');
+  }
+  return relapse + `<section class="bd-reply" aria-labelledby="bd-reply-h"><h3 id="bd-reply-h">回复反馈人 ${by}${mode}</h3>${state}${text}<div class="bd-bar">${acts}</div></section>`;
 }
 function bdSignalDetail(t) {
   const s = t.signal;
@@ -67,13 +105,15 @@ function bdSignalDetail(t) {
   const previous = t.reopenOf ? '<p>曾在 <button class="link" data-act="bd-open" data-id="' + esc(t.reopenOf) + '">' +
     esc(t.reopenOf) + '</button> 处理过，又出现了</p>' : '';
   const metrics = Object.entries(s.metrics).map(([k, n]) => '<tr><th scope="row">' + esc(k) + '</th><td>' + esc(n) + '</td></tr>').join('');
-  const refs = s.refs.map(r => '<li>' + esc(r.label) + ' · ' + esc(r.how) + '</li>').join('');
+  const refs = bdRefLinks(s).map(r => '<li>' + esc(r.label) + ' · ' + esc(r.how) + '</li>').join('');
+  const n = bdRefCount(s);
+  const impact = '<p class="bd-impact">' + esc(bdPeople(s)) + ' · ×' + esc(s.count) + ' 次' + (n ? ' · ' + n + ' 位反馈人留了回执码' : '') + '</p>';
   const w = s.watch;
   const watch = w ? '<p class="bd-watch">修复验证 ' + bdWatchBadge(w) + ' ' + esc(bdWatchText(w)) +
     (w.state === 'waiting' && bdCan('POST', '/board/ticket') ? ' ' + bdButton('signal-live', '已发版') : '') + '</p>' : '';
   const mail = s.source === 'mail' && s.kind === 'mail' && !s.feed
     ? '<p class="small">邮件来自外部，标题和摘要仅供参考。派单前，请在需求单描述里写明任务。</p>' : '';
-  return previous + watch + mail + '<p class="bd-copy">' + esc(s.summary) + '</p>' +
+  return previous + watch + mail + impact + bdReplyBox(t) + '<p class="bd-copy">' + esc(s.summary) + '</p>' +
     (t.similar?.length ? jvRootCauses(t.similar, esc) : '') +
     (metrics ? '<table><thead><tr><th>指标</th><th>数值</th></tr></thead><tbody>' + metrics + '</tbody></table>' : '') +
     (refs ? '<h3>去哪儿看详情</h3><ul>' + refs + '</ul>' : '') +
@@ -103,6 +143,9 @@ function bdRender() {
     if (q && ![t.title, t.description, t.id].some(s => s.toLowerCase().includes(q))) continue;
     groups[t.status]?.push(t);
   }
+  // 按「影响人数 → 次数」排（D）：和接口 sort=people 同一规则；没带人数的按 0 排在后面，不按次数猜人数
+  if ($('#bd-sort')?.value === 'people') for (const group of Object.values(groups))
+    group.sort((a, b) => (b.signal?.people || 0) - (a.signal?.people || 0) || (b.signal?.count || 0) - (a.signal?.count || 0));
   for (const [s, group] of Object.entries(groups)) {
     const lane = $('#bd-' + s + '-lane');
     lane.hidden = s === 'cancelled' && !cancelled;
@@ -156,7 +199,7 @@ async function bdLoad() {
     const newer = BD.ticket && list.find(t => t.id === BD.ticket.id && (t.version !== BD.ticket.version || t.githubRepo !== BD.ticket.githubRepo || t.dependencyText !== BD.ticket.dependencyText ||
       list.some(child => child.parent === t.id && !BD.ticket.children?.some(k => k.id === child.id && k.status === child.status && k.title === child.title)) ||
       BD.ticket.children?.some(k => !list.some(child => child.id === k.id && child.parent === t.id))));
-    if (newer && !BD.writing && BD.screen === 'detail' && !$('#bd-comment')?.value && document.activeElement !== $('#bd-comment'))
+    if (newer && !BD.writing && BD.screen === 'detail' && !$('#bd-comment')?.value && document.activeElement !== $('#bd-comment') && !bdReplyEditing())
       await bdRead(newer.id, true);
   } catch (e) {
     if (request === BD.listRequest) $('#bd-message').textContent = bdPublicText(friendlyErr(e));
@@ -171,12 +214,13 @@ function boardPage() {
       <section id="bd-github" hidden></section><section id="bd-signals" hidden></section><section id="bd-team" hidden></section><section id="bd-tickets"><div class="bd-bar"><h2>需求看板</h2>
       <input type="search" id="bd-search" aria-label="搜索需求单" placeholder="搜索标题、描述或编号">
       <select id="bd-label" aria-label="按标签筛选"><option value="">全部标签</option></select>
+      <select id="bd-sort" aria-label="排序"><option value="">默认顺序</option><option value="people">按影响人数 → 次数</option></select>
       <label><input type="checkbox" id="bd-cancelled"> 显示已取消</label>
       <button class="btn primary" data-act="bd-new">新建需求单</button></div>
       <p id="bd-message" role="status">读取中…</p><div id="bd-sum" class="jv-sum" hidden></div><div id="bd-crew" class="jv-crew" hidden></div><div class="bd-grid">${lanes.join('')}</div></section></div>
       <dialog id="bd-dialog" aria-labelledby="bd-heading"></dialog>`;
     $('#bd-search').addEventListener('input', bdRender);
-    for (const id of ['#bd-label', '#bd-cancelled']) $(id).addEventListener('change', bdRender);
+    for (const id of ['#bd-label', '#bd-sort', '#bd-cancelled']) $(id).addEventListener('change', bdRender);
     $('#bd-dialog').addEventListener('close', () => {
       if ($('#bd-dialog').open) return;
       BD.request++; BD.ticket = null; BD.screen = ''; $('#bd-dialog').replaceChildren();
@@ -193,8 +237,14 @@ function boardPage() {
 // 对话框里写了没保存的东西（评论框、新建 / 编辑 / 唤醒表单里的字），按 Esc 或「关闭」先问一句。
 // 回环里不问：直接关，写了的留成草稿，下次打开同一张单 / 同一个表单自动填回（LPUX.dlgDraft，定案 10）
 const bdDrafts = () => typeof LPUX === 'object' && Boolean(LPUX?.dlgDraft);
+// 回复正文改过或正在输入：轮询别重画详情，免得冲掉改了一半的回复
+function bdReplyEditing() {
+  const box = $('#bd-reply-text');
+  return Boolean(box && (document.activeElement === box || bdReplyChanged(box)));
+}
+const bdReplyChanged = box => typeof box?.defaultValue === 'string' && box.value !== box.defaultValue;
 function bdDirty() {
-  if ($('#bd-comment')?.value.trim()) return true;
+  if ($('#bd-comment')?.value.trim() || bdReplyChanged($('#bd-reply-text'))) return true;
   return [...$('#bd-dialog').querySelectorAll('form input:not([type=checkbox]):not([type=radio]), form textarea')].some(f => f.value !== f.defaultValue);
 }
 async function bdCloseOk() {
@@ -275,7 +325,7 @@ async function bdRead(id, polling = false) {
   try {
     const t = await vps('/board/ticket?id=' + encodeURIComponent(id));
     if (request !== BD.request || !$('#bd-dialog').open) return;
-    if (polling && (BD.screen !== 'detail' || $('#bd-comment')?.value || document.activeElement === $('#bd-comment'))) return;
+    if (polling && (BD.screen !== 'detail' || $('#bd-comment')?.value || document.activeElement === $('#bd-comment') || bdReplyEditing())) return;
     const display = bdPublicData(t);
     if (t.runs?.some(r => r.id === t.liveRun && r.status === 'awaiting-start')) {
       display.startDetail = await nodeJobDetail(await vps('/flow/job?id=' + encodeURIComponent(t.liveRun)));
@@ -363,10 +413,12 @@ async function bdWrite(t, write) {
     await Promise.all([bdLoad(), fwLoad()]);
   } catch (e) {
     if (e.status === 409) {
-      toast('这张单刚被改过', 'err');
+      // 关联 Issue、回复发送的 409 各有原因（没回调、换了云端空间、在投递），照原话说
+      const own = /关联|回复|云端|投递|发送/.test(e.message);
+      toast(own ? bdPublicText(friendlyErr(e)) : '这张单刚被改过', 'err');
       if (t.id && request === BD.request && $('#bd-dialog').open) {
         await bdRead(t.id);
-        if (BD.ticket?.id === t.id) bdError(e.message.includes('关联') ? friendlyErr(e) : '这张单刚被改过，已重新载入');
+        if (BD.ticket?.id === t.id) bdError(own ? friendlyErr(e) : '这张单刚被改过，已重新载入');
       }
       await Promise.all([bdLoad(), fwLoad()]);
     } else {
@@ -451,6 +503,30 @@ Object.assign(ACTS, {
     return bdWrite(t, () => bdChange(t, 'comment', { text, trigger }));
   },
   'bd-signal-live': () => { const t = BD.ticket; return bdWrite(t, () => bdChange(t, 'signal-live', {})); },
+  // 回复：确认框只放固定文字和人数，草稿正文不进 ask()（外来文字只在详情里转义显示）
+  'bd-reply-copy': async () => {
+    const r = BD.ticket?.signal?.reply;
+    if (!r?.draft) return;
+    await copyText($('#bd-reply-text')?.value ?? r.draft);
+  },
+  'bd-reply-send': async () => {
+    const t = BD.ticket, s = t?.signal, r = s?.reply;
+    if (!r?.draft || !s.canReply) return;
+    const box = $('#bd-reply-text'), text = (box ? box.value : r.draft).trim();
+    if (!text) return bdError('回复正文不能空着');
+    if ([...text].length > 500) return bdError('回复正文最多 500 字');
+    const count = Number.isSafeInteger(s.replyCount) && s.replyCount > 0 ? s.replyCount : bdRefCount(s);
+    const note = '回环云端把这段回复交给来源方，由来源方用自己的渠道发给 ' + count + ' 位反馈人，发出后收不回。' +
+      (s.replyVerified ? '' : '这张单还没经过上线验证，确认真的修好了再发。');
+    if (!await ask('发送给 ' + count + ' 人？', { text: note, ok: '发送' })) return;
+    return bdWrite(t, () => bdChange(t, 'signal-reply', { mode: r.mode, text }));
+  },
+  'bd-reply-skip': async () => {
+    const t = BD.ticket;
+    if (!t?.signal?.reply?.draft) return;
+    if (!await ask('不回复这张单？', { text: '草稿留着可以复制，这张单不再提示发送。', ok: '不回复' })) return;
+    return bdWrite(t, () => bdChange(t, 'signal-no-reply', { mode: t.signal.reply.mode }));
+  },
   'bd-link': b => {
     const t = BD.ticket, linkAction = b.dataset.link;
     return bdWrite(t, () => bdChange(t, 'link', { linkAction, ...(linkAction === 'attach' && { number: Number($('#bd-issue-number').value) }) }));
@@ -568,7 +644,8 @@ async function bdSignalsPage(request) {
       <p>${esc(s.lastResult)}</p>${s.lastError ? '<p role="alert">上次错误 · ' + esc(s.lastError) + '</p>' : ''}
       ${bdQuotaText(s.quota) ? `<p${s.quota.held ? ' role="status"' : ''}>${esc(bdQuotaText(s.quota))}</p>` : ''}
       <p>游标 · ${esc(s.cursor || '—')}</p><table><thead><tr><th>来源</th><th>开关</th><th>每日上限</th><th>今天已建</th>
-      <th>今天已跳过</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+      <th>今天已跳过</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="muted">回复反馈人的回调、把任意回调转成信号的映射（含支付异常预设），都在回环云端账号页的信号源里设置${typeof S === 'object' && S.st?.edition === 'loop' ? '（设置 → 云端账号 → 信号源 → 到网页设置）' : ''}。没设回调的来源，修好后只出草稿，复制去发。</p>`;
   } catch (e) { if (request === BD.listRequest) root.textContent = bdPublicText(friendlyErr(e)); }
 }
 function bdSignalLimit(source) {

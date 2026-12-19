@@ -139,14 +139,15 @@ test('清理改名失败保留原件，追加报错有失败心跳，后续仍�
   assert.deepEqual(f.get().map(x => JSON.parse(x).id), ['过期', '原有', '恢复']);
 });
 
-test('日志坏行和半截尾行不被清理覆盖，也不吞掉下一笔', async t => {
+test('日志坏行和半截尾行被跳过保留，过期行仍被清理，且不吞掉下一笔', async t => {
   const f = fixture(t, old + 'bad\n{"t":');
   const u = f.open();
   await u.summary();
   assert.equal(f.beat()['usage-store'].ok, false);
+  assert.match(f.beat()['usage-store'].note, /跳过 2 行损坏记录/);
   await u.record(row('新记录'));
-  assert.deepEqual(f.get().slice(0, 3), [old.trim(), 'bad', '{"t":']);
-  assert.equal(JSON.parse(f.get()[3]).id, '新记录');
+  assert.deepEqual(f.get().slice(0, 2), ['bad', '{"t":']);
+  assert.equal(JSON.parse(f.get()[2]).id, '新记录');
 });
 
 test('周报写出后标记失败，重开实例按事件编号补存，避免重复提醒', async t => {
@@ -428,4 +429,43 @@ test('拆单平均每张：分子分母用同一批整张算得出价的单；�
   assert.deepEqual([s.split.avgUsd, s.split.avgCny], [1, 2], '分币种各除以同一批 2 张：$2 / 2、¥4 / 2，不是 (2 + 4) / 2');
   s.n = 1; s.split.n = 3;
   assert.match(usage._t.soloText(s), /估算花费 \$2\.00 \+ ¥7\.00.*平均每张 \$1\.00 \+ ¥2\.00/);
+});
+
+test('L1-10(b,c) me.by 免疫原型污染，用量清理跳过坏行并计数，支持定时/注入时钟清理', async (t) => {
+  // (b) 原型污染正例 + 普通团队名反例
+  const me = usage._t.meInit();
+  for (const name of ['__proto__', 'toString', 'constructor', '直接派', '审改队']) {
+    usage._t.meAdd(me, { team: name, total: 10000, wait: 2000, look: 8000 });
+  }
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.getPrototypeOf(me.by), null);
+  assert.equal(me.by['__proto__'].n, 1);
+  assert.equal(me.by['toString'].n, 1);
+  assert.equal(me.by['constructor'].n, 1);
+  assert.equal(me.by['审改队'].n, 1);
+  assert.match(usage._t.meText(me), /审改队 1 张/);
+
+  // (c) 含一行坏 JSON 的用量文件清理后过期行被删、坏行计数 1，未过期保留；推进时钟后再清
+  let clock = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const keepRow = { ...row('未过期'), t: clock - 10 * 864e5 };
+  const expRow = { ...row('已过期'), t: clock - 130 * 864e5 };
+  const CONF_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-l110-'));
+  t.after(() => fs.rmSync(CONF_DIR, { recursive: true, force: true, maxRetries: 3 }));
+  const dir = path.join(CONF_DIR, 'flow');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'usage.jsonl');
+  writeText(file, line(expRow) + '{corrupt-json\n' + line(keepRow));
+  const u = usage({ CONF_DIR, now: () => clock });
+  const res1 = await u.prune(clock);
+  assert.equal(res1.badLines, 1);
+  const lines1 = fs.readFileSync(file, 'utf8').trim().split('\n');
+  assert.equal(lines1.length, 2, '过期行应被删除，坏行与未过期行保留');
+  assert.equal(lines1[0], '{corrupt-json');
+  assert.equal(JSON.parse(lines1[1]).id, '未过期');
+  // 推进时钟 130 天后再次定时清理：原先未过期行也应被清理
+  clock += 130 * 864e5;
+  const res2 = await u.prune(clock);
+  assert.equal(res2.removed, 1);
+  assert.equal(res2.badLines, 1);
+  assert.deepEqual(fs.readFileSync(file, 'utf8').trim().split('\n'), ['{corrupt-json']);
 });

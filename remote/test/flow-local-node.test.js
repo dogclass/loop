@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('./helpers/wait-for.js');
 const crypto = require('node:crypto');
 
 const { fixture } = require('./helpers/vps-run.js');
@@ -82,12 +83,11 @@ for (const [name, sequence] of Object.entries(cases)) test('本机协议往返�
     const [code, result] = await post('jobs', { executor: 'cursor', model: 'manual', cwd, title: '回归', prompt: '回归',
       mode: name === 'read' ? 'read' : 'write', verify: 'fixture-check', save_verify: true, needs_approval: true, retries: 1 });
     assert.equal(code, 200, result.error);
-    const j = list[0], end = Date.now() + 8000;
-    while (Date.now() < end) {
+    const j = list[0];
+    await waitFor(async () => {
       if (name === 'cancel' && j.status === 'running') await cancel(j.id);
-      if (recorded.has(j.id) && (name !== 'cascade' || j.cascadeNext || j.autoRework?.state === 'failed')) break;
-      await delay(5);
-    }
+      return recorded.has(j.id) && (name !== 'cascade' || j.cascadeNext || j.autoRework?.state === 'failed');
+    }, { timeout: 8000, step: 5 }).catch(() => {});
     assert.ok(recorded.has(j.id), j.log);
     assert.deepEqual(states, ['queued','preparing', ...sequence], j.log);
     if (name === 'partial' || name === 'cancel')
@@ -105,7 +105,7 @@ for (const [name, sequence] of Object.entries(cases)) test('本机协议往返�
     for (const extra of prompts.slice(1)) assert.doesNotMatch(extra, /ffmpeg -nostdin|分钟没输出/);
     if (name === 'retry') assert.match(prompts[1], /^验收命令 `fixture-check` 没通过（退出码 1）/);
     if (name === 'cascade') {
-      while (Date.now() < end && !recorded.has(list[1]?.id)) await delay(5);
+      await waitFor(() => recorded.has(list[1]?.id), { timeout: 8000, step: 5 }).catch(() => {});
       assert.ok(recorded.has(list[1]?.id), list[1]?.log);
       assert.equal(list[1]?.status, 'awaiting', list[1]?.log);
     }

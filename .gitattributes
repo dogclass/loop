@@ -5,3 +5,4 @@ remote/* text eol=lf
 remote/web/* text eol=lf
 docs/catalog-policy.md text eol=lf
 cloud/deploy/*.logrotate text eol=lf
+cloud/web/sdk/*.js -text

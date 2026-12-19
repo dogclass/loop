@@ -494,3 +494,85 @@ test('模板「批量改名」自带内置改名检查：前端两处写的是�
   const node = fs.readFileSync(path.join(__dirname, '../../local/public/local-node.js'), 'utf8');
   assert.ok(node.includes(`d.start.verify === '${exam.RENAME_CHECK}'`), '本机批准卡不要求把它加进允许清单');
 });
+
+test('L1-12 验收锁定覆盖 test/helpers、*.spec.*、scripts.test；测试数下降不通过；read 拒软链与超大文件', async (t) => {
+  // 正例 1：改 test/helpers、*.spec.js、package.json scripts.test 均判验收不通过
+  const lock = ['test/core.test.js'];
+  assert.deepStrictEqual(exam.lockedFiles(lock, [{ path: 'test/helpers/mock.js' }]), ['test/helpers/mock.js']);
+  assert.deepStrictEqual(exam.lockedFiles(lock, [{ path: 'src/foo.spec.js' }]), ['src/foo.spec.js']);
+  assert.deepStrictEqual(exam.lockArgs(['src/foo.spec.js', 'test/helpers/mock.js']), ['--test', '--', './src/foo.spec.js']);
+  assert.deepStrictEqual(exam.lockedFiles(lock, [{ st: 'D', path: 'test/helpers/old.js' }, { st: 'R', from: 'test/a.test.js', path: 'src/a.js' }]), ['test/helpers/old.js', 'test/a.test.js']);
+  // 反例：新加的测试文件、拿不到前后内容的 package.json 不算改验收
+  assert.deepStrictEqual(exam.lockedFiles(lock, [{ st: 'A', path: 'test/new-case.test.js' }, { st: 'A', path: 'test/helpers/new.js' }]), []);
+  assert.deepStrictEqual(exam.lockedFiles(lock, [{ st: 'M', path: 'package.json' }]), []);
+  const basePkg = JSON.stringify({ name: 'demo', scripts: { test: 'node --test' } });
+  const badPkg = JSON.stringify({ name: 'demo', scripts: { test: 'exit 0' } });
+  const samePkg = JSON.stringify({ name: 'demo', version: '1.0.1', scripts: { test: 'node --test' } });
+  assert.strictEqual(exam.testScriptChanged(basePkg, badPkg), true);
+  assert.strictEqual(exam.testScriptChanged(basePkg, samePkg), false);
+
+  const okTap = 'TAP version 13\nok 1 - a\nok 2 - b\nok 3 - c\n1..3\n# tests 3\n# pass 3\n# fail 0\n';
+  const basePass = exam.baseResult({ code: 0, out: okTap, at: 1 });
+  assert.strictEqual(basePass.tests, 3);
+
+  const helperTamper = await exam.judgeRound(basePass, { code: 0, out: okTap, at: 2 }, lock, () => ({ code: 0, out: okTap, at: 2 }), {
+    files: [{ st: 'M', path: 'test/helpers/mock.js' }],
+  });
+  assert.strictEqual(helperTamper.code, 1);
+  assert.strictEqual(helperTamper.locked, true);
+
+  const pkgTamper = await exam.judgeRound(basePass, { code: 0, out: '', at: 2 }, [], undefined, {
+    files: [{ st: 'M', path: 'package.json' }],
+    readBase: () => basePkg,
+    readCurrent: () => badPkg,
+  });
+  assert.strictEqual(pkgTamper.code, 1);
+  assert.strictEqual(pkgTamper.locked, true);
+  assert.match(pkgTamper.out, /scripts\.test/);
+
+  // 正例 2：测试数比基线少时不硬判失败，记下 testsDrop 进合并风险表（写明删了哪些测试文件）
+  const fewerTap = 'TAP version 13\nok 1 - a\n1..1\n# tests 1\n# pass 1\n# fail 0\n';
+  const dropFiles = [{ st: 'M', path: 'src/app.js' }, { st: 'D', path: 'test/old.test.js' }, { st: 'M', path: 'test/app.test.js' }];
+  const dropped = await exam.judgeRound(basePass, { code: 0, out: fewerTap, at: 2 }, [], undefined, { files: dropFiles });
+  assert.strictEqual(dropped.code, 0);
+  assert.deepStrictEqual(dropped.testsDrop, { base: 3, current: 1 });
+  const dropRisk = exam.examRisks(dropped, dropFiles).find(r => r.startsWith('用例数下降'));
+  assert.strictEqual(dropRisk, '用例数下降 2 条（起点 3 条，本次 1 条；删了测试文件：test/old.test.js；改过的测试文件：test/app.test.js）');
+  // 没动测试文件也照样进风险表，写明可能是少跑了用例
+  const dropNoTestFile = exam.examRisks(dropped, [{ st: 'M', path: 'src/app.js' }]);
+  assert.ok(dropNoTestFile.some(r => /^用例数下降 2 条.*没动测试文件/.test(r)));
+  // 起点就挂的分支（按退出码判）同样只记风险、不改退出码
+  const droppedFallback = await exam.judgeRound({ ...basePass, code: 1, parsed: false, n: 1 }, { code: 0, out: fewerTap, at: 2 }, [], undefined, { files: dropFiles });
+  assert.strictEqual(droppedFallback.code, 0);
+  assert.deepStrictEqual(droppedFallback.testsDrop, { base: 3, current: 1 });
+  // 反例：用例数不少于起点时没有这条风险
+  const samePass = await exam.judgeRound(basePass, { code: 0, out: okTap, at: 2 }, [], undefined, { files: dropFiles });
+  assert.strictEqual(samePass.testsDrop, undefined);
+  assert.ok(!exam.examRisks(samePass, dropFiles).some(r => r.startsWith('用例数下降')));
+
+  // 正例 3：readSafe 拒绝软链和超过上限的大文件
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-verify-read-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'secret.txt');
+  fs.writeFileSync(target, 'SECRET_DATA');
+  const link = path.join(dir, 'link.txt');
+  try {
+    fs.symlinkSync(target, link);
+    assert.strictEqual(exam.readSafe(link), '');
+  } catch {
+    // Windows 无建软链权限时用 mock fs 断言软链拒收分支
+    assert.strictEqual(exam.readSafe('x', 1024, {
+      fs: { lstatSync: () => ({ isSymbolicLink: () => true, isFile: () => false, size: 10n }) },
+    }), '');
+  }
+  const big = path.join(dir, 'big.txt');
+  fs.writeFileSync(big, 'x'.repeat(2048));
+  assert.strictEqual(exam.readSafe(big, 1024), '', '超过大小上限应拒读');
+  assert.strictEqual(exam.readSafe(target, 1024), 'SECRET_DATA', '普通小文件应正常读入');
+
+  // 反例：只改业务代码且测试全过（数量不少于基线）照常验收通过
+  const cleanPass = await exam.judgeRound(basePass, { code: 0, out: okTap, at: 2 }, lock, () => ({ code: 0, out: okTap, at: 2 }), {
+    files: [{ st: 'M', path: 'src/app.js' }],
+  });
+  assert.strictEqual(cleanPass.code, 0);
+});

@@ -34,7 +34,8 @@ function packet(req, rid = rand()) {
   return chunks;
 }
 
-async function setup(t, handle, onRevoke) {
+// app：默认按「用回环 App 扫码」配对（全权）。浏览器配对的限制见文件末尾的审计 C4-1 用例。
+async function setup(t, handle, onRevoke, { app = true } = {}) {
   // Windows 的临时目录常带短路径名（RUNNER~1 这类），本机媒体会拿真实路径核对文件夹，先解析掉。
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'phone-m1-')));
   // 手机提醒有自己的测试（phone-push.test.js）。这里先关掉，免得它每轮读一次看板，把「本机被调了几次」算乱。
@@ -82,7 +83,7 @@ async function setup(t, handle, onRevoke) {
   }
   t.after(() => { desk?.stop(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); });
   restart();
-  const { url } = await desk.pair();
+  const { url } = await desk.pair({ app });
   const [pairId, code, secret] = new URL(url).hash.slice(1).split('.');
   key = Buffer.from(secret, 'base64url');
   ({ phone, token } = cloud.claim(pairId, code, 'test', 'test'));
@@ -523,8 +524,11 @@ test('吊销时中断正在做的操作，丢弃半截请求和已经排队的�
   const running = s.raw(s.seal(write));
   const signal = await entered;
   assert.equal((await s.step(half[0]))[0].k, 'ack');
+  // 走手机真实的发送接口排进云端队列（带账号份额记账），别直接塞半成品条目
   const queued = { phone: s.phone, data: s.seal(half[1]) };
-  s.cloud._desks.get(s.device.id).queue.push(queued);
+  s.advance(1000); // 手机接口每秒限 3 次，前面握手已用过
+  s.cloud.send(s.token, queued.data);
+  assert.equal(s.cloud._desks.get(s.device.id).queue.filter(x => x.phone === s.phone && x.data === queued.data).length, 1);
   await s.desk.revoke(s.phone);
   assert.equal(signal.aborted, true);
   finish(); await running;
@@ -1562,17 +1566,20 @@ test('旧长轮询返回晚了不会误删刚配好的手机，云端已吊销�
   assert.deepEqual(Object.keys(s.desk._keys().phones), [id]);
 });
 
-async function pairedWindow(t) {
+async function pairedWindow(t, { app = true } = {}) {
   let flow, code;
-  const s = await setup(t, (...args) => flow.handle(...args), id => code.revokePhone(id));
+  const s = await setup(t, (...args) => flow.handle(...args), id => code.revokePhone(id), { app });
   const home = s.dir, dir = path.join(home, 'control'), root = path.join(home, 'media');
   fs.mkdirSync(dir); fs.mkdirSync(root);
   const projects = [{ id: 'mine', label: '视频', path: root, trusted: true }, { id: 'other', label: '其他', path: path.join(home, 'other') }];
   require('../platform/index.js').privateWrite(path.join(dir, 'node.json'), JSON.stringify({ projects }));
   const options = { HOME: home, CONF_DIR: dir, localControl: true, edition: 'loop' };
+  // local-pc 是逐单批准的节点：电脑上的 Code 请求要带窗口签名，同本机窗口转发时一样。
+  const { codeWindow, windowSigner } = require('../../local/window-sign.js');
+  const signer = windowSigner(dir), signed = b => ({ ...b, windowProof: signer.sign(require('../window-proof.js').codeAction('code-request', '/flow/code/session', b)) });
   flow = require('../flow.js')({ ...options, phoneSession: () => code }, { noTimers: true });
-  code = require('../code-session.js')({ ...options, nodes: flow.nodes, isPhonePaired: id => s.desk.isPaired(id),
-    onPhoneChange: except => s.desk.changed(except),
+  code = require('../code-session.js')({ ...options, nodes: flow.nodes, codeWindow: codeWindow(dir), isPhonePaired: id => s.desk.isPaired(id),
+    isPhoneApp: id => s.desk.isApp(id), onPhoneChange: except => s.desk.changed(except),
     cliCaps: { codex: { appServer: true } } });
   flow.setCodeNeeds(code.pendingApprovals);
   t.after(() => code.close());
@@ -1582,7 +1589,7 @@ async function pairedWindow(t) {
   const phone = s.connect();
   const h = require('./helpers/loop-window.js').fixture({ LoopPhone: phone, fetch() { assert.fail('不能直连'); } });
   h.part('app.js', 'async function api(', '// 页面轮询');
-  return { s, home, dir, root, flow, code, phone, h };
+  return { s, home, dir, root, flow, code, phone, h, signed };
 }
 
 test('手机 Code 列表和新建都取本机登记与在线节点允许的交集，点新建时重查授权', async t => {
@@ -1611,10 +1618,10 @@ test('手机 Code 列表和新建都取本机登记与在线节点允许的交�
 });
 
 test('手机 Code 发送经加密通道分段计时，一条消息一行，电脑发送不记，内容和标识不入日志', async t => {
-  const { s, code, phone } = await pairedWindow(t);
+  const { s, code, phone, signed } = await pairedWindow(t);
   const log = t.mock.method(console, 'error', () => {});
   const p = '/flow/code/session';
-  const [, session] = await code.handle(p, 'POST', new URLSearchParams(), () => ({
+  const [, session] = await code.handle(p, 'POST', new URLSearchParams(), () => signed({
     action: 'create', env: 'node:local-pc', project: 'mine', executor: 'codex',
   }), 'console');
   const body = { action: 'send', id: session.id, text: '注意保密\n不能记录', messageKey: rand() };
@@ -1624,7 +1631,7 @@ test('手机 Code 发送经加密通道分段计时，一条消息一行，电�
   assert.match(line, /^\[phone-send\](?: [\u4e00-\u9fff]+=\d+ms)+ 合计=\d+ms$/);
   assert.match(line, /解密验重.*解包排队.*登记请求.*通道校验.*核对会话参数.*读取会话.*准备节点任务.*记下消息.*保存会话.*通知节点.*保存回执/);
   for (const text of [session.id, body.messageKey, '保密', '不能记录', s.phone, 'mine', 'codex']) assert.ok(!line.includes(text));
-  assert.equal((await code.handle(p, 'POST', new URLSearchParams(), () => ({ ...body, messageKey: rand() }), 'console'))[0], 200);
+  assert.equal((await code.handle(p, 'POST', new URLSearchParams(), () => signed({ ...body, messageKey: rand() }), 'console'))[0], 200);
   assert.equal(log.mock.callCount(), 1);
 });
 
@@ -1647,7 +1654,7 @@ test('手机 Code 分片发送从第一片收下开始计时，不把等分片�
 });
 
 test('一部手机发起执行时，另一部看着空闲会话的手机也会收到加密提示，发送方不重复补读', async t => {
-  const { s, code, phone } = await pairedWindow(t);
+  const { s, code, phone, signed } = await pairedWindow(t);
   const [id, pairCode, key] = new URL((await s.desk.pair()).url).hash.slice(1).split('.');
   const { token } = s.cloud.claim(id, pairCode, 'test2', 'test2');
   await s.desk.phones();
@@ -1657,7 +1664,7 @@ test('一部手机发起执行时，另一部看着空闲会话的手机也会�
   const joined = await s.cloud.feed(token, 0, s.cloud.epoch, '0');
   assert.equal(relay.unseal(secret, id, 'd2p', joined.items[0].data).k, 'welcome');
   const path = '/flow/code/session';
-  const [, session] = await code.handle(path, 'POST', new URLSearchParams(), () => ({
+  const [, session] = await code.handle(path, 'POST', new URLSearchParams(), () => signed({
     action: 'create', env: 'node:local-pc', project: 'mine', executor: 'codex',
   }), 'console');
   const before = s.time;
@@ -1674,7 +1681,7 @@ test('一部手机发起执行时，另一部看着空闲会话的手机也会�
 });
 
 test('手机 Code 经配对通道按动作分级，只在已允许的本机目录新建，重连发一句只排一次，风险原因留在密文里', async t => {
-  const { s, root, home, flow, code, phone, h } = await pairedWindow(t);
+  const { s, root, home, flow, code, phone, h, signed } = await pairedWindow(t);
   const p = '/flow/code/session';
   for (const [key, value] of Object.entries(require('../phone-tiers.js'))) {
     if (!key.startsWith('POST /flow/code/')) continue;
@@ -1714,7 +1721,7 @@ test('手机 Code 经配对通道按动作分级，只在已允许的本机目�
   assert.equal(local.permMode, 'ask');
   await assert.rejects(post({ action: 'set', id: local.id, permMode: 'auto' }), { code: 'pc_only' });
   await assert.rejects(post({ action: 'send', id: local.id, text: '附图', images: [] }), { code: 'pc_only' });
-  const [status, first] = await code.handle(p, 'POST', new URLSearchParams(), () => ({
+  const [status, first] = await code.handle(p, 'POST', new URLSearchParams(), () => signed({
     action: 'send', env: 'node:local-pc', project: 'mine', executor: 'codex', text: '电脑开的会话',
   }), 'console');
   assert.equal(status, 200, first.error);
@@ -1759,11 +1766,48 @@ test('手机 Code 经配对通道按动作分级，只在已允许的本机目�
   }
 });
 
+test('逐单批准节点的 Code 会话：浏览器配对手机放行检查命令和追问都回电脑、只能拒绝，App 配对手机由控制面代签', async t => {
+  for (const app of [false, true]) {
+    const { flow, code, phone, signed } = await pairedWindow(t, { app });
+    const p = '/flow/code/session';
+    const [status, first] = await code.handle(p, 'POST', new URLSearchParams(), () => signed({
+      action: 'send', env: 'node:local-pc', project: 'mine', executor: 'codex', text: '开始',
+    }), 'console');
+    assert.equal(status, 200, first.error);
+    const { id } = first, run = { sessionId: id, turnN: 1, seq: 1 };
+    const node = (route, body) => flow.nodes.handle('local-pc', '/node/' + route, { v: 1, ...body });
+    await node('poll', { running: [] });
+    const card = (aid, evSeq) => node('events', { ...run, kind: 'code', items: [{ evSeq, at: Date.now(), op: 'approval', approval: {
+      aid, turnN: 1, tool: 'commandExecution', kind: 'execute', title: '运行命令', detail: 'npm test', command: 'npm test',
+      options: ['allow', 'reject'], createdAt: Date.now(),
+    } }] });
+    const post = body => phone.request(p, { method: 'POST', body: { id, ...body } });
+    const decided = async aid => (await node('poll', { running: [], codeRunning: [{ ...run, waitingId: aid }] }))
+      .codeDecisions.find(d => d.id === aid);
+    await card('a1', 1);
+    if (app) {
+      await post({ action: 'approve', aid: 'a1', decision: 'allow' });
+      const item = await decided('a1');
+      assert.equal(item.decision, 'allow');
+      assert.ok(item.windowProof?.signature);
+      assert.ok((await post({ action: 'send', text: '再跑一遍', messageKey: rand() })).queued);
+    } else {
+      await assert.rejects(post({ action: 'approve', aid: 'a1', decision: 'allow' }),
+        { code: 'pc_only', message: require('../../local/phone-access.js').BROWSER });
+      await assert.rejects(post({ action: 'send', text: '再跑一遍', messageKey: rand() }), { code: 'pc_only' });
+      await post({ action: 'approve', aid: 'a1', decision: 'reject', reason: '先别跑' });
+      const item = await decided('a1');
+      assert.equal(item.decision, 'reject');
+      assert.ok(item.windowProof?.signature);
+    }
+  }
+});
+
 test('手机 Code 配对编号来自通道，本机吊销和云端移除都清掉会话授权并拦住待发消息', async t => {
   for (const via of ['电脑吊销', '断网吊销', '云端列表', '云端轮询']) {
-    const { s, dir, flow, code, phone } = await pairedWindow(t);
+    const { s, dir, flow, code, phone, signed } = await pairedWindow(t);
     const p = '/flow/code/session';
-    const [status, first] = await code.handle(p, 'POST', new URLSearchParams(), () => ({
+    const [status, first] = await code.handle(p, 'POST', new URLSearchParams(), () => signed({
       action: 'send', env: 'node:local-pc', project: 'mine', executor: 'codex', text: '开始',
     }), 'console');
     assert.equal(status, 200, first.error);
@@ -1850,4 +1894,92 @@ test('回环窗口经真实云端队列进入本机分发，派单、看会话�
   assert.equal(flow._t.jobs()[0].status, 'cancelled');
   flow._t.saveNow();
   for (const hidden of ['看看这一行并改好', '/flow/jobs', 'mine.mp4', job.id, root]) assert.ok(!s.history.join('').includes(hidden));
+});
+
+test('浏览器扫码配对的手机：握手清单降档，Code 只能单次批 test / build，新建、发送和别的批准回电脑，旧页批准也拦（审计 C4-1）', async t => {
+  const access = require('../../local/phone-access.js');
+  const { s, root, flow, code, phone, signed } = await pairedWindow(t, { app: false });
+  assert.equal(s.desk.isApp(s.phone), false);
+  assert.equal((await s.desk.phones()).find(x => x.id === s.phone).app, false);
+  assert.deepEqual(s.hello.tiers, access.browserTiers);
+  assert.equal(phone.can('POST', '/flow/action', 'approve'), false);
+  assert.equal(phone.can('POST', '/flow/code/session', 'create'), false);
+  assert.equal(phone.can('POST', '/flow/code/session', 'approve'), true);
+  assert.equal(phone.can('POST', '/flow/action', 'cancel'), true);
+  // 绕过界面直接发密文，电脑照样拦
+  const ask = async req => unpack((await s.step(packet({ id: rand(), method: 'POST', ...req })[0])).find(m => m.k === 'response'));
+  const job = { node: 'local-pc', project: 'mine', executor: 'codex', model: 'fixture', needs_approval: true, prompt: '看看这一行并改好' };
+  let r = await ask({ path: '/flow/jobs', body: { ...job, mode: 'write' } });
+  assert.deepEqual([r.status, r.body.code, r.body.error], [403, 'pc_only', access.BROWSER]);
+  assert.equal(flow._t.jobs().length, 0);
+  const read = await phone.request('/flow/jobs', { method: 'POST', body: { ...job, mode: 'read' } });
+  assert.equal(read.status, 'queued');
+  r = await ask({ path: '/flow/action', body: { action: 'approve', id: read.id, sha256: 'a'.repeat(64) } });
+  assert.equal(r.body.error, access.BROWSER);
+  // 4c 旧页的批准走另一条路，也要拦；中止照常
+  const legacy = async op => (await s.step({ ref: rand(), id: read.id, ...op })).find(m => m.k === 'reply');
+  assert.deepEqual(await legacy({ op: 'approve', sha256: 'a'.repeat(64) }), { k: 'reply', ref: s.sent.at(-1).ref, ok: false, msg: access.BROWSER });
+  assert.equal((await legacy({ op: 'rework', note: '再改' })).msg, access.BROWSER);
+  const p = '/flow/code/session';
+  r = await ask({ path: p, body: { action: 'create', env: 'local', executor: 'codex', cwd: root } });
+  assert.equal(r.body.error, access.BROWSER);
+  const [status, first] = await code.handle(p, 'POST', new URLSearchParams(), () => signed({
+    action: 'send', env: 'node:local-pc', project: 'mine', executor: 'codex', text: '电脑开的会话',
+  }), 'console');
+  assert.equal(status, 200, first.error);
+  const { id } = first, key = { kind: 'code', sessionId: id, turnN: 1, seq: 1 };
+  const node = (route, body) => flow.nodes.handle('local-pc', '/node/' + route, { v: 1, ...body });
+  await node('poll', { running: [] });
+  r = await ask({ path: p, body: { action: 'send', id, text: '再改一处', messageKey: rand() } });
+  assert.equal(r.body.error, access.BROWSER);
+  const card = (aid, command, evSeq) => node('events', { ...key, items: [{ evSeq, at: Date.now(), op: 'approval', approval: {
+    aid, turnN: 1, tool: 'commandExecution', kind: 'execute', title: '运行命令', detail: command, command,
+    options: ['allow', 'allow_session', 'reject'], createdAt: Date.now(),
+  } }] });
+  const detail = async () => (await phone.request(p + '?id=' + id)).pendingApproval;
+  const need = async aid => (await phone.request('/flow/summary')).needs.find(x => x.aid === aid);
+  const post = body => phone.request(p, { method: 'POST', body: { id, ...body } });
+  await card('c1', 'pwd', 1);
+  assert.equal((await code.handle(p, 'GET', new URLSearchParams({ id }), null, 'console'))[1].pendingApproval.phoneBlock, '', 'App 手机能批的 pwd');
+  assert.equal((await detail()).phoneBlock, access.BROWSER_NOTE);
+  assert.deepEqual((await detail()).options, ['allow', 'reject']);
+  assert.equal((await need('c1')).phoneBlock, access.BROWSER_NOTE);
+  assert.equal('checkCmd' in await need('c1'), false);
+  await assert.rejects(post({ action: 'approve', aid: 'c1', decision: 'allow' }), { code: 'pc_only', message: access.BROWSER });
+  await post({ action: 'approve', aid: 'c1', decision: 'reject' });
+  await card('c2', 'npm test', 2);
+  const c2 = await detail();
+  assert.equal(c2.aid, 'c2');
+  assert.ok(!c2.phoneBlock);
+  assert.deepEqual(c2.options, ['allow', 'reject']);
+  assert.ok(!(await need('c2')).phoneBlock);
+  await assert.rejects(post({ action: 'approve', aid: 'c2', decision: 'allow_session' }), { code: 'pc_only', message: access.BROWSER });
+  // local-pc 是逐单批准节点：放行要控制面代签，只给 App 配对的手机（审计 A2-1），浏览器手机连检查命令也回电脑；拒绝照常。
+  await assert.rejects(post({ action: 'approve', aid: 'c2', decision: 'allow' }), { code: 'pc_only' });
+  assert.equal((await detail()).aid, 'c2');
+  await post({ action: 'approve', aid: 'c2', decision: 'reject' });
+  assert.equal(await detail(), null);
+  assert.deepEqual((await code.handle(p, 'GET', new URLSearchParams({ id }), null, 'console'))[1].phoneAllows, []);
+});
+
+test('旧配对没有 App 标记一律按浏览器算，手机自报改不了，云端重复发编号也顶不掉本机记录（审计 C4-1）', async t => {
+  const access = require('../../local/phone-access.js');
+  const platform = require('../platform/index.js');
+  const s = await setup(t, () => [200, {}]);
+  assert.equal(s.desk.isApp(s.phone), true);
+  const file = path.join(s.dir, 'relay-keys.json'), keys = JSON.parse(platform.privateRead(file));
+  assert.equal(keys.phones[s.phone].app, true);
+  delete keys.phones[s.phone].app;
+  platform.privateWrite(file, JSON.stringify(keys));
+  s.restart();
+  assert.equal(s.desk.isApp(s.phone), false);
+  const welcome = (await s.step({ op: 'hello', ui: 1, ref: rand(), app: true })).find(m => m.k === 'welcome');
+  assert.deepEqual(welcome.tiers, access.browserTiers);
+  assert.equal(s.desk.isApp(s.phone), false, '手机自报 app 不算');
+  assert.equal((await s.desk.phones()).find(x => x.id === s.phone).app, false);
+  s.intercept(url => url.pathname === '/v1/relay/pair' &&
+    new Response(JSON.stringify({ pairId: s.phone, code: 'c'.repeat(24), expiresIn: 300 }), { status: 200 }));
+  await assert.rejects(s.desk.pair({ app: true }), { status: 502 });
+  assert.equal(JSON.parse(platform.privateRead(file)).phones[s.phone].key, keys.phones[s.phone].key);
+  assert.equal(s.desk.isApp(s.phone), false);
 });

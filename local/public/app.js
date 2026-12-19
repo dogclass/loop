@@ -18,8 +18,36 @@ function cloudSessionsLink(base) {
 }
 
 async function api(p, opts = {}) {
-  if (typeof window !== 'undefined' && typeof window.LoopPhone?.request === 'function') return window.LoopPhone.request(p, opts);
-  const o = { ...opts, headers: { ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) } };
+  const { raw, onUploadProgress, ...o } = opts;
+  const phone = typeof window !== 'undefined' && window.LoopPhone;
+  // 电脑窗口可能有同名元素。手机壳挂载时先设 data-phone，通道缺失也不能退回到本站请求。
+  if (typeof phone?.request === 'function' || document.documentElement?.dataset?.phone === '1') {
+    if (typeof phone?.request !== 'function' || (raw || onUploadProgress) && typeof phone.fetch !== 'function') throw Error('手机加密连接尚未就绪，请重新打开。');
+    if (!raw && !onUploadProgress) return phone.request(p, o);
+    const r = await phone.fetch(p, o); // 手机壳先查分级，再读文件或发包
+    if (onUploadProgress && !r.ok) throw Error((await r.json()).error || '上传没成功');
+    return r;
+  }
+  if (!p.startsWith('/api/') || !/^(?:127\.0\.0\.1|localhost|vpsc-[a-f0-9]{32}\.localhost)$/.test(location.hostname)) throw Error('请从本机程序打开控制台。');
+  if (onUploadProgress) {
+    if (o.method !== 'PUT' || !p.startsWith('/api/vps/fs/upload?')) throw Error('上传地址不对');
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest(); // guard:ok api 的电脑端同源文件上传，手机已在上面分流，XHR 用于报告上传进度
+      xhr.open('PUT', p);
+      xhr.upload.onprogress = onUploadProgress;
+      xhr.onload = () => {
+        if (xhr.status < 400) return resolve();
+        let error;
+        try { error = JSON.parse(xhr.responseText).error; } catch { /* 非 JSON 用状态码 */ }
+        reject(Object.assign(Error(error || 'HTTP ' + xhr.status), { status: xhr.status }));
+      };
+      xhr.onerror = () => reject(Error('网络中断'));
+      xhr.send(o.body);
+    });
+  }
+  const send = () => fetch(p, { ...o, mode: 'same-origin' }); // guard:ok api 封装的本机同源出口，手机只走上面的加密通道
+  if (raw) return send();
+  o.headers = { ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) };
   if (o.body !== undefined && typeof o.body !== 'string') o.body = JSON.stringify(o.body);
   const loop = document.documentElement.hasAttribute('data-loop');
   if (loop && !o.signal && (o.timeout || /^\/api\/(state|connection|features|update\/state)$/.test(p))) {
@@ -27,7 +55,7 @@ async function api(p, opts = {}) {
   }
   let r, j;
   try {
-    r = await fetch(p, o);
+    r = await send();
     j = await r.json();
   } catch (e) {
     if (o.signal?.aborted) throw new Error('等了很久还没收到回复，请稍后重试。');
@@ -96,7 +124,8 @@ function toast(msg, kind = '') {
 }
 
 // 简易对话框：fields = [{ name, label, value, type, placeholder, options }]
-function ask(title, { text = '', fields = [], ok = '确定', cancel = '取消' } = {}) {
+// 正文 text 按纯文本显示（\n 换行）；要加粗、代码等排版才传 html，内容只能是常量或 esc 过的拼接（守卫 ask-html 查）。
+function ask(title, { text = '', html = '', fields = [], ok = '确定', cancel = '取消' } = {}) {
   const dlg = $('#dlg');
   // close 事件有可能晚于下一次调用，同一个确认不能同时答复两件事。
   if (dlg.open || dlg.askPending) {
@@ -108,7 +137,8 @@ function ask(title, { text = '', fields = [], ok = '确定', cancel = '取消' }
   $('#dlg-cancel').textContent = cancel; $('#dlg-cancel').hidden = !cancel; // 只有「知道了」的提示不放取消
   // 取消键是 type="button"：在输入框里按回车时表单的默认按钮才是「确定」，不会把填好的内容当取消丢掉。
   $('#dlg-cancel').onclick = () => dlg.close('cancel');
-  $('#dlg-body').innerHTML = (text ? `<p>${text}</p>` : '') + fields.map((f) => f.type === 'radio'
+  const body = html || (text ? esc(text).replace(/\n/g, '<br>') : '');
+  $('#dlg-body').innerHTML = (body ? `<p>${body}</p>` : '') + fields.map((f) => f.type === 'radio'
     ? `<fieldset class="field ask-radios"><legend>${esc(f.label)}</legend>${(f.options || []).map(([v, l, desc, why]) =>
         `<label class="ask-radio"><input type="radio" name="${esc(f.name)}" value="${esc(v)}"${v === f.value ? ' checked' : ''}${f.required ? ' required' : ''}><span class="ask-radio-b"><b>${esc(l)}</b>${desc ? `<small>${esc(desc)}</small>` : ''}${why ? `<small class="muted">${esc(why)}</small>` : ''}</span></label>`).join('')}</fieldset>`
     : f.options
@@ -410,7 +440,7 @@ async function doUpdate() {
     const notes = esc(u.latest.notes || '（没有写更新说明）').split('\n').join('<br>');
     const changes = u.latest.mode === 'app' ? '只更新程序文件' : '下载完整安装包';
     const warning = S.st.edition === 'loop' ? '正在跑的任务会中断。' : 'VPS 上的终端、Claude、桌面不受影响。';
-    if (!await ask('更新到 ' + version, { text: '<b>更新内容</b><br>' + notes + '<br><br>大小 ' + fmtBytes(u.latest.size) + '。' +
+    if (!await ask('更新到 ' + version, { html: '<b>更新内容</b><br>' + notes + '<br><br>大小 ' + fmtBytes(u.latest.size) + '。' +
       changes + '，校验通过后程序会关掉再自己打开。' + warning + await quitNote('update'), ok: '下载并更新' })) return;
     const fresh = await api('/api/update/state');
     updateState(fresh);
@@ -898,7 +928,7 @@ async function handoff(kind) {
   if (!t || !['claude', 'codex', 'agy'].includes(t.kind)) return;
   if (!S.ready) return toast('隧道还没连上', 'err');
   const v = await ask(`交接：${AGENTS[t.kind]} → ${AGENTS[kind]}`, {
-    text: `先让 <b>${AGENTS[t.kind]}</b> 把目前的进度写进工作目录的 <code>.agents/handoff.md</code>，写好后自动在同一目录打开 <b>${AGENTS[kind]}</b>，它会先读这份说明再接着做。<br>原来的标签不关，随时可以回去。`,
+    html: `先让 <b>${esc(AGENTS[t.kind])}</b> 把目前的进度写进工作目录的 <code>.agents/handoff.md</code>，写好后自动在同一目录打开 <b>${esc(AGENTS[kind])}</b>，它会先读这份说明再接着做。<br>原来的标签不关，随时可以回去。`,
     fields: [{ name: 'dir', label: '工作目录（两边都用这个）', value: t.dir || store.get('lastDir', S.st.workDir), required: true }], ok: '开始交接',
   });
   if (!v) return;
@@ -1024,14 +1054,14 @@ async function resumeSession(sid) {
   // 两分钟内还在写：多半另一个终端里正开着，同一份记录两边一起聊会乱
   // （从这里续聊出去的标签已经关了、但 tmux 会话还在跑的，也算在内）
   if (Date.now() - s.mtime < 120e3) {
-    const v = await ask('这个会话刚刚还在动', { text: `「${esc(s.title)}」最近 2 分钟还在更新，可能另一个终端里正开着。<br>想看那个正在跑的，用「接入会话」；确定要在新终端里接着这份记录聊，点「续聊」。`, ok: '续聊' });
+    const v = await ask('这个会话刚刚还在动', { text: `「${s.title}」最近 2 分钟还在更新，可能另一个终端里正开着。\n想看那个正在跑的，用「接入会话」；确定要在新终端里接着这份记录聊，点「续聊」。`, ok: '续聊' });
     if (!v) return;
   }
   openTerm({ kind: 'claude', name: `cc-${s.slot}-${shortId()}`.slice(0, 40), slot: s.slot, dir: s.cwd, sid: s.sid });
 }
 async function killActive() {
   const name = S.activeTerm; if (!name) return;
-  const v = await ask('结束会话', { text: `结束 <b>${esc(name)}</b>？里面正在跑的程序（包括 Claude）会被关掉。只想收起的话，点标签上的 × 就行。`, ok: '结束' });
+  const v = await ask('结束会话', { html: `结束 <b>${esc(name)}</b>？里面正在跑的程序（包括 Claude）会被关掉。只想收起的话，点标签上的 × 就行。`, ok: '结束' });
   if (!v) return;
   try { await vps('/tmux/kill', { method: 'POST', body: { name } }); } catch (e) { return toast(e.message, 'err'); }
   closeTerm(name); refreshTmux();
@@ -1094,7 +1124,7 @@ async function measureLink(force) {
   autoQ.at = Date.now(); renderQNow();
   try {
     const kb = 2048, t0 = performance.now();
-    const r = await (typeof window.LoopPhone?.request === 'function' ? window.LoopPhone.fetch : fetch)(`/api/vps/speed?kb=${kb}`, { cache: 'no-store' });
+    const r = await api(`/api/vps/speed?kb=${kb}`, { raw: true, cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     await r.arrayBuffer();
     const rtt = (S.st && S.st.tunnel.rtt) || 200;
@@ -1249,7 +1279,7 @@ async function vpsNetOpen(slot, url) {
 async function vpsNetPrompt() {
   const slots = (S.accounts.length ? S.accounts : [{ slot: 'default' }]).map((a) => [a.slot, `${a.slot}${a.email ? ' · ' + pvMail(a.email) : ''}`]);
   const v = await ask('用 VPS 网络打开网页', {
-    text: '在本机开一个单独的浏览器窗口，所有网页都从 VPS 出去（IP 和 VPS 上的 Claude Code 一样）。每个账号一套独立的浏览器资料，登录状态互不影响；VPS 连接断了网页就打不开，不会改走本机网络。<br>登录 Claude 时：把终端里的授权链接粘到这里。',
+    text: '在本机开一个单独的浏览器窗口，所有网页都从 VPS 出去（IP 和 VPS 上的 Claude Code 一样）。每个账号一套独立的浏览器资料，登录状态互不影响；VPS 连接断了网页就打不开，不会改走本机网络。\n登录 Claude 时：把终端里的授权链接粘到这里。',
     fields: [{ name: 'url', label: '网址', value: 'https://claude.ai/', required: true }, { name: 'slot', label: '浏览器资料（账号）', options: slots, value: 'default' }],
     ok: '打开',
   });
@@ -1374,7 +1404,7 @@ async function startAudio() {
     else el.playbackRate = a > jb.target + 0.3 ? 1.04 : 1;
   }, 250);
   try {
-    const r = await (typeof window.LoopPhone?.request === 'function' ? window.LoopPhone.fetch : fetch)('/api/vps/audio', { signal: ctl.signal, cache: 'no-store' });
+    const r = await api('/api/vps/audio', { raw: true, signal: ctl.signal, cache: 'no-store' });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || 'HTTP ' + r.status); }
     const rd = r.body.getReader();
     for (;;) {
@@ -1446,7 +1476,7 @@ async function refreshWb() {
 
 // ---------------------------------------------------------------- 本地输入框（终端 / 桌面共用）
 async function sendImage(blob, to) {
-  const r = await (typeof window.LoopPhone?.request === 'function' ? window.LoopPhone.fetch : fetch)(`/api/vps/clip/image?to=${to}`, { method: 'PUT', headers: { 'content-type': blob.type }, body: blob });
+  const r = await api(`/api/vps/clip/image?to=${to}`, { raw: true, method: 'PUT', headers: { 'content-type': blob.type }, body: blob });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
   return j;
@@ -1565,33 +1595,31 @@ async function listDir(p) {
 }
 $('#fs-crumbs').addEventListener('click', (e) => { const b = e.target.closest('[data-dir]'); if (b) listDir(b.dataset.dir); });
 $('#fs-body').addEventListener('click', (e) => { const b = e.target.closest('[data-dir]'); if (b) listDir(b.dataset.dir); });
-function upload(file, overwrite) {
+async function upload(file, overwrite) {
   const dir = S.fsPath;
   const row = document.createElement('div'); row.className = 'up';
   row.innerHTML = `<div>${esc(file.name)} <span class="muted">${fmtBytes(file.size)}</span> <span class="st muted">上传中…</span></div><div class="track"><div class="fill" style="width:0"></div></div>`;
   $('#fs-uploads').prepend(row);
-  const target = `/api/vps/fs/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}${overwrite ? '&overwrite=1' : ''}`;
-  if (typeof window.LoopPhone?.request === 'function') return window.LoopPhone.fetch(target, { method: 'PUT', body: file }).then(async r => {
-    if (!r.ok) throw Error((await r.json()).error || '上传没成功');
-    row.remove(); if (S.fsPath === dir) listDir(dir);
-  }).catch(e => { $('.st', row).textContent = e.message; });
-  const xhr = new XMLHttpRequest();
-  xhr.open('PUT', target);
-  xhr.upload.onprogress = (e) => { if (e.lengthComputable) $('.fill', row).style.width = (e.loaded / e.total * 100) + '%'; };
-  xhr.onload = async () => {
-    if (xhr.status === 409) {
+  const target = `/fs/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}${overwrite ? '&overwrite=1' : ''}`;
+  try {
+    await vps(target, { method: 'PUT', body: file, onUploadProgress(e) {
+      if (e.lengthComputable) $('.fill', row).style.width = (e.loaded / e.total * 100) + '%';
+    } });
+  } catch (e) {
+    if (e.status === 409) {
       row.remove();
-      const v = await ask('文件已存在', { text: `当前目录已经有 <b>${esc(file.name)}</b>，要覆盖吗？`, ok: '覆盖' });
-      if (v) upload(file, true);
+      const v = await ask('文件已存在', { html:`当前目录已经有 <b>${esc(file.name)}</b>，要覆盖吗？`, ok: '覆盖' });
+      if (v) return upload(file, true);
       return;
     }
-    let err = ''; if (xhr.status >= 400) { try { err = JSON.parse(xhr.responseText).error; } catch { err = 'HTTP ' + xhr.status; } }
-    $('.st', row).textContent = err ? '失败：' + err : '完成';
-    $('.st', row).style.color = err ? 'var(--bad)' : 'var(--ok)';
-    if (!err) { setTimeout(() => row.remove(), 4000); if (S.fsPath === dir) listDir(dir); }
-  };
-  xhr.onerror = () => { $('.st', row).textContent = '失败：网络中断'; };
-  xhr.send(file);
+    $('.st', row).textContent = e.code === 'pc_only' ? e.message : '失败：' + e.message;
+    $('.st', row).style.color = 'var(--bad)';
+    return;
+  }
+  $('.st', row).textContent = '完成';
+  $('.st', row).style.color = 'var(--ok)';
+  setTimeout(() => row.remove(), 4000);
+  if (S.fsPath === dir) listDir(dir);
 }
 $('#fs-file').addEventListener('change', (e) => { [...e.target.files].forEach((f) => upload(f)); e.target.value = ''; });
 const drop = $('#fs-drop');
@@ -2068,7 +2096,7 @@ const ACTS = {
   },
   'pv-keybk': async () => {
     const v = await ask('备份登录密钥', {
-      text: '把密钥、服务器列表和恢复说明存到「文档」里的「VPS控制台密钥备份」文件夹。<br>建议设一个备份口令：别人拿到备份文件也用不了。恢复时要输入它，<b>忘了就恢复不了</b>。',
+      html: '把密钥、服务器列表和恢复说明存到「文档」里的「VPS控制台密钥备份」文件夹。<br>建议设一个备份口令：别人拿到备份文件也用不了。恢复时要输入它，<b>忘了就恢复不了</b>。',
       fields: [{ name: 'p1', label: '备份口令（至少 6 位，可留空）', type: 'password' }, { name: 'p2', label: '再输一次', type: 'password' }], ok: '备份',
     });
     if (!v) return;
@@ -2076,7 +2104,7 @@ const ACTS = {
     try { const r = await api('/api/setup/key/export', { method: 'POST', body: { passphrase: v.p1 } }); toast('已备份到 ' + r.dir + '（已打开文件夹）。建议再拷一份到 U 盘。', 'ok'); loadKeyInfo(); } catch (e) { toast(e.message, 'err'); }
   },
   'pv-key': () => api('/api/setup/key/show', { method: 'POST', body: {} }).then(() => toast('已在资源管理器里选中密钥文件（id_ed25519 和 .pub 两个都要备份）', 'ok'), (e) => toast(e.message, 'err')),
-  quit: async () => { if (await ask('退出程序', { text: (S.features && !S.features.vpsOps ? '关闭本机节点和控制面，并退出窗口。' : '关闭隧道并退出。VPS 上的终端会话、Claude 和桌面都会继续运行。') + await quitNote('quit'), ok: '退出' })) { await api('/api/quit', { method: 'POST' }).catch(() => {}); window.close(); } },
+  quit: async () => { if (await ask('退出程序', { html: (S.features && !S.features.vpsOps ? '关闭本机节点和控制面，并退出窗口。' : '关闭隧道并退出。VPS 上的终端会话、Claude 和桌面都会继续运行。') + await quitNote('quit'), ok: '退出' })) { await api('/api/quit', { method: 'POST' }).catch(() => {}); window.close(); } },
   'save-general': async () => {
     try { await api('/api/config', { method: 'POST', body: { workDir: $('#set-workdir').value } }); toast('已保存', 'ok'); refreshState(); } catch (e) { toast(e.message, 'err'); }
   },

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const ledger = require('../flow-ledger.js');
 const { testWindow } = require('./fixtures/window.js');
+const { waitFor } = require('./helpers/wait-for.js');
 const DAY = 864e5, start = Date.UTC(2026, 10, 1);
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-ledger-'));
@@ -295,13 +296,11 @@ for (const rejectAt of ['验收', '预审', '首档通过', '首档预审通过'
   assert.equal(code, 200, receipt.error);
   const orig = flow._t.jobs().find(j => j.id === receipt.id);
   let last;
-  const until = Date.now() + 15000;
-  do {
+  await waitFor(() => {
     last = upgrades ? flow._t.jobs().find(j => j.id === orig.cascadeNext) : orig;
     const reviewed = !pre || (last?.review?.verdict === '通过' && flow._t.jobs().find(j => j.id === last.review.id)?.endedAt);
-    if (last?.ledgerTotal && reviewed && (!auto || last.status === 'applied')) break;
-    await new Promise(r => setTimeout(r, 10));
-  } while (Date.now() < until);
+    return Boolean(last?.ledgerTotal && reviewed && (!auto || last.status === 'applied'));
+  }, { timeout: 15000, step: 10 }).catch(() => {});
   assert.equal(last?.status, auto ? 'applied' : 'awaiting', flow._t.jobs().map(j => j.log).join('\n'));
   assert.equal(orig.model, 'mini');
   if (upgrades) {
@@ -598,14 +597,15 @@ test('有用量的单模型分段单仍优先实报花费，不按价目重估',
 });
 
 test('晨报提醒主控起草，规则复发两次才点名', async t => {
-  const f = fixture(t), flow = require('../flow.js')({ HOME: f.home, CONF_DIR: f.home }, { noTimers: true });
+  let clock = Date.now();
+  const f = fixture(t), flow = require('../flow.js')({ HOME: f.home, CONF_DIR: f.home }, { noTimers: true, now: () => clock });
   const rules = flow.rules, brief = require('../brief.js')({ CONF_DIR: f.home, HOME: f.home, rules });
   const repo = '/repo', event = id => rules.note({ id, cwd: repo }, '漏了空值', '', false, 'reject');
   const a = event('a'), b = event('b');
   assert.match(await brief.compose(), /候选.*起草/);
   const d = rules.draft({ repo, form: 'lesson', events: [a.id,b.id], keywords: ['空值'], title: '记得判空', text: '先检查空值', why: '漏了两次' });
   await rules.approve(d.id);
-  await new Promise(resolve => setTimeout(resolve, 5));
+  clock += 5;
   event('c'); assert.doesNotMatch(await brief.compose(), /记得判空/);
   event('d'); assert.match(await brief.compose(), /记得判空.*复发.*2 次/);
 });
@@ -640,7 +640,7 @@ async function vpsAgyProgress(t, deny = false) {
           deny ? { type: 'GENERIC', status: 'ERROR', error: 'permission check failed for unsandboxed "ls -la": user denied permission to run command' }
             : { type: 'GENERIC', content: 'Created At: x\nCompleted At: y\nCommand exited with code 0.' }]);
         seen.push(home);
-        await new Promise(r => setTimeout(r, 30));
+        await new Promise(r => setImmediate(r));
         proc.stdout.write(deny ? '正在看代码' : '看完了');
       }
       proc.emit('close', 0);
@@ -687,4 +687,28 @@ test('按块读月账：跨界中文、末行无换行、损坏行和只看返�
   fs.appendFileSync(file, '\n' + 'x'.repeat(4 * 1024 * 1024 + 1) + '\n' + rework);
   assert.equal((await l.report()).damaged, true);
   assert.deepEqual(f.beats.at(-1), [false, '账本有记录读不出']);
+});
+
+test('L1-10(a) 账本时钟回拨归档不抛冲突，readRows 照常可读；正常跨月文件名不变', async (t) => {
+  const f = fixture(t), l = f.open();
+  const baseJob = (id) => ({ id, cwd: '/repo', mode: 'write', status: 'applied', executor: 'codex', pick: { cls: 'write|job|改|repo' }, opt: [], tok: { in: 10, out: 5, cached: 0 }, endedAt: start });
+  // 第 1 个月写入
+  l.job(baseJob('j1'), 'default');
+  // 正常跨到下个月：应生成 ledger-YYYY-MM.jsonl
+  const nextMonth = start + 35 * DAY;
+  f.time(nextMonth);
+  l.job(baseJob('j2'), 'default');
+  const archives1 = fs.readdirSync(f.DIR).filter((n) => /^ledger-\d{4}-\d\d\.jsonl$/.test(n));
+  assert.equal(archives1.length, 1, '正常跨月归档文件名保持 ledger-YYYY-MM.jsonl');
+  // 时钟回拨回上个月并再跨回来：触发同一归档月份已存在
+  f.time(start + DAY);
+  l.job(baseJob('j3'), 'default');
+  f.time(nextMonth + DAY);
+  l.job(baseJob('j4'), 'default');
+  // report/readRows 不能抛错或标 damaged
+  const rep = await l.report();
+  assert.equal(rep.damaged, false);
+  const allJobs = await l.jobRows();
+  assert.equal(allJobs.damaged, false);
+  assert.equal(allJobs.jobs.size, 4, '回拨前后四条账本记录都应完整可读');
 });

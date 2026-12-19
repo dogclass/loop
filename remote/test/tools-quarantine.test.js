@@ -119,6 +119,7 @@ for (const hostPlatform of ['linux', 'win32']) test(hostPlatform + ' 节点二�
   const home = temp(t);
   install(home, ['claude', 'codex']);
   const cfg = {
+    name: 'local',
     projects: [],
     enabled: true
   };
@@ -588,4 +589,71 @@ test('立即刷新：只认窗口签名，不看钟点也不管今天跑没跑�
   assert.equal(state.running, false);
   assert.deepEqual(state.last, { at: now, ok: true });
   assert.equal((await catalog('node')).refresh, undefined); // 节点读目录不带
+});
+
+test('L3-10：quarantine 恢复核对 contentHash，循环中一项 rename 失败不中断且列出失败项', async t => {
+  const home = temp(t);
+  const skillFiles = [{ path: 'SKILL.md', content: '---\nname: q-demo\n---\nbody\n' }];
+  const skillMeta = { catalogId: 'skill-q-demo', trust: 'community', repo: 'org/q-demo', commit: 'a'.repeat(40), subdir: '' };
+  for (const toTool of ['claude', 'codex']) {
+    const ins = tools.installSkillFiles({ home, toTool, dirName: 'q-demo', files: skillFiles, meta: skillMeta });
+    assert.equal(ins.ok, true);
+  }
+  const skillKey = tools.scan(home).items.find(x => x.kind === 'skill' && x.dirName === 'q-demo').key;
+  const qTicket = {
+    id: 'skill-q-demo', key: skillKey, pin: 'a'.repeat(40),
+    advisory: 'MAL-2026-1010',
+  };
+  const dis = await q.disable(home, qTicket, { confirm: async () => true });
+  assert.equal(dis.count, 2);
+
+  // 正例 1：备份被篡改（contentHash 不符）恢复被拒
+  const jf = path.join(require('../platform/index.js').confDir(home), 'tools-operations', 'records.json');
+  const rowsBefore = JSON.parse(fs.readFileSync(jf, 'utf8'));
+  const backupFile = path.join(rowsBefore[0].backup, 'SKILL.md');
+  const origContent = fs.readFileSync(backupFile, 'utf8');
+  fs.writeFileSync(backupFile, origContent + '\ntampered\n');
+  const rTampered = q.restore(home, { key: skillKey });
+  // 第 1 项 contentHash 不符被拒并列出，第 2 项正常恢复
+  assert.equal(rTampered.ok, false);
+  assert.equal(rTampered.applied.length, 1);
+  assert.equal(rTampered.errors.length, 1);
+  assert.match(rTampered.errors[0].error, /已变化/);
+  // 还原被篡改文件并先恢复第 1 项，再重新测试 rename 失败场景
+  fs.writeFileSync(backupFile, origContent);
+  assert.equal(q.restore(home, { key: skillKey }).ok, true);
+
+  // 正例 2：恢复时两项中第一项 renameSync 失败（注入），第二项仍成功、第一项备份与记录完整保留、结果列出失败项
+  const qTicket2 = { ...qTicket, advisory: 'MAL-2026-1011' };
+  assert.equal((await q.disable(home, qTicket2, { confirm: async () => true })).count, 2);
+  const origRename = fs.renameSync;
+  let injected = false;
+  t.mock.method(fs, 'renameSync', function (from, to) {
+    if (!injected && String(from).includes('skill-')) {
+      injected = true;
+      const err = new Error('EACCES: injected rename failure');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origRename.call(fs, from, to);
+  });
+  const partial = q.restore(home, { key: skillKey });
+  t.mock.restoreAll();
+  assert.equal(partial.ok, false);
+  assert.equal(partial.applied.length, 1);
+  assert.equal(partial.errors.length, 1);
+  assert.equal(q.reports(home).length, 1, '失败项应保持隔离状态且备份未丢失');
+
+  // 反例：重试后剩余项正常恢复
+  const finalRes = q.restore(home, { key: skillKey });
+  assert.equal(finalRes.ok, true);
+  assert.equal(q.reports(home).length, 0);
+});
+
+test('节点上报的隔离记录：公告号只收编号格式，夹带标签的整份拒收', () => {
+  const row = (advisory) => ({ tools: { items: [], accounts: {}, errors: {}, quarantines: [{ id: ticket.id, key: ticket.key, name: sample.name, kind: 'mcp', pin: ticket.pin, at: 1, advisory, tool: 'claude' }] } });
+  for (const ok of ['MAL-2026-1234', 'GHSA-abcd-1234-wxyz', 'PYSEC-2024.7'])
+    assert.doesNotThrow(() => proto.checkFileList(row(ok), 'tools-scan'), ok);
+  for (const bad of ['<img src=x onerror=alert(1)>', 'MAL 2026', '"><b>', '', '-MAL'])
+    assert.throws(() => proto.checkFileList(row(bad), 'tools-scan'), /advisory 字段无效/, bad);
 });

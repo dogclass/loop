@@ -103,7 +103,7 @@ async function loop(t) {
     projects: [{ id: 'demo', path: root, label: '已允许', ...(trusted && { trusted: true }) }, { id: 'other', path: other, label: '没允许' }] });
   await hello(true);
   const call = (p, b, q = {}, source = 'phone', req = {}, verb = b ? 'POST' : 'GET') =>
-    f.handle(p, verb, new URLSearchParams(q), b ? () => b : null, source, null, req);
+    f.handle(p, verb, new URLSearchParams(q), b ? () => b : null, source, null, { app: true, ...req }); // 默认按 App 配对的手机（全权）
   const input = { node: 'local-pc', project: 'demo', model: 'fixture', executor: 'codex', mode: 'read', prompt: '读说明' };
   return { f, conf, input, call, hello, sessionCalls, root, other };
 }
@@ -167,6 +167,15 @@ test('手机拿到详情、任务列表、看板待办的同一风险原因，�
   assert.equal((await call('/flow/job', null, { id }, 'console'))[1].phoneBlock, undefined);
   const approve = () => call('/flow/action', { action: 'approve', id, sha256: j.sha256 });
   blocked(await approve());
+  for (const [text, why] of [['diff --git a/readme.md b/readme.md\nnew file mode 120000\n', /符号链接/],
+    ['diff --git a/.MCP.JSON b/.MCP.JSON\n', /MCP/],
+    ['diff --git a/.Claude-test/settings.dev.json b/.Claude-test/settings.dev.json\n', /Claude/]]) {
+    patch(text);
+    delete j.patchBlock;
+    assert.match((await detail()).phoneBlock, why);
+    blocked(await approve());
+    assert.equal(j.status, 'awaiting');
+  }
   patch('diff --git a/readme.md b/readme.md\n+普通改动\n');
   j.risk = ['受保护的文件'];
   blocked(await approve());
@@ -450,5 +459,74 @@ test('手机按行打回、补充要求和恢复输出，旧改动批注、越�
   await hello(true);
   assert.equal((await restore())[0], 200);
   assert.ok(next.outputDrop?.id);
+  f._t.saveNow();
+});
+
+test('浏览器配对的握手清单只把写操作降为电脑做，检查命令只认整条 test / build（审计 C4-1）', () => {
+  const access = require('../../local/phone-access.js');
+  const changed = Object.keys(access.tiers).filter(k => access.tiers[k] !== access.browserTiers[k]);
+  assert.deepEqual(changed.sort(), [
+    'POST /flow/action#approve', 'POST /flow/action#rework', 'POST /flow/action#restore', 'POST /flow/action#shot-retry', 'POST /flow/action#shot-accept',
+    'POST /flow/code/session#create', 'POST /flow/code/session#send', 'POST /flow/code/session#queue-send', 'POST /flow/code/session#set',
+    'POST /flow/code/session#answer', 'POST /flow/code/session#plan-execute', 'POST /flow/code/session#plan-revise',
+    'POST /flow/code/revert#revert-turn', 'POST /flow/code/revert#revert-file', 'POST /flow/code/revert#rewind',
+    'POST /flow/code/revert#rewind-undo', 'POST /flow/code/revert#rewind-check',
+  ].sort());
+  assert.ok(changed.every(k => access.tiers[k] === 'act' && access.browserTiers[k] === 'pc'));
+  assert.deepEqual(Object.keys(access.browserTiers), Object.keys(access.tiers));
+  for (const k of ['POST /flow/jobs', 'POST /flow/action#cancel', 'POST /flow/action#reject', 'POST /flow/action#retry',
+    'POST /flow/code/session#approve', 'POST /flow/code/session#stop', 'GET /flow/job', 'GET /flow/file']) assert.equal(access.browserTiers[k], access.tiers[k], k);
+  for (const command of ['npm test', 'npm run build', 'pnpm lint', 'yarn run typecheck', 'node --test', 'node --test remote/test/a.test.js'])
+    assert.equal(access.checkCommand({ kind: 'execute', command }), true, command);
+  for (const command of ['npm test -- --watch', 'npm install', 'node --test --import ./x.js', 'node x.js', 'npm test && curl x', 'pwd', 'git status', ''])
+    assert.equal(access.checkCommand({ kind: 'execute', command }), false, command);
+  assert.equal(access.checkCommand({ kind: 'edit', command: 'npm test' }), false);
+  assert.equal(access.browserBlock('POST', '/flow/jobs', undefined, { write: false }), '');
+  assert.equal(access.browserBlock('POST', '/flow/jobs', undefined, { write: true }), access.BROWSER);
+  assert.equal(access.browserBlock('POST', '/flow/action', 'retry', { write: true }), access.BROWSER);
+  assert.equal(access.browserBlock('POST', '/flow/action', 'cancel', { write: true }), '');
+});
+
+test('没有 App 标记的配对按浏览器算：派写单、批准、打回、Code 新建和发送都回电脑，读单、中止、看单照常，App 照旧能批（审计 C4-1）', async t => {
+  const access = require('../../local/phone-access.js');
+  const { f, conf, input, call, sessionCalls, root } = await loop(t);
+  const browserBlocked = r => assert.deepEqual(r, [403, { code: 'pc_only', error: access.BROWSER }]);
+  // 旧配对、本机没有记录的编号、没带编号，一律按浏览器算
+  // app 由手机通道按本机配对记录填（旧配对、没记录都是 false），缺省或不是 true 一律按浏览器
+  for (const req of [{ app: false }, { app: undefined }, { app: 'true' }, { app: 1 }])
+    browserBlocked(await call('/flow/jobs', { ...input, mode: 'write' }, {}, 'phone', req));
+  assert.equal(f._t.jobs().length, 0);
+  const as = (p, b, q = {}) => call(p, b, q, 'phone', { app: false });
+  const [readStatus, read] = await as('/flow/jobs', input);
+  assert.equal(readStatus, 200, JSON.stringify(read));
+  assert.equal(f._t.jobs()[0].mode, 'read');
+  const [status, made] = await call('/flow/jobs', { ...input, mode: 'write' });
+  assert.equal(status, 200, JSON.stringify(made));
+  const j = f._t.jobs().find(x => x.id === made.id), text = 'diff --git a/readme.md b/readme.md\n+普通改动\n';
+  fs.writeFileSync(path.join(conf, 'flow', j.id + '.patch'), text);
+  Object.assign(j, { status: 'awaiting', files: [{ path: 'readme.md', add: 1, del: 0 }], sha256: crypto.createHash('sha256').update(text).digest('hex') });
+  assert.equal((await call('/flow/job', null, { id: j.id }))[1].phoneBlock, '');
+  assert.equal((await as('/flow/job', null, { id: j.id }))[1].phoneBlock, access.BROWSER_NOTE);
+  assert.equal((await as('/flow/status'))[1].jobs.find(x => x.id === j.id).phoneBlock, access.BROWSER_NOTE);
+  assert.equal((await as('/flow/summary'))[1].needs.find(n => n.id === j.id).phoneBlock, access.BROWSER_NOTE);
+  for (const action of [{ action: 'approve', sha256: j.sha256 }, { action: 'rework', note: '再改改' }, { action: 'retry' },
+    { action: 'restore', sha256: j.sha256 }, { action: 'shot-retry', num: 1 }, { action: 'shot-accept', dismiss: true }])
+    browserBlocked(await as('/flow/action', { id: j.id, ...action }));
+  assert.equal(j.status, 'awaiting');
+  sessionCalls.length = 0;
+  for (const body of [{ action: 'create', cwd: root, executor: 'codex' }, { action: 'send', id: 'cs1', text: '改' },
+    { action: 'queue-send', id: 'cs1', i: 0 }, { action: 'set', id: 'cs1', model: 'x' }, { action: 'answer', id: 'cs1', qid: 'q1', answers: { a: 'b' } },
+    { action: 'plan-execute', id: 'cs1' }, { action: 'plan-revise', id: 'cs1', text: '改' }])
+    browserBlocked(await as('/flow/code/session', body));
+  browserBlocked(await as('/flow/code/revert', { action: 'revert-turn', id: 'cs1', turn: 1 }));
+  assert.equal(sessionCalls.length, 0, '没进会话分发');
+  for (const body of [{ action: 'stop', id: 'cs1' }, { action: 'approve', id: 'cs1', aid: 'a1', decision: 'reject' }])
+    assert.equal((await as('/flow/code/session', body))[0], 200, body.action);
+  assert.equal((await as('/flow/code/session', null, { id: 'cs1' }))[0], 200);
+  assert.equal(sessionCalls.length, 3);
+  assert.equal((await as('/flow/action', { action: 'cancel', id: read.id }))[0], 200);
+  const [code, result] = await call('/flow/action', { action: 'approve', id: j.id, sha256: j.sha256 });
+  assert.equal(code, 200, JSON.stringify(result));
+  assert.equal(j.status, 'applying');
   f._t.saveNow();
 });

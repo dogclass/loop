@@ -140,7 +140,7 @@ async function setup(t, kinds = ['openai', 'openai'], options = {}) {
     return client;
   }
   const status = async () => (await raw('/_vpsc/status', 'GET', { 'x-vpsc-token': admin })).json();
-  return { status, dir, file, read, hosts, save, config, restart, raw, manage, issue, post, usage, admin, prompt, reply, uploading };
+  return { status, dir, file, read, hosts, save, config, restart, reload: () => gateway.reload(), raw, manage, issue, post, usage, admin, prompt, reply, uploading };
 }
 
 for (const kind of Object.keys(endpoint)) for (const stream of [false, true]) {
@@ -352,7 +352,10 @@ test('上游缓存读取数大于提示总数时命中率封顶 100% 并在时�
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end('data: {"usage":{"prompt_tokens":80,"prompt_cache_hit_tokens":120,"completion_tokens":3}}\n\ndata: [DONE]\n\n');
   };
-  assert.equal((await g.post(key, 'openai', { stream: true })).status, 200);
+  const stream = await g.post(key, 'openai', { stream: true });
+  assert.equal(stream.status, 200);
+  // 收到响应头时尚未结算，读完流后才能查这笔账。
+  assert.match(await stream.text(), /data: \[DONE\]\n\n$/);
   const [r1, r2] = g.usage();
   assert.equal(r1.cacheHitRate, 1);
   assert.equal(r1.cacheClamped, true);
@@ -388,6 +391,69 @@ for (const status of [429, 503, 402, 0]) test('首字节前切换 ' + status, as
   assert.equal((await g.post(key)).status, 200);
   assert.deepEqual(g.hosts.map(h => h.calls.length), [1, 1]);
   assert.equal(g.usage()[0].attempts, 2);
+});
+
+for (const kind of ['openai', 'anthropic']) test(kind + ' 在最终 usage 前主动断流仍扣输入、已转发字节及套餐预算', async t => {
+  const g = await setup(t, [kind], { memoryOnly: true });
+  const p = g.config.providers[0];
+  p.plan = plan({ offPeakMult: 1 });
+  p.prices = { m0: { input: 1, output: 2, cacheRead: 0.5 } };
+  g.save(); await g.restart();
+  const { key } = await g.issue({ tokenBudget: 30 });
+  const start = kind === 'openai' ? '' : 'data: {"type":"message_start","message":{"usage":{"input_tokens":70,"cache_read_input_tokens":8,"output_tokens":1}}}\n\n';
+  const wire = start + 'data: ' + JSON.stringify({ delta: '回复'.repeat(50) }) + '\n\n';
+  const host = g.hosts[0];
+  host.respond = res => res.write(wire);
+  const response = await g.post(key, kind, { stream: true });
+  const reader = response.body.getReader();
+  let received = 0;
+  while (received < Buffer.byteLength(wire)) received += (await reader.read()).value.length;
+  const append = fs.appendFileSync;
+  const recorded = new Promise(resolve => t.mock.method(fs, 'appendFileSync', (...args) => {
+    const result = append(...args);
+    if (typeof args[1] === 'string' && args[1].includes('"errKind"')) resolve();
+    return result;
+  }));
+  await reader.cancel();
+  await recorded;
+  const [r] = g.usage();
+  const input = start ? 70 : Math.ceil(host.calls[0].bytes.length / 4), cached = start ? 8 : 0;
+  const output = Math.ceil(received / 4);
+  assert.deepEqual([r.status, r.estimated, r.input, r.cacheRead, r.output, r.tokens],
+    [499, true, input, cached, output, input + cached + output]);
+  assert.equal(r.amount, (input + 0.5 * cached + 2 * output) / 1e6);
+  assert.equal(r.points, (input * 4.6 + cached * 1.1 + output * 16) / 10000);
+  assert.equal((await g.post(key, kind)).status, 429);
+  assert.equal(host.calls.length, 1);
+});
+
+test('上游提前 EOF 按字节估算，收到最终用量后断流保留精确账目', async t => {
+  const g = await setup(t, ['openai'], { memoryOnly: true });
+  const { key } = await g.issue();
+  const data = 'data: {"choices":["你好"]}\n\n';
+  for (const tail of ['', 'data: {"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\n']) {
+    g.hosts[0].respond = res => res.end(data + tail);
+    assert.equal(await (await g.post(key, 'openai', { stream: true })).text(), data + tail);
+  }
+  const [partial, full] = g.usage();
+  assert.equal(partial.input, Math.ceil(g.hosts[0].calls[0].bytes.length / 4));
+  assert.equal(partial.output, Math.ceil(Buffer.byteLength(data) / 4));
+  assert.deepEqual([full.tokens, full.estimated], [3, undefined]);
+});
+
+test('流式估算不把保活当回复，正文前的零用量也不能让后续回复免费', () => {
+  const usage = core.blankUsage(), parser = core.sseUsage(usage, 'openai');
+  let sent = 0;
+  function send(data) {
+    sent += Buffer.byteLength(parser.push(Buffer.from('data: ' + JSON.stringify(data) + '\n\n')));
+  }
+  send({ type: 'ping' });
+  send({ usage: { prompt_tokens: 0, completion_tokens: 0 } });
+  assert.equal(parser.estimate(90, sent, true), false);
+  assert.deepEqual(usage, core.blankUsage());
+  send({ choices: [{ delta: { content: '真实回复' } }] });
+  assert.equal(parser.estimate(90, sent, true), true);
+  assert.deepEqual(usage, { ...core.blankUsage(), input: 23, output: Math.ceil(sent / 4) });
 });
 
 test('上游首字节后断流只交付错误', async t => {
@@ -1303,6 +1369,27 @@ test('3a 无可用凭证时仍可查套餐、校准结果在重新加载后可�
   assert.equal((await q.get()).usedWeek, 120);
 });
 
+test('3a 无凭证套餐标明「无可用凭证」、能校准，但不参与选路转发；凭证恢复后标记消失', async t => {
+  const g = await setup(t, undefined, { now: () => friday }), q = quota(g);
+  g.config.providers[0].plan = plan(); g.config.providers[0].keyFile = 'pending.key'; g.save(); await g.restart();
+  const listed = await q.get();
+  assert.equal(listed.noCredential, true);
+  assert.match(listed.note, /无可用凭证/);
+  const calibrated = await q.set({ usedWeek: 30 });
+  assert.equal(calibrated.status, 200);
+  assert.equal((await calibrated.json()).noCredential, true);
+  // 请求只走有凭证的 p1，不会选中无凭证的 p0
+  const { key } = await g.issue({ runId: 'no-cred' });
+  for (let i = 0; i < 3; i++) assert.equal((await g.post(key, 'openai', { stream: false })).status, 200);
+  assert.equal(g.hosts[0].calls.length, 0);
+  assert.equal(g.hosts[1].calls.length, 3);
+  // 反例：凭证就绪后套餐不再带标记，校准值保留
+  g.config.providers[0].keyFile = 'p0.key'; g.save(); await g.restart();
+  const restored = await q.get();
+  assert.equal(restored.noCredential, undefined);
+  assert.equal(restored.usedWeek, 30);
+});
+
 test('3a 高峰选了备用后，低谷的下一轮保持亲和', async t => {
   let now = friday + 60000;
   const g = await setup(t, undefined, { now: () => now });
@@ -1505,6 +1592,7 @@ test('回环从独立控制面接入共享控制面，已确认的近期积分�
   const expected = (await quota(g).get()).used5h;
   const mod = require('../gateway-sync.js');
   const central = path.join(g.dir, 'central'); fs.mkdirSync(central);
+  writeJson(path.join(central, 'gateway.json'), g.config);
   for (const dir of [g.dir, central, central]) {
     const report = await (await g.raw('/_vpsc/sync', 'GET', auth)).json();
     const reply = mod.coordinator(dir, () => friday).exchange('local', report);
@@ -1703,4 +1791,135 @@ test('用量和轨迹查询分块读取，跨块 UTF-8、坏行、未提交尾�
   assert.equal(sum.input, 246);
   assert.equal((await get('trace')).summary.requests, 3);
   assert.equal((await get('usage')).input, 369);
+});
+
+test('L3-14：探测期间密钥被更换则作废探测结果；20 MiB 用量文件 usageText 只读尾部 1 MiB', async t => {
+  const gw = require('../gateway.js');
+
+  // 正例 1：可控 Promise 模拟探测在途时密钥被更换，旧探测的 200 结果不被采用
+  let resolveProbe;
+  let probeCalls = 0;
+  let clockNow = 10_000;
+  const g = await setup(t, ['anthropic'], {
+    now: () => clockNow,
+    probeFn: async (p) => {
+      probeCalls++;
+      if (probeCalls === 1) return { status: 401 }; // 初始加载：鉴权失败进入冷却
+      if (probeCalls === 2) {
+        return new Promise((resolve) => { resolveProbe = () => resolve({ status: 200 }); });
+      }
+      return { status: 200 };
+    },
+  });
+  const st0 = await g.status();
+  assert.equal(st0.providers.p0.lastSuccessAt, null);
+  clockNow += 1000;
+  const reloading = g.reload();
+  while (!resolveProbe) await new Promise((r) => setImmediate(r));
+  // 探测返回前在磁盘上更换 p0.key
+  fs.writeFileSync(g.file('p0.key'), 'rotated-secret-key\n', { mode: 0o600 });
+  resolveProbe();
+  await reloading;
+  const stAfter = await g.status();
+  assert.equal(stAfter.providers.p0.lastSuccessAt, null, '探测期间换密钥后，旧探测的 200 结果不得写入 lastSuccessAt');
+
+  // 反例 1：密钥未变时重新探测，正常记录 lastSuccessAt 并恢复可用
+  clockNow += 1000;
+  await g.reload();
+  const stOk = await g.status();
+  assert.equal(stOk.providers.p0.lastSuccessAt, clockNow);
+  assert.equal(stOk.providers.p0.available, true);
+
+  // 正例 2：20 MiB 用量文件，usageText 只读尾部 1 MiB（通过 spy 统计读取字节数）
+  const bigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-gw-big-'));
+  t.after(() => fs.rmSync(bigDir, { recursive: true, force: true }));
+  const bigFile = path.join(bigDir, 'gateway-usage.jsonl');
+  const filler = 'x'.repeat(1024 * 1024 - 1) + '\n';
+  const fd = fs.openSync(bigFile, 'w', 0o600);
+  try {
+    for (let i = 0; i < 20; i++) fs.writeSync(fd, filler);
+    fs.writeSync(fd, '{"t":9999,"tail":true}\n');
+  } finally { fs.closeSync(fd); }
+  const bigSize = fs.statSync(bigFile).size;
+  assert.ok(bigSize > 20 * 1024 * 1024);
+
+  let bytesReadTotal = 0;
+  const origReadSync = fs.readSync;
+  t.mock.method(fs, 'readSync', function (f, buf, off, len, pos) {
+    const n = origReadSync.call(fs, f, buf, off, len, pos);
+    bytesReadTotal += n;
+    return n;
+  });
+  const tail = gw.usageText(bigDir);
+  t.mock.restoreAll();
+  assert.ok(bytesReadTotal <= gw.USAGE_TAIL_BYTES, `读取字节应 <= 1 MiB，实际 ${bytesReadTotal}`);
+  assert.ok(tail.endsWith('{"t":9999,"tail":true}\n'));
+
+  // 反例 2：小用量文件完整读取；privateText 默认超过 20 MiB 拒读
+  const smallDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-gw-small-'));
+  t.after(() => fs.rmSync(smallDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(smallDir, 'gateway-usage.jsonl'), '{"t":1}\n{"t":2}\n', { mode: 0o600 });
+  assert.equal(gw.usageText(smallDir), '{"t":1}\n{"t":2}\n');
+  assert.throws(() => gw.privateText(bigFile), 'privateText 应拒绝超出默认 20 MiB 上限的大文件');
+});
+
+test('L3-15：上游发完响应头后不发正文触发首字节超时（注入计时器无 sleep）；私有凭据黑名单含大小写与新条目', async t => {
+  const gw = require('../gateway.js');
+
+  // 正例 1：上游发 200 响应头后卡住不发 body -> 触发注入的首字节计时器 -> 立即中止上游并按超时失败路径处理
+  const timers = [];
+  let headSent;
+  const headReady = new Promise((r) => { headSent = r; });
+  const g = await setup(t, ['anthropic'], {
+    firstByteMs: 120000,
+    schedule: (fn, ms) => {
+      const rec = { fn, ms, cancelled: false };
+      timers.push(rec);
+      return () => { rec.cancelled = true; };
+    },
+  });
+  let stalledRes;
+  g.hosts[0].respond = (res) => {
+    stalledRes = res;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.flushHeaders();
+    headSent();
+  };
+  const { key } = await g.issue();
+  const reqPromise = g.post(key, 'anthropic', { stream: true });
+  await headReady;
+  while (!timers.length) await new Promise((r) => setImmediate(r));
+  assert.equal(timers[0].ms, 120000);
+  timers[0].fn(); // 同步触发首字节超时，不 sleep
+  const timedOutRes = await reqPromise;
+  stalledRes?.destroy();
+  assert.equal(timedOutRes.status, 503);
+  const stAfter = await g.status();
+  assert.ok(stAfter.providers.p0.cooldown, '首字节超时后应触发上游冷却');
+
+  // 反例 1：正常流式响应收到首块后取消首字节计时器并正常返回
+  await g.manage('POST', 'cool', { all: true });
+  timers.length = 0;
+  g.hosts[0].respond = (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n');
+  };
+  const okRes = await g.post(key, 'anthropic', { stream: true });
+  assert.equal(okRes.status, 200);
+  await okRes.text();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].cancelled, true, '收到首块正文后必须取消首字节超时计时器');
+
+  // 正例 2：私有文件黑名单检查（Windows 大小写 Auth.json、*.token、fec.key、vnc.pass）
+  assert.equal(gw.isPrivateCredentialPath('C:\\Users\\demo\\Auth.json', 'win32'), true);
+  assert.equal(gw.isPrivateCredentialPath('C:\\Users\\demo\\AUTH.JSON', 'win32'), true);
+  assert.equal(gw.isPrivateCredentialPath('/home/u/Auth.json', 'linux'), true);
+  assert.equal(gw.isPrivateCredentialPath('/home/u/x.token', 'linux'), true);
+  assert.equal(gw.isPrivateCredentialPath('C:\\Users\\demo\\caller.TOKEN', 'win32'), true);
+  assert.equal(gw.isPrivateCredentialPath('/home/u/.config/vpsc/fec.key', 'linux'), true);
+  assert.equal(gw.isPrivateCredentialPath('/home/u/.config/vpsc/vnc.pass', 'linux'), true);
+
+  // 反例 2：普通 key 文件不判为私有
+  assert.equal(gw.isPrivateCredentialPath('/home/u/.config/vpsc/p0.key', 'linux'), false);
+  assert.equal(gw.isPrivateCredentialPath('C:\\Users\\demo\\openai.key', 'win32'), false);
 });

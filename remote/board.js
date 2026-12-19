@@ -4,7 +4,7 @@ const platform = require('./platform/index.js');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { ymd } = require('./time.js');
+const { ymd, TZ } = require('./time.js');
 const { passed, lockPaths } = require('./flow-verify.js');
 const { repoKey } = require('./flow-repo.js');
 const { github, reduceQueue, githubPrefix } = require('./board-github.js');
@@ -13,6 +13,7 @@ const { readResponseJson } = require('./jsonfile.js');
 const { classify } = require('./flow-classify.js');
 const { LEVELS } = require('./flow-size.js');
 const { label, summary } = require('./flow-ledger.js');
+const replies = require('./flow-reply.js');
 
 const moves = { triage: ['todo', 'blocked', 'cancelled'], todo: ['doing', 'blocked', 'cancelled'],
   doing: ['review', 'blocked', 'cancelled'], review: ['done', 'todo', 'blocked', 'cancelled'],
@@ -47,38 +48,57 @@ const sourcePattern = /^[a-z][a-z0-9-]{1,31}$/;
 const levels = ['info', 'warn', 'urgent'];
 const sourceDefaults = { enabled: true, dailyCap: 20 };
 const urgentExtra = 20;
+const defaultGlobalDailyCap = 500;
+const defaultSeenRetainDays = 30;
 const signalKeys = new Set(['id', 'at', 'source', 'kind', 'severity', 'fingerprint', 'title', 'summary',
-  'metrics', 'refs', 'needsRaw', 'audience', 'retainDays', 'labels', 'repeat']);
+  'metrics', 'refs', 'people', 'replied', 'replyHook', 'needsRaw', 'audience', 'retainDays', 'labels', 'repeat']);
 const record = x => x != null && typeof x === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(x));
 const own = (map, key) => map && Object.hasOwn(map, key) ? map[key] : undefined;
 const required = ok => { if (!ok) fail('信号格式无效'); };
-function signalText(value, max = Infinity) {
+// ymd 先加北京时间偏移再取四位年份。只验原始 Date 可构造，靠近上界时仍可能在 toISOString 抛错。
+const signalTime = ms => Number.isSafeInteger(ms) && ms >= 0 && ms < Date.UTC(10000, 0, 1) - TZ;
+function signalText(value, max = 4000) {
   str(value, max, true);
   const email = /[\w.%+-]@(?:[\w-]+\.)+[a-z]{2,}/i;
-  const phoneOrId = /(?<!\d)(?:(?:\+?86)?1\d{10}|\d{17}[\dxX])(?!\d)/;
+  // 手机号允许 3-4-4 空格 / 横线分组（和 cloud/redact.js 同一条），身份证照旧
+  const phoneOrId = /(?<!\d-?)(?:\+?86[ -]?)?1[3-9]\d([ -]?)\d{4}\1\d{4}(?!-?\d)|(?<!\d)\d{17}[\dxX](?!\d)/;
   const ipv4 = /(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1\d\d|0?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|0?\d?\d)(?!\d)/;
   const activation = /\b(?:[a-z\d]{4}-){3,}[a-z\d]{4}\b|\b(?:[a-z\d]{5}-){3,}[a-z\d]{5}\b|(?:激活码|activation\s*code)\s*[:：=]?\s*[a-z\d]{8,}\b/i;
-  required(![email, phoneOrId, ipv4, activation].some(re => re.test(value)));
+  required(![email, phoneOrId, ipv4, activation, /rr_[\w-]{16,}/].some(re => re.test(value)));
+}
+function validateCounts(x) {
+  const count = (n, max) => Number.isSafeInteger(n) && n >= 0 && n <= max;
+  required(count(x.refs, 500));
+  required(!('people' in x) || count(x.people, 2000));
+  required(!('replied' in x) || count(x.replied, x.refs));
+  required(!('replyHook' in x) || typeof x.replyHook === 'boolean');
 }
 function validateSignal(x) {
   required(record(x) && Object.keys(x).every(k => signalKeys.has(k)));
   signalText(x.id, 64); required(/^[\w.:-]+$/.test(x.id));
-  signalText(x.source); required(sourcePattern.test(x.source));
-  signalText(x.kind); signalText(x.fingerprint, 128);
+  signalText(x.source, 32); required(sourcePattern.test(x.source));
+  signalText(x.kind, 64); signalText(x.fingerprint, 128);
   signalText(x.title, 120); signalText(x.summary, 2000);
-  required(Number.isSafeInteger(x.at) && x.at >= 0 && Number.isFinite(new Date(x.at).getTime()));
+  required(signalTime(x.at));
   required(levels.includes(x.severity) && ['tech', 'person'].includes(x.audience) && typeof x.needsRaw === 'boolean');
   required(!('retainDays' in x) || Number.isSafeInteger(x.retainDays) && x.retainDays > 0);
   // repeat：云端把一小时内同一问题的重复攒成一条（第 4a 批），计数一次加 N
   required(!('repeat' in x) || Number.isSafeInteger(x.repeat) && x.repeat >= 1 && x.repeat <= 1e6);
   required(record(x.metrics) && Object.keys(x.metrics).length <= 20);
-  for (const [key, n] of Object.entries(x.metrics)) { signalText(key); required(Number.isFinite(n)); }
-  required(Array.isArray(x.refs) && x.refs.length <= 5 && Array.isArray(x.labels) && x.labels.length <= 10);
-  for (const r of x.refs) {
-    required(record(r) && Object.keys(r).every(k => k === 'label' || k === 'how'));
-    signalText(r.label); signalText(r.how);
+  for (const [key, n] of Object.entries(x.metrics)) { signalText(key, 64); required(Number.isFinite(n)); }
+  required(Array.isArray(x.labels) && x.labels.length <= 10);
+  if (Array.isArray(x.refs)) {
+    // 旧清单和本机巡检的 refs 是详情指引，始终不计入可回复人数。
+    required(x.refs.length <= 5 && !('replied' in x) && !('replyHook' in x));
+    if ('people' in x) validateCounts({ refs: 0, people: x.people });
+    for (const r of x.refs) {
+      required(record(r) && Object.keys(r).every(k => k === 'label' || k === 'how'));
+      signalText(r.label, 80); signalText(r.how, 500);
+    }
+  } else {
+    validateCounts(x);
   }
-  for (const l of x.labels) signalText(l);
+  for (const l of x.labels) signalText(l, 64);
 }
 function signalStats(signals, source, day) {
   const s = own(signals?.sources, source) || sourceDefaults;
@@ -98,7 +118,24 @@ function feedState(all = {}, feed) {
   if (all.feed === feed) return { cursor: all.cursor, sources: all.sources };
   return {};
 }
-function reduceSignal(state, e) {
+function cutoffDay(dayStr, retainDays) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dayStr || ''));
+  if (!m) return '';
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) - Math.max(0, retainDays - 1) * 86400e3;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+function hasSeen(signals, key) {
+  const bucket = key.slice(0, 3);
+  if (signals?.seen?.[bucket]?.[key]) return true;
+  const byDay = signals?.seenByDay;
+  if (byDay && typeof byDay === 'object') {
+    for (const d of Object.values(byDay)) {
+      if (d?.[bucket]?.[key]) return true;
+    }
+  }
+  return false;
+}
+function reduceSignal(state, e, seenRetainDays = defaultSeenRetainDays) {
   const feed = e.scope || e.received?.feed || e.setting?.feed;
   const signals = { ...feedState(state.signals, feed) };
   if (e.type === 'cursor') { signals.cursor = e.cursor; if (e.feed) signals.feed = e.feed; }
@@ -107,28 +144,54 @@ function reduceSignal(state, e) {
     const { source, day, key, outcome } = e.setting || e.received;
     const s = { ...signalStats(signals, source, day) };
     if (e.setting) Object.assign(s, e.setting.settings);
+    let skipNewSource = false;
     if (e.received) {
       const bucket = key.slice(0, 3);
-      signals.seen = { ...signals.seen, [bucket]: { ...signals.seen?.[bucket], [key]: true } };
-      if (outcome === 'created') s.created++;
+      const cut = cutoffDay(day, seenRetainDays);
+      const prevByDay = signals.seenByDay && typeof signals.seenByDay === 'object' ? signals.seenByDay : {};
+      const nextByDay = {};
+      for (const [d, buckets] of Object.entries(prevByDay)) {
+        if (!cut || d >= cut) nextByDay[d] = buckets;
+      }
+      const dayBuckets = nextByDay[day] || {};
+      nextByDay[day] = { ...dayBuckets, [bucket]: { ...dayBuckets[bucket], [key]: true } };
+      signals.seenByDay = nextByDay;
+      if (signals.seen) {
+        signals.seenLegacyDay ??= day;
+        if (cut && signals.seenLegacyDay < cut) {
+          delete signals.seen;
+          delete signals.seenLegacyDay;
+        }
+      }
+      const prevDaily = signals.daily?.day === day ? signals.daily : { day, created: 0, capped: 0 };
+      const daily = { ...prevDaily };
+      if (outcome === 'created') { s.created++; daily.created++; }
       if (outcome === 'disabled' || outcome === 'cap') s.skipped++;
       if (outcome === 'cap') {
-        s.capped++;
-        s.limit = s.dailyCap;
-        if (e.received.urgent) s.urgentLimit = s.dailyCap + urgentExtra;
-        s.capAt ??= e.t;
+        daily.capped++;
+        if (e.received.globalCap) {
+          daily.limit = e.received.globalLimit;
+          daily.capAt ??= e.t;
+          if (!own(signals.sources, source)) skipNewSource = true;
+        } else {
+          s.capped++;
+          s.limit = s.dailyCap;
+          if (e.received.urgent) s.urgentLimit = s.dailyCap + urgentExtra;
+          s.capAt ??= e.t;
+        }
       }
+      signals.daily = daily;
     }
-    signals.sources = { ...signals.sources, [source]: s };
+    if (!skipNewSource) signals.sources = { ...signals.sources, [source]: s };
   }
   if (!feed) return { ...state, signals };
   return { ...state, signals: { ...state.signals, feeds: { ...state.signals?.feeds, [feed]: signals } } };
 }
-function reduce(state, e) {
+function reduce(state, e, seenRetainDays = defaultSeenRetainDays) {
   state = reduceQueue(state, e);
   if (e.type === 'github-ack') return state;
-  if (['cursor', 'pull', 'signal-setting', 'signal-skip'].includes(e.type)) return reduceSignal(state, e);
-  if (e.received) state = reduceSignal(state, e);
+  if (['cursor', 'pull', 'signal-setting', 'signal-skip'].includes(e.type)) return reduceSignal(state, e, seenRetainDays);
+  if (e.received) state = reduceSignal(state, e, seenRetainDays);
   if (e.type === 'member') {
     const members = { ...state.members, [e.name]: e.member };
     if (!e.member) delete members[e.name];
@@ -177,7 +240,8 @@ function reduce(state, e) {
 }
 function str(s, max, required = false) {
   if (typeof s !== 'string' || s.length > max || required && !s.trim()) fail('文字为空、过长或格式不对');
-  if (/\b(?:Bearer|Basic)\s+\S+|(?:sk-|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN .*PRIVATE KEY-----|(?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?[^\s*]+/i.test(s)) fail('请移除正文中的凭据');
+  // 末两条：连接串里的 user:pass@（任意协议，密码段不跨 / ? # @），Cookie / Set-Cookie 头带 name= 的键值
+  if (/\b(?:Bearer|Basic)\s+\S+|(?:sk-|github_pat_|gh[pousr]_|glpat-|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{8,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN .*PRIVATE KEY-----|(?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?[^\s*]+|(?<![\w+.-])[a-z][\w+.-]{0,31}:\/\/[^\s/?#@:]{0,128}:[^\s/?#@]{1,256}@|\b(?:set-)?cookie["']?\s*[:=]\s*["']?[^\s=;"']+=/i.test(s)) fail('请移除正文中的凭据');
   return s;
 }
 function list(v, size = 80) {
@@ -244,11 +308,13 @@ const reasons = { config: '模型配置不可用', infra: '网络、超时或服
 
 module.exports = function board({ dir, create, checkQueued = () => {}, destination = fields => fields, projectDir, executors, jobs, members = async () => [], routesFor = () => null, nodeTarget, notify = () => {}, verifyWindow, rootCause,
   dependencyBeat = () => {}, continueRun = () => false, cancelRun, defaultPerson = () => '我',
+  generateTextDetailed, redactForText, onSignalReply,
   request, githubApiBase, githubBeat, signalFeed = () => '', signalToken = () => '', signalFetch, onQuota = () => {}, onSignalFixed = () => false, onSignalLive = async () => { throw Error('没登录回环云端'); }, signalTimeout = 15000, signalBeat = () => {},
+  signalGlobalDailyCap = defaultGlobalDailyCap, seenRetainDays = defaultSeenRetainDays, eventRetainDays = 90,
   containsSecret = () => false, saveJobs = () => {}, risk = j => j.risk || [], phoneBlock = j => risk(j), isFree = () => false, now = Date.now, beat = () => {} }) {
   const started = now();
-  let db;
-  const storage = () => db ??= store({ dir, now, initial, reduce, valid: s => Number.isSafeInteger(s?.last) && !!s.tickets });
+  let db, stopped = false;
+  const storage = () => db ??= store({ dir, now, initial, retainDays: eventRetainDays, reduce: (s, e) => reduce(s, e, seenRetainDays), valid: s => Number.isSafeInteger(s?.last) && !!s.tickets });
   const gh = github({ dir, now, request, apiBase: githubApiBase, beat: githubBeat || beat, state: () => storage().state(), transaction, change,
     checkVersion, verifyWindow, str, publicText: publicSignalText, privateText: text => secretIn(text, configuredToken()),
     defaults: ticketDefaults, person: personAssignee, rollup, terminal, jobs });
@@ -417,9 +483,15 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   function change(append, id, by, changes, extra = {}, signal) {
     const t = get(id);
     if (t.wakes?.length) wakeEffects(t, changes, extra, signal);
+    // 所有进入 done 的路径都在同一笔记录里留下起草意图。模型在写队列外跑，重启时由 maintain 接手。
+    const s = changes.signal || t.signal;
+    const draft = changes.status === 'done' && t.status !== 'done' && replies.shouldDraft(s);
+    if (draft) changes.signal = { ...s, drafting: t.version + 1, reply: null };
     // 钩子只读本次追加的记录，无需重新读整张单或调用服务。
     const entered = ['review', 'blocked'].includes(changes.status) && changes.status !== t.status;
-    return append({ type: 'changed', id, by, changes, ...extra, ...(entered ? { attention: { title: t.title } } : {}) });
+    const e = append({ type: 'changed', id, by, changes, ...extra, ...(entered ? { attention: { title: t.title } } : {}) });
+    if (draft) queueDraft(id, changes.signal.drafting);
+    return e;
   }
   const comment = (type, text) => ({ type, text, mentions: [], note: false });
   const safeReason = e => secretIn(String(e || ''), configuredToken()) ? '详细错误含凭据，已隐藏' : summary(e);
@@ -443,6 +515,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   }
   // 只装饰窗口的详情副本。新信号还没选项目时按摘要跨仓库查，选好后使用派单时的目的地。
   function withSimilar(t, source) {
+    t = withReply(t, source);
     if (!rootCause || source !== 'console' || !t?.signal) return t;
     const prev = t.runs.findLast(r => r.mention == null);
     let repo = '';
@@ -681,8 +754,19 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       if ('status' in b && b.status !== 'triage') fail('建单从 triage 开始');
       const id = 'BD-' + (storage().state().last + 1);
       const f = fields({ ...ticketDefaults, ...b }, id);
-      const sourceName = source === 'client' ? 'auto' : b.source ?? (source === 'mcp' ? 'master' : by === 'person' ? 'page' : 'auto');
-      if (!['page', 'master', 'feishu', 'auto'].includes(sourceName)) fail('来源无效');
+      const reservedSources = ['page', 'master', 'feishu', 'auto', 'signal'];
+      let sourceName;
+      if (source === 'client') sourceName = 'auto';
+      else if (source === 'mcp') {
+        sourceName = 'master';
+        if (typeof b.source === 'string' && b.source.trim() && !reservedSources.includes(b.source.trim())) {
+          const tag = 'source:' + str(b.source.trim(), 40, true);
+          if (!f.labels.includes(tag) && f.labels.length < 100) f.labels = [...f.labels, tag];
+        }
+      } else {
+        sourceName = b.source ?? (by === 'person' ? 'page' : 'auto');
+        if (!['page', 'master', 'feishu', 'auto'].includes(sourceName)) fail('来源无效');
+      }
       const assignee = assign(b.assignee ?? { kind: 'none' });
       await append({ type: 'created', id, by, fields: { ...f, status: 'triage', assignee, source: sourceName,
         ...(by === 'agent' && assignee.kind !== 'none' ? { activity: activity({}, source === 'mcp' ? '主控' : '执行者', '指派') } : {}) } });
@@ -860,9 +944,9 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     }
     // 信号成的单修好合进了代码：修复验证（第 4b 批）从这里起步，先记 fixed，事务外异步报给回环云端；
     // 报不上的留着 fixed，下次拉清单成功后重报（reportFixed）。顺带领「第一次闭环」奖励（云端判）
+    if (j.status === 'applied' && old?.status !== 'applied' && t.signal) changes.lastMergeRun = j.id;
     if (j.status === 'applied' && old?.status !== 'applied' && t.signal?.feed && t.signal.ids?.length) {
       // 看板补写和云端重报都可能晚于合入。记下这一轮对应的合入单，不能按派单顺序猜。
-      changes.lastMergeRun = j.id;
       const fixAt = Number.isSafeInteger(j.appliedAt) && j.appliedAt >= 0 ? j.appliedAt : now();
       changes.signal = { ...t.signal, watch: { state: 'fixed', round: (t.signal.watch?.round || 0) + 1, fixAt } };
       const id = t.id;
@@ -937,8 +1021,12 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   const descriptionOf = (x, reopenOf) => [
     reopenOf && '曾在 ' + reopenOf + ' 处理过，又出现了', x.summary,
     ['指标 | 数值', '--- | ---', ...Object.entries(x.metrics).map(([k, v]) => k + ' | ' + v)].join('\n'),
-    ['去哪儿看详情', ...x.refs.map(r => r.label + '：' + r.how)].join('\n'),
+    Array.isArray(x.refs) && ['去哪儿看详情', ...x.refs.map(r => r.label + '：' + r.how)].join('\n'),
   ].filter(Boolean).join('\n\n');
+  const replyFields = (x, fromFeed) => ({
+    refs: Array.isArray(x.refs) && !x.refs.length ? 0 : x.refs, people: x.people || null,
+    replied: x.replied || 0, replyHook: !!fromFeed && x.replyHook === true,
+  });
   function acceptSignal(append, x, token, batch) {
     try {
       validateSignal(x);
@@ -951,25 +1039,36 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     // 本机巡检沿用当前配置和日限额，但不得与外部单据合并或向云端上报。
     const feed = batch?.feed || currentFeed(), ticketFeed = batch ? feed : '';
     const state = signalState(feed), key = receiptKey(x, !batch && feed), day = ymd(now()), source = x.source;
-    if (state.seen?.[key.slice(0, 3)]?.[key]) return 'duplicate';
+    if (hasSeen(state, key)) return 'duplicate';
     const stats = signalStats(state, source, day), received = { source, key, day, feed };
+    const globalDaily = state.daily?.day === day ? state.daily : { day, created: 0, capped: 0 };
     const old = Object.values(tickets()).findLast(t => t.signal?.feed === ticketFeed && t.signal.source === source && t.signal.fingerprint === x.fingerprint);
     // 修好了、在等发版或盯守中的单关着也合进原单：没升级的老版本还会报，算不算没修好由云端判（verify 项）
     const fresh = !old || closed(old.status) && !watchOpen(old.signal.watch);
     const urgent = x.severity === 'urgent';
-    if (!stats.enabled || fresh && stats.created >= stats.dailyCap + (urgent ? urgentExtra : 0)) {
-      const outcome = stats.enabled ? 'cap' : 'disabled';
-      if (outcome === 'cap' && urgent) received.urgent = true;
+    const globalHit = fresh && globalDaily.created >= signalGlobalDailyCap;
+    if (!stats.enabled || globalHit || fresh && stats.created >= stats.dailyCap + (urgent ? urgentExtra : 0)) {
+      const outcome = !stats.enabled ? 'disabled' : 'cap';
+      if (outcome === 'cap' && urgent && !globalHit) received.urgent = true;
+      if (globalHit) { received.globalCap = true; received.globalLimit = signalGlobalDailyCap; }
       append({ type: 'signal-skip', by: 'system', received: { ...received, outcome } });
       if (outcome === 'cap') {
-        const note = capMessage(source, signalState(feed).sources[source]);
-        const first = !stats.capped || urgent && stats.urgentLimit === undefined;
-        if (batch && (first || batch.caps.has(source))) batch.caps.set(source, note);
-        else if (first) signalBeat(false, note);
+        if (globalHit) {
+          const curDaily = signalState(feed).daily || {};
+          const note = `信号今天全局已到上限 ${signalGlobalDailyCap} 张，其余 ${curDaily.capped || 1} 条已跳过`;
+          const first = !globalDaily.capped;
+          if (batch && (first || batch.caps.has('__global__'))) batch.caps.set('__global__', note);
+          else if (first) signalBeat(false, note);
+        } else {
+          const note = capMessage(source, signalState(feed).sources[source]);
+          const first = !stats.capped || urgent && stats.urgentLimit === undefined;
+          if (batch && (first || batch.caps.has(source))) batch.caps.set(source, note);
+          else if (first) signalBeat(false, note);
+        }
       }
       return outcome;
     }
-    const { kind, fingerprint, severity, metrics, refs, summary, retainDays = 365 } = x;
+    const { kind, fingerprint, severity, metrics, summary, retainDays = 365 } = x;
     const mail = !batch && source === 'mail' && kind === 'mail';
     const tags = [];
     if (x.needsRaw) tags.push('需要原始文件');
@@ -981,14 +1080,14 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       append({ type: 'created', by: 'system', id, received: { ...received, outcome: 'created' }, fields: {
         ...ticketDefaults, title: x.title, description: mail ? '' : descriptionOf(x, old?.id), labels, status: 'triage', source: 'signal', assignee,
         ...(old ? { reopenOf: old.id } : {}), signal: { feed: ticketFeed, source, kind, audience: x.audience, fingerprint, severity, count: x.repeat || 1, firstAt: x.at,
-          lastAt: x.at, ids: [x.id], summary, metrics, refs, retainDays } } });
+          lastAt: x.at, ids: [x.id], title: x.title, summary, metrics, ...replyFields(x, batch), retainDays } } });
       return 'created';
     }
     const prev = old.signal, count = prev.count + (x.repeat || 1);
     const latest = x.at >= prev.lastAt;
     const signal = { ...prev, ...(x.audience === 'person' && { audience: 'person' }), count, ids: [...prev.ids.slice(-19), x.id], firstAt: Math.min(prev.firstAt, x.at),
       lastAt: Math.max(prev.lastAt, x.at), severity: levels[Math.max(levels.indexOf(prev.severity), levels.indexOf(severity))],
-      ...(latest ? { metrics, refs, summary } : {}) };
+      ...(latest ? { title: x.title, metrics, summary, ...replyFields(x, batch) } : {}) };
     const changes = { signal };
     // 重复事件首次提出人工处理要求时转交给人。后续同样的信号保留人的分拣结果。
     if (tags.some(tag => !old.labels.includes(tag))) {
@@ -1012,17 +1111,111 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   }
   const signal = x => transaction(append => ({ outcome: acceptSignal(append, x, configuredToken()) }));
 
+  // ---- 回复闭环。起草和投递都不占用看板写队列。起草按关单版本隔离，发送只认这次签过的单和清单。
+  const drafting = new Set(), sending = new Set();
+  function queueDraft(id, version) {
+    const key = id + ':' + version;
+    if (stopped || drafting.has(key)) return;
+    drafting.add(key);
+    setImmediate(async () => {
+      const current = () => !stopped && tickets()[id]?.status === 'done' && tickets()[id].signal?.drafting === version;
+      try {
+        if (!current()) return;
+        const t = get(id);
+        const job = jobs().find(j => j.ticket === id && j.id === t.lastMergeRun && j.status === 'applied');
+        const reply = await replies.draftReply(t, job, { generateTextDetailed, publicSignalText, redactForText });
+        if (!current()) return;
+        await transaction(append => {
+          if (!current()) return;
+          const { drafting: was, followup, ...s } = get(id).signal;
+          change(append, id, 'system', { signal: { ...s, reply } });
+        });
+      } catch { if (!stopped) signalBeat(false, '回复草稿保存失败，稍后重试'); }
+      finally { drafting.delete(key); }
+    });
+  }
+  const problem = s => replies.problemId(s.ids?.at(-1));
+  function replySender(s) {
+    if (!s.feed || s.feed !== currentFeed() || !configuredToken()) return null;
+    return signalToken() && onSignalReply ? onSignalReply : replies.manualSender(signalFeed(), configuredToken(), signalFetch, signalTimeout);
+  }
+  function sendable(t) {
+    const s = t?.signal, r = s?.reply;
+    return t?.status === 'done' && s?.replyHook && r?.draft && !r.dismissed && !r.pending &&
+      !(r.mode === 'followup' && r.delivered) && replies.targets(s) > 0 && !sending.has(t.id);
+  }
+  function withReply(t, source) {
+    if (!t?.signal) return t;
+    const canReply = !!(source === 'console' && sendable(t) && replySender(t.signal));
+    // replyVerified：没经过 gone 验证就关的单，界面在「发送」旁注明「还没验证修好」
+    return { ...t, signal: { ...t.signal, canReply, replyCount: canReply ? replies.targets(t.signal) : 0, replyVerified: t.signal.watch?.state === 'gone' } };
+  }
+  function mergeReply(s, result, n) {
+    const next = { ...s, replied: n };
+    // 首次回复晚于 still 判定才送达：同样算「已回复过又复发」。followup 本身送达不再置位
+    if (n && s.watch?.state === 'still' && result.mode !== 'followup') next.followup = true;
+    if (result.sentAt != null && (s.lastReplyAt == null || result.sentAt >= s.lastReplyAt)) {
+      if (s.reply?.mode === result.mode && (s.reply.sentAt === result.sentAt || s.lastReplyAt !== result.sentAt))
+        next.reply = { ...s.reply, ...result };
+      next.lastReplyAt = result.sentAt;
+    }
+    return next;
+  }
+  async function signalReply(b, source) {
+    if (source !== 'console' || !verifyWindow) desktop();
+    const start = await transaction(append => {
+      const t = get(b.id), s = t.signal;
+      checkVersion(b.ifVersion, t.version);
+      try { verifyWindow(b); } catch { fail('回复需要有效的窗口签名', 403); }
+      if (!s?.replyHook || !replies.targets(s)) fail('没有可投递的回复，请复制草稿', 409);
+      if (!sendable(t)) fail('当前不能发送，请刷新后核对回复状态', 409);
+      const send = replySender(s);
+      if (!send) fail('请先切回这张单原来的云端空间', 409);
+      if (b.action === 'signal-no-reply') {
+        change(append, t.id, 'person', { signal: { ...s, reply: { ...s.reply, dismissed: true } } });
+        return null;
+      }
+      const mode = s.reply.mode, text = b.text === undefined ? s.reply.draft : b.text;
+      if (b.mode !== undefined && b.mode !== mode) fail('回复方式已变更，请刷新', 409);
+      if (typeof text !== 'string' || !text.trim() || [...text.trim()].length > 500 || !publicSignalText(text))
+        fail('请核对回复正文，不能含隐私或凭据，最多 500 字');
+      sending.add(t.id);
+      return { send, s, token: configuredToken(), body: { problem: problem(s), mode, text } };
+    });
+    if (!start) return withSimilar(detail(b.id), source);
+    try {
+      const current = () => start.s.feed === currentFeed() && start.token === configuredToken() && problem(get(b.id).signal) === start.body.problem;
+      if (!current()) fail('信号清单已切换，请重新核对', 409);
+      let raw;
+      try { raw = await start.send(start.body); }
+      catch (e) {
+        const message = e.status && publicSignalText(e.message) ? e.message.slice(0, 200) : '连接回环云端失败，请刷新后核对投递结果';
+        fail(message, e.status || 502);
+      }
+      const result = replies.resultOf(raw, publicSignalText);
+      if (!result || result.mode !== start.body.mode || !Number.isSafeInteger(raw.replied) || raw.replied < 0 || raw.replied > 500)
+        fail('云端返回的回复状态不对', 502);
+      await transaction(append => {
+        if (!current()) fail('信号清单已切换，请重新核对', 409);
+        const s = get(b.id).signal;
+        change(append, b.id, 'person', { signal: mergeReply(s, result, raw.replied) });
+      });
+    } finally { sending.delete(b.id); }
+    return withSimilar(detail(b.id), source);
+  }
+
   // ---- 修复验证（第 4b 批）：fixed（修好了、还没报上云端）→ waiting（等发版）→ watching（盯守中）→ gone（修好了）/ still（没修好）
   // 云端说了算：本机只记云端回的状态；verify 项（清单 v=2）按来源 + 指纹找单，轮次旧的、状态没往前走的丢掉
   const watchStates = ['fixed', 'waiting', 'watching', 'gone', 'still'];
   const watchRank = s => (s === 'gone' || s === 'still' ? 3 : watchStates.indexOf(s));
   function cleanWatch(w, mergedAt) {
-    const time = v => Number.isSafeInteger(v) && v >= 0;
     if (!record(w) || !['waiting', 'watching', 'gone', 'still'].includes(w.state) || !Number.isSafeInteger(w.round) || w.round < 1) return null;
+    if ([w.fixAt, w.liveAt, w.until, w.endAt].some(v => v != null && !signalTime(v))) return null;
+    if (w.state !== 'waiting' && !(signalTime(w.liveAt) && signalTime(w.until))) return null;
     if (w.version != null && !(typeof w.version === 'string' && w.version.length <= 64 && publicSignalText(w.version))) return null;
     return { state: w.state, round: w.round, ...(['release', 'merge', 'manual'].includes(w.mode) ? { mode: w.mode } : {}),
-      fixAt: time(mergedAt) ? mergedAt : time(w.fixAt) ? w.fixAt : undefined, ...(time(w.liveAt) ? { liveAt: w.liveAt } : {}), ...(time(w.until) ? { until: w.until } : {}),
-      ...(time(w.endAt) ? { endAt: w.endAt } : {}),
+      fixAt: signalTime(mergedAt) ? mergedAt : w.fixAt ?? undefined, ...(w.liveAt != null && { liveAt: w.liveAt }), ...(w.until != null && { until: w.until }),
+      ...(w.endAt != null && { endAt: w.endAt }),
       ...(w.version ? { version: w.version } : {}), old: Number.isSafeInteger(w.old) && w.old >= 0 ? w.old : 0 };
   }
   const reporting = new Set();
@@ -1047,6 +1240,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
           cur.signal.feed !== currentFeed() || token !== configuredToken()) return;
       const { watch: was, ...rest } = cur.signal;
       const watch = w && cleanWatch(w, was.fixAt);
+      if (w && !watch) return; // 坏回执不抹掉本机等待上报的状态
       change(append, id, 'system', { signal: watch ? { ...rest, watch } : rest }, watch ? { comment: comment('system', watchText(watch)) } : {});
       markGone(cur, watch, w.endAt);
     });
@@ -1064,11 +1258,11 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     return '修复没生效：' + ver + '上线后又出现了（第 ' + w.round + ' 轮修复）';
   }
   function verdictOf(x) {
-    const v = x?.verify, time = n => Number.isSafeInteger(n) && n >= 0;
+    const v = x?.verify;
     required(record(x) && record(v) && typeof x.id === 'string' && /^[\w.:-]{1,64}$/.test(x.id) && sourcePattern.test(x.source) &&
-      typeof x.fingerprint === 'string' && x.fingerprint.length <= 128 && time(x.at) && ['watching', 'still', 'gone'].includes(v.result));
+      typeof x.fingerprint === 'string' && x.fingerprint.length <= 128 && signalTime(x.at) && ['watching', 'still', 'gone'].includes(v.result));
     const w = cleanWatch({ ...v, state: v.result });
-    required(w && time(w.liveAt) && time(w.until));
+    required(w);
     // 云端 v2 清单把判定时刻放在事件 at。不能用本机拉取时间或计划盯守截止时间代替。
     if (v.endAt == null && (w.state === 'gone' || w.state === 'still')) w.endAt = x.at;
     return w;
@@ -1078,7 +1272,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     try { w = verdictOf(x); required(!secretIn(JSON.stringify(x), token)); }
     catch { if (batch) batch.invalid++; return 'invalid'; }
     const feed = batch.feed, state = signalState(feed), key = receiptKey(x);
-    if (state.seen?.[key.slice(0, 3)]?.[key]) return 'duplicate';
+    if (hasSeen(state, key)) return 'duplicate';
     const t = Object.values(tickets()).findLast(t => t.signal?.feed === feed && t.signal.source === x.source && t.signal.fingerprint === x.fingerprint);
     const prev = t?.signal?.watch;
     // 没有这张单、本机没走修复验证、轮次旧了、状态没往前走：不动（也不记 seen，免得以后对不上）
@@ -1091,6 +1285,8 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       if (doneList(t).length) text += '；还有确认项没勾，等你确认完成';
       else { changes.status = 'done'; text += '，自动关单'; }
     }
+    // 已经告诉过反馈人修好了：卡片提示复发，下次关单起草 followup（只发给回复过的人）
+    if (w.state === 'still' && t.signal.replied > 0) changes.signal.followup = true;
     if (w.state === 'still' && t.status !== 'cancelled') {
       changes.labels = [...new Set([...t.labels, '修复未生效'])];
       if (t.status === 'done') { changes.status = 'triage'; text += '，重开这张单'; }
@@ -1101,6 +1297,24 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     markGone(t, watch, x.verify.endAt ?? x.at);
     if ('status' in changes) rollup(append, t.parent);
     return 'verify';
+  }
+  // 清单 v3 的投递结果项（{id, source, at, reply, refs, replied}）：云端重试完成后补记到原单。只认数量和短错误
+  function acceptReply(append, x, token, batch) {
+    let result;
+    try {
+      required(record(x) && typeof x.id === 'string' && /^[\w.:-]{1,64}$/.test(x.id) && sourcePattern.test(x.source) &&
+        signalTime(x.at) && !secretIn(JSON.stringify(x), token));
+      validateCounts({ refs: x.refs, replied: x.replied, ...('people' in x && { people: x.people }) });
+      result = replies.resultOf(x.reply, publicSignalText);
+      required(result);
+    } catch { if (batch) batch.invalid++; return 'invalid'; }
+    const pid = replies.problemId(x.id);
+    const t = Object.values(tickets()).findLast(t => t.signal?.feed === batch.feed && t.signal.source === x.source &&
+      t.signal.ids?.some(id => replies.problemId(id) === pid));
+    if (!t) return 'stale';
+    const s = mergeReply(t.signal, result, x.replied);
+    change(append, t.id, 'system', { signal: { ...s, refs: x.refs, ...(x.people ? { people: x.people } : {}) } });
+    return 'reply';
   }
   // 单子上的「已发版」（上线方式 manual）：事务外连云端，回来再记
   async function signalLive(b, source) {
@@ -1151,8 +1365,8 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       const timeout = AbortSignal.timeout(signalTimeout);
       for (let page = 0; page < 5; page++) {
         if (!current()) return;
-        // v=2：认得修复验证结果（verify 项）；不认这个参数的清单服务照旧回 v1 的项
-        url.searchParams.set('after', cursor); url.searchParams.set('limit', '100'); url.searchParams.set('v', '2');
+        // v3 还能认回执计数和投递结果。旧清单服务照旧回 v1 或 v2 的项。
+        url.searchParams.set('after', cursor); url.searchParams.set('limit', '100'); url.searchParams.set('v', '3');
         reason = '连接失败或请求超时';
         const response = await (signalFetch || fetch)(url, { headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: timeout });
         if (!response.ok) {
@@ -1175,6 +1389,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
           for (const x of data.items) {
             read++;
             if (record(x) && 'verify' in x) acceptVerdict(append, x, token, batch);
+            else if (record(x) && 'reply' in x && !('title' in x)) acceptReply(append, x, token, batch);
             else if (acceptSignal(append, x, token, batch) === 'created') created++;
           }
           append({ type: 'cursor', by: 'system', cursor: data.next, feed, scope: feed });
@@ -1302,7 +1517,11 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
     const candidates = await phoneCandidates(t);
     return { id, version: t.version, title: t.title, status: t.status, why: needReason(t), needsPerson: needsPerson(t),
       ...dependencyView(t), description: safeOutput(t.description, ''), assignee: t.assignee,
-      fused: t.fused, issue: t.issue, candidates, lastRun: job ? { ...run, ...runSummary(job),
+      fused: t.fused, issue: t.issue, candidates,
+      // 回复草稿手机上只给看和复制（M1：手机不放大权限），发送按钮只在电脑窗口
+      ...(t.signal?.reply?.draft && { reply: { draft: t.signal.reply.draft, draftBy: t.signal.reply.draftBy, mode: t.signal.reply.mode,
+        sentAt: t.signal.reply.sentAt ?? null, delivered: t.signal.reply.delivered || 0, failed: t.signal.reply.failed || 0, canSend: false } }),
+      lastRun: job ? { ...run, ...runSummary(job),
         ...runChecks(job), sha256: job.sha256, phoneBlock: phoneBlock(job).slice(0, 3) } : run };
   }
   function checkPhoneRun(b) {
@@ -1335,6 +1554,8 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
           const all = Object.values(tickets()).filter(t => (!q.get('status') || t.status === q.get('status')) &&
             (!q.get('label') || t.labels.includes(q.get('label'))) &&
             [t.id, t.title, t.description, t.acceptance].some(s => s.toLowerCase().includes(query)));
+          if (q.get('sort') === 'people') all.sort((a, b) => (b.signal?.people || 0) - (a.signal?.people || 0) ||
+            (b.signal?.count || 0) - (a.signal?.count || 0));
           const syncing = gh.syncing(), live = new Map(jobs().map(j => [j.id, j]));
           return [200, { list: all.map(({ runs, comments, ...t }) => {
             const last = runs.findLast(r => r.mention == null), job = live.get(last?.id);
@@ -1355,6 +1576,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
         if (p === '/board/github') return [200, gh.configure(b)];
         if (p === '/board/ticket' && b?.action === 'link') return [200, withSimilar(await gh.link(b, source), source)];
         if (p === '/board/ticket' && b?.action === 'signal-live') return [200, await signalLive(b, source)];
+        if (p === '/board/ticket' && ['signal-reply', 'signal-no-reply'].includes(b?.action)) return [200, await signalReply(b, source)];
         return [200, withSimilar(await transaction(append => write(append, p, b, source)), source)];
       }
       return [source === 'mcp' ? 403 : 404, { error: '未知看板接口' }];
@@ -1410,6 +1632,8 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
       }
       for (const [id, kids] of parents) rollup(append, id, kids.map(get));
     });
+    // 关单时记下的起草意图，进程重启或上次保存失败后在这里接着起草
+    for (const t of Object.values(tickets())) if (t.status === 'done' && Number.isSafeInteger(t.signal?.drafting)) queueDraft(t.id, t.signal.drafting);
     try { if (await storage().daily()) beat(true, '已保存快照'); }
     catch { beat(false, '看板快照写入失败'); }
     await gh.tick();
@@ -1437,7 +1661,7 @@ module.exports = function board({ dir, create, checkQueued = () => {}, destinati
   }
   // 队伍视图只读用：没建过看板就不打开存储（免得建出空目录）
   const allTickets = () => (active() ? Object.values(tickets()) : []);
-  return { legacyInputs, handle, privateAnswer, allTickets, checkPhoneRun, signal, publicSignalText, githubEnabled: gh.enabled, ciLogs: gh.ciLogs, prComments: gh.prComments, pullSignals, feedConfigured: () => Boolean(configuredToken()), signalQuota: () => { try { return signalState().pull?.quota || null; } catch { return null; } }, active, fused, needs, waitingRules, maintain, reconcile, onRun, unsynced, close: () => db?.close() };
+  return { legacyInputs, handle, privateAnswer, allTickets, checkPhoneRun, signal, publicSignalText, githubEnabled: gh.enabled, ciLogs: gh.ciLogs, prComments: gh.prComments, pullSignals, feedConfigured: () => Boolean(configuredToken()), signalQuota: () => { try { return signalState().pull?.quota || null; } catch { return null; } }, active, fused, needs, waitingRules, maintain, reconcile, onRun, unsynced, close: () => { stopped = true; return db?.close(); } };
 };
 module.exports.transition = transition;
 // 回环云端（cloud/）的测试拿它核对：云端发出的每条信号客户端都收得下

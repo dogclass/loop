@@ -3,6 +3,7 @@
 // 用法：node flow-crash-child.js <HOME> <CONF_DIR> <仓库目录>；成功时往 stdout 打一行 JSON：{ id, tmp, pid }
 const fs = require('fs');
 const path = require('path');
+const { waitFor } = require('../helpers/wait-for.js');
 const [home, conf, repo] = process.argv.slice(2);
 (async () => {
   const f = require('../../flow.js')({ HOME: home, CONF_DIR: conf, getAi: null }, { noTimers: true, offlineExecutors: true });
@@ -19,7 +20,10 @@ const [home, conf, repo] = process.argv.slice(2);
   const { spawn } = require('child_process');
   const orphan = spawn('bash', ['-c', 'for i in $(seq 1 30); do echo line$i >> a.txt; sleep 0.1; done; sleep 300'], { cwd: j.wt, detached: true, stdio: 'ignore' });
   orphan.unref();
-  await new Promise((r) => setTimeout(r, 600));
+  await waitFor(() => {
+    try { return (fs.readFileSync(path.join(j.wt, 'a.txt'), 'utf8').match(/^line\d+$/gm) || []).length >= 5; }
+    catch { return false; }
+  }, { timeout: 10000, step: 20, message: '等待逃逸执行者写出至少 5 行超时' });
   f._t.saveNow();
   fs.writeSync(1, JSON.stringify({ id: j.id, tmp: j.tmp, pid: j.pid, orphan: orphan.pid }) + '\n');
   process.kill(process.pid, 'SIGKILL');

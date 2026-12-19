@@ -358,12 +358,15 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       + '## 之前对话的最后几轮（节选）\n' + (tail.join('\n\n') || '（没有内容）');
   }
   function claudeOptions(c) {
-    const env = require('./executor-caps.js').dropClaudeSession({ ...process.env, NO_COLOR: '1', VPSC_FLOW_VIA: c.phone ? '飞书对话' : '工作流页对话', VPSC_FLOW_CHAT: c.id });
+    const env = require('./executor-caps.js').dropClaudeSession({ ...process.env, NO_COLOR: '1',
+      VPSC_FLOW_VIA: c.phone ? '飞书对话' : '工作流页对话', VPSC_FLOW_CHAT: c.id, VPSC_FLOW_CHAT_SLOT: c.slot || 'default' });
     delete env.CLAUDE_CONFIG_DIR;
     if (c.slot !== 'default') env.CLAUDE_CONFIG_DIR = path.join(HOME, '.claude-' + c.slot);
     require('./executor-caps.js').dropGatewayEnv(env, c.slot !== 'default'); // 订阅号不吃全局 key / 中转地址
     const args = [];
     const bridge = { command: process.execPath, args: [path.join(__dirname, 'flow-mcp.js')] };
+    // Claude Code 权限规则用 // 表示绝对路径，Windows 盘符 C: 写成 //c/。
+    const absolute = d => '//' + d.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, x) => x.toLowerCase()).replace(/^\/+|\/+$/g, '');
     if (local) {
       // 飞书也要连回这一份本机控制面，不能依赖 MCP 默认继承进程环境。
       const vars = { ...local.env, VPSC_FLOW_VIA: env.VPSC_FLOW_VIA, VPSC_FLOW_CHAT: c.id };
@@ -374,16 +377,23 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
       args.push('--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: { flow: bridge } }),
         '--allowedTools', 'mcp__flow', '--append-system-prompt', '你是飞书私聊里的工作流主控。用 flow 派单、查进展，按用户原话做。批准请用户点卡片，风险操作请到电脑控制台操作。');
     } else if (local) {
-      // 本机：只带这一个 flow 工具（不读用户别的 MCP），控制台数据目录整个不许读
-      // 权限规则里的绝对路径写 //…；Windows 路径先换成 /c/Users/… 再匹配（Claude Code 文档 permissions 页）
-      const posix = (d) => d.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, x) => '/' + x.toLowerCase()).replace(/^\/+/, '');
-      const deny = [CONF_DIR, local.env?.VPSC_CONF_DIR].filter(Boolean).map((d) => 'Read(//' + posix(d) + '/**)');
+      // 本机：只带这一个 flow 工具（不读用户别的 MCP），控制台数据目录和 SSH 目录整个不许读
+      const deny = [CONF_DIR, local.env?.VPSC_CONF_DIR, path.join(HOME, '.ssh')].filter(Boolean).map(d => 'Read(' + absolute(d) + '/**)');
+      deny.push('Read(~/.ssh/**)');
       args.push('--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: { flow: bridge } }),
         '--settings', JSON.stringify({ permissions: { deny: [...new Set(deny)] } }), '--allowedTools', 'mcp__flow', 'Read', 'Grep', 'Glob',
         '--append-system-prompt', SYS.replace('用户 VPS 控制台', '用户本机控制台（回环）'));
-    } else args.push('--tools', 'Read,Grep,Glob', '--settings', JSON.stringify({ permissions: {
-      deny: ['Read(/' + CONF_DIR + '/idle-sources.json*)', 'Read(/' + CONF_DIR + '/mail-signal.json*)'],
-    } }), '--allowedTools', 'mcp__flow', 'Read', 'Grep', 'Glob', '--append-system-prompt', SYS);
+    } else {
+      // Grep、Glob 的路径匹配也走 Read 规则。Bash 能间接读文件，整项拒绝并继续从 --tools 排除。
+      const dirs = new Set(['~/.ssh']);
+      for (const dir of [CONF_DIR, path.join(HOME, '.ssh')]) {
+        dirs.add(absolute(dir));
+        try { dirs.add(absolute(fs.realpathSync.native(dir))); } catch { /* 目录还没建立时保留原路径 */ }
+      }
+      const deny = ['Bash', ...[...dirs].flatMap(d => ['Read(' + d + ')', 'Read(' + d + '/**)'])];
+      args.push('--tools', 'Read,Grep,Glob', '--settings', JSON.stringify({ permissions: { deny } }),
+        '--allowedTools', 'mcp__flow', 'Read', 'Grep', 'Glob', '--append-system-prompt', SYS);
+    }
     return { args, env };
   }
 
@@ -641,8 +651,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
         c.stopped = false;
       } else if (!(c.queue && c.queue.length && !c.queueHold)) {
         // 回完一轮：发一条事件（控制台在后台时弹 Windows 通知，开了手机提醒的推到手机）
-        const a = [...c.msgs].reverse().find((m) => m.role === 'assistant' || (m.role === 'sys' && m.err));
-        const rec = { t: Date.now(), ev: 'Chat', sess: '', cwd: c.cwd || '', msg: (c.title ? c.title + ' · ' : '') + (a ? a.text.replace(/\s+/g, ' ').slice(0, 120) : '回完了'), slot: c.slot || '', sid: c.id };
+        const rec = { t: Date.now(), ev: 'Chat', sess: '', cwd: c.cwd || '', msg: '本轮已结束，请到控制台查看', slot: c.slot || '', sid: c.id };
         fs.appendFile(path.join(CONF_DIR, 'events.jsonl'), JSON.stringify(rec) + '\n', () => {});
       }
       c.upd = Date.now(); save();
@@ -706,7 +715,29 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     return (t.replace(/^---[\s\S]*?---/, '').split('\n').find((l) => l.trim()) || '').replace(/^#+\s*/, '').slice(0, 120);
   }
   function listCmds(slot, cwd) {
-    const dirs = [[slot && slot !== 'default' ? path.join(HOME, '.claude-' + slot) : path.join(HOME, '.claude'), '账号']];
+    const slotRe = NAME_RE || /^[A-Za-z0-9_-]{1,32}$/;
+    const s = String(slot || 'default');
+    if (s !== 'default' && !slotRe.test(s)) {
+      const err = new Error('账号名不合法');
+      err.status = 400;
+      throw err;
+    }
+    const slotDir = s !== 'default' ? path.join(HOME, '.claude-' + s) : path.join(HOME, '.claude');
+    if (!inside(slotDir, HOME)) {
+      const err = new Error('账号目录不合法');
+      err.status = 400;
+      throw err;
+    }
+    if (fs.existsSync(slotDir)) {
+      let realHome, realSlot;
+      try { realHome = fs.realpathSync(HOME); realSlot = fs.realpathSync(slotDir); } catch { realSlot = ''; }
+      if (!realSlot || !inside(realSlot, realHome)) {
+        const err = new Error('账号目录越界');
+        err.status = 400;
+        throw err;
+      }
+    }
+    const dirs = [[slotDir, '账号']];
     if (cwd) { try { dirs.push([path.join(pickDir(cwd), '.claude'), '项目']); } catch { /* 目录不对就不列 */ } }
     const out = [], seen = new Set();
     for (const [d, where] of dirs) {
@@ -727,7 +758,7 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
           if (!isDir) continue;
           const f = path.join(p, 'SKILL.md');
           if (fs.existsSync(f)) {
-            let nm = e.name; try { const m = fs.readFileSync(f, 'utf8').slice(0, 2000).match(/^name:s*["']?([w:.-]+)/m); if (m) nm = m[1]; } catch { /* 用目录名 */ }
+            let nm = e.name; try { const m = fs.readFileSync(f, 'utf8').slice(0, 2000).match(/^name:\s*["']?([\w:.-]+)/m); if (m) nm = m[1]; } catch { /* 用目录名 */ }
             if (!seen.has(nm)) { seen.add(nm); out.push({ name: nm, desc: desc(f), kind: 'skill', where }); }
           } else if (depth < 3) findSkills(p, depth + 1);
         }
@@ -931,8 +962,10 @@ module.exports = function flowChat({ HOME, CONF_DIR, NAME_RE, accounts, usage, l
     } catch (e) { return [e.status || 400, { error: e.message }]; }
     return null;
   }
-  const accountInUse = (slot) => {
-    const c = chats.find((c) => c.master !== AGY.ID && c.slot === slot && (c.running || terminals.has(c.id)));
+  const accountInUse = (slot, tool) => {
+    const wantAgy = tool === AGY.ID;
+    if (tool && !wantAgy && !require('./executor-caps.js').capsOf(tool).claudeEvents) return '';
+    const c = chats.find((c) => (wantAgy ? c.master === AGY.ID : c.master !== AGY.ID) && c.slot === slot && (c.running || terminals.has(c.id)));
     return c ? '对话 ' + c.id : '';
   };
   function inspect(id) {

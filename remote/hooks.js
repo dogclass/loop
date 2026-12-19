@@ -6,6 +6,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const { writeText } = require('./jsonfile.js');
 
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
@@ -20,9 +21,7 @@ async function editSettings(file, fn) {
   fn(j);
   if (JSON.stringify(j) === before) return false;
   await fsp.mkdir(path.dirname(f), { recursive: true });
-  const tmp = f + '.vpsc-tmp';
-  await fsp.writeFile(tmp, JSON.stringify(j, null, 2) + '\n', { mode: 0o600 });
-  await fsp.rename(tmp, f);
+  if (!writeText(f, JSON.stringify(j, null, 2) + '\n')) throw new Error('钩子设置保存失败：' + file);
   return true;
 }
 

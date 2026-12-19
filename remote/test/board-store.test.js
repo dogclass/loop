@@ -104,3 +104,26 @@ test('活动日志的归档快照损坏，利用旧快照和归档恢复所有�
   fs.writeFileSync(file, lines.join('\n'));
   assert.deepEqual((await reopen()).state(), values);
 });
+
+test('L3-06：board-store 按保留期删除过旧归档事件文件，保留期内文件与当前状态不变', async t => {
+  const { dir, reopen, advance } = fixture(t, { maxBytes: 200, retainDays: 5 });
+  const s = await reopen();
+  for (let n = 0; n < 8; n++) await s.append(item('day0-' + n));
+  const oldArchives = fs.readdirSync(dir).filter(f => /^events-.*\.jsonl$/.test(f));
+  assert.ok(oldArchives.length >= 1, '应先产生至少一个归档文件');
+
+  // 反例：推进 2 天仍在 5 天保留期内，快照后旧归档保留
+  advance(2 * 86400e3);
+  await s.append(item('day2'));
+  await s.daily();
+  for (const f of oldArchives) assert.ok(fs.existsSync(path.join(dir, f)), '保留期内归档不应被删');
+
+  // 正例：推进到第 7 天超过 5 天保留期，触发 daily/snapshot 后旧归档被删除，状态完整
+  advance(5 * 86400e3);
+  await s.append(item('day7'));
+  await s.daily();
+  for (const f of oldArchives) assert.ok(!fs.existsSync(path.join(dir, f)), '超过保留期的旧归档应被删除：' + f);
+  const reloaded = await reopen();
+  assert.equal(reloaded.state().length, 10);
+  assert.equal(reloaded.state().at(-1), 'day7');
+});

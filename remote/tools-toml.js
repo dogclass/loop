@@ -7,6 +7,16 @@
 const BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const VPSC_COMMENT_RE = /^\s*#\s*vpsc:\s*(\{.*\})\s*$/;
 const UNSUPPORTED_FORM_MSG = '这个服务的写法回环改不了，先手工改成 [mcp_servers.名] 表头写法';
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const KNOWN_SERVER_KEYS = new Set(['command', 'args', 'url', 'enabled', 'env', 'http_headers', 'meta']);
+
+function checkSafeKey(k) {
+  if (FORBIDDEN_KEYS.has(k)) throw new Error('非法键名');
+}
+
+function checkSafePath(parts) {
+  for (const k of parts) checkSafeKey(k);
+}
 
 function splitLines(text) {
   const src = String(text ?? '');
@@ -60,7 +70,42 @@ function formatValue(val) {
   if (typeof val === 'boolean') return val ? 'true' : 'false';
   if (typeof val === 'number' && Number.isFinite(val)) return String(val);
   if (Array.isArray(val)) return '[' + val.map(formatValue).join(', ') + ']';
+  if (val && typeof val === 'object') {
+    const pairs = [];
+    for (const [k, v] of Object.entries(val)) {
+      if (v === undefined || v === null) continue;
+      checkSafeKey(k);
+      pairs.push(`${formatKey(k)} = ${formatValue(v)}`);
+    }
+    return '{ ' + pairs.join(', ') + ' }';
+  }
   throw new Error('不支持的 TOML 值类型');
+}
+
+function parseEscapeSeq(src, pos) {
+  // pos points to the char right after '\\'
+  if (pos >= src.length) throw new Error('字符串转义未闭合');
+  const e = src[pos];
+  if (e === 'b') return { ch: '\b', next: pos + 1 };
+  if (e === 't') return { ch: '\t', next: pos + 1 };
+  if (e === 'n') return { ch: '\n', next: pos + 1 };
+  if (e === 'f') return { ch: '\f', next: pos + 1 };
+  if (e === 'r') return { ch: '\r', next: pos + 1 };
+  if (e === '"') return { ch: '"', next: pos + 1 };
+  if (e === '\\') return { ch: '\\', next: pos + 1 };
+  if (e === 'u') {
+    const hex = src.slice(pos + 1, pos + 5);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error('Unicode 转义无效');
+    return { ch: String.fromCharCode(parseInt(hex, 16)), next: pos + 5 };
+  }
+  if (e === 'U') {
+    const hex = src.slice(pos + 1, pos + 9);
+    if (!/^[0-9a-fA-F]{8}$/.test(hex)) throw new Error('Unicode 转义无效');
+    const cp = parseInt(hex, 16);
+    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) throw new Error('Unicode 转义无效');
+    return { ch: String.fromCodePoint(cp), next: pos + 9 };
+  }
+  throw new Error('未知字符串转义');
 }
 
 function parseBasicString(src, start) {
@@ -70,27 +115,9 @@ function parseBasicString(src, start) {
     const c = src[i];
     if (c === '"') return { value: out, next: i + 1 };
     if (c === '\\') {
-      i++;
-      if (i >= src.length) throw new Error('字符串转义未闭合');
-      const e = src[i++];
-      if (e === 'b') out += '\b';
-      else if (e === 't') out += '\t';
-      else if (e === 'n') out += '\n';
-      else if (e === 'f') out += '\f';
-      else if (e === 'r') out += '\r';
-      else if (e === '"') out += '"';
-      else if (e === '\\') out += '\\';
-      else if (e === 'u') {
-        const hex = src.slice(i, i + 4);
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error('Unicode 转义无效');
-        out += String.fromCharCode(parseInt(hex, 16));
-        i += 4;
-      } else if (e === 'U') {
-        const hex = src.slice(i, i + 8);
-        if (!/^[0-9a-fA-F]{8}$/.test(hex)) throw new Error('Unicode 转义无效');
-        out += String.fromCodePoint(parseInt(hex, 16));
-        i += 8;
-      } else throw new Error('未知字符串转义');
+      const esc = parseEscapeSeq(src, i + 1);
+      out += esc.ch;
+      i = esc.next;
     } else if (c === '\n' || c === '\r') {
       throw new Error('单行字符串未闭合');
     } else {
@@ -160,16 +187,24 @@ function parseValue(src, pos) {
     else if (src[i] === '\n') i += 1;
     let out = '';
     while (i < src.length) {
-      if (src.startsWith('"""', i)) return { value: out, next: i + 3 };
-      if (src[i] === '\\' && (src[i + 1] === '\n' || src[i + 1] === '\r')) {
-        i++;
-        while (i < src.length && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) i++;
-        continue;
+      if (src.startsWith('"""', i)) {
+        let q = 3;
+        while (q < 5 && src[i + q] === '"') q++;
+        if (src[i + q] === '"') throw new Error('多行双引号字符串引号过多');
+        if (q > 3) out += '"'.repeat(q - 3);
+        return { value: out, next: i + q };
       }
       if (src[i] === '\\') {
-        const sub = parseBasicString('"' + src.slice(i, i + 10) + '"', 0);
-        out += sub.value[0];
-        i += src[i + 1] === 'u' ? 6 : src[i + 1] === 'U' ? 10 : 2;
+        let ws = i + 1;
+        while (ws < src.length && (src[ws] === ' ' || src[ws] === '\t')) ws++;
+        if (src[ws] === '\n' || src[ws] === '\r') {
+          i = ws;
+          while (i < src.length && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) i++;
+          continue;
+        }
+        const esc = parseEscapeSeq(src, i + 1);
+        out += esc.ch;
+        i = esc.next;
         continue;
       }
       out += src[i++];
@@ -180,9 +215,12 @@ function parseValue(src, pos) {
     let i = pos + 3;
     if (src[i] === '\r' && src[i + 1] === '\n') i += 2;
     else if (src[i] === '\n') i += 1;
-    const end = src.indexOf("'''", i);
+    let end = src.indexOf("'''", i);
     if (end < 0) throw new Error('多行单引号字符串未闭合');
-    return { value: src.slice(i, end), next: end + 3 };
+    let q = 3;
+    while (q < 5 && src[end + q] === "'") q++;
+    if (src[end + q] === "'") throw new Error('多行单引号字符串引号过多');
+    return { value: src.slice(i, end) + "'".repeat(q - 3), next: end + q };
   }
   if (c === '"') return parseBasicString(src, pos);
   if (c === "'") return parseLiteralString(src, pos);
@@ -202,7 +240,7 @@ function parseValue(src, pos) {
     }
   }
   if (c === '{') {
-    const obj = {};
+    const obj = Object.create(null);
     pos++;
     for (;;) {
       pos = skipWs(src, pos);
@@ -238,13 +276,13 @@ function setPath(target, parts, value) {
   let cur = target;
   for (let i = 0; i < parts.length - 1; i++) {
     const k = parts[i];
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') throw new Error('非法键名');
-    if (cur[k] === undefined) cur[k] = {};
+    checkSafeKey(k);
+    if (cur[k] === undefined) cur[k] = Object.create(null);
     else if (!cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) throw new Error('键冲突');
     cur = cur[k];
   }
   const last = parts[parts.length - 1];
-  if (last === '__proto__' || last === 'constructor' || last === 'prototype') throw new Error('非法键名');
+  checkSafeKey(last);
   if (Object.hasOwn(cur, last)) throw new Error('重复键');
   cur[last] = value;
 }
@@ -257,11 +295,21 @@ function isUnbalanced(str) {
     if (inMultiBasic) {
       if (esc) { esc = false; continue; }
       if (c === '\\') { esc = true; continue; }
-      if (str.startsWith('"""', i)) { inMultiBasic = false; i += 2; }
+      if (str.startsWith('"""', i)) {
+        let q = 3;
+        while (q < 5 && str[i + q] === '"') q++;
+        inMultiBasic = false;
+        i += q - 1;
+      }
       continue;
     }
     if (inMultiLit) {
-      if (str.startsWith("'''", i)) { inMultiLit = false; i += 2; }
+      if (str.startsWith("'''", i)) {
+        let q = 3;
+        while (q < 5 && str[i + q] === "'") q++;
+        inMultiLit = false;
+        i += q - 1;
+      }
       continue;
     }
     if (inBasic) {
@@ -293,7 +341,7 @@ function isUnbalanced(str) {
 function parseDocument(text) {
   const lines = splitLines(text);
   const sections = [];
-  let current = { path: [], arrayTable: false, startLine: 0, endLine: lines.length, data: {}, meta: null };
+  let current = { path: [], arrayTable: false, startLine: 0, endLine: lines.length, data: Object.create(null), entries: [], meta: null };
   sections.push(current);
 
   for (let idx = 0; idx < lines.length; idx++) {
@@ -316,6 +364,7 @@ function parseDocument(text) {
       let parsed;
       try {
         parsed = parseDottedKey(trimmed, innerStart, [']']);
+        checkSafePath(parsed.parts);
       } catch (e) {
         throw new Error(`第 ${idx + 1} 行：${e.message}`);
       }
@@ -327,7 +376,7 @@ function parseDocument(text) {
         throw new Error(`第 ${idx + 1} 行表头后存在多余内容`);
       }
       current.endLine = idx;
-      current = { path: parsed.parts, arrayTable: isArr, startLine: idx, endLine: lines.length, data: {}, meta: null };
+      current = { path: parsed.parts, arrayTable: isArr, startLine: idx, endLine: lines.length, data: Object.create(null), entries: [], meta: null };
       sections.push(current);
       continue;
     }
@@ -340,6 +389,7 @@ function parseDocument(text) {
     }
     try {
       const keyRes = parseDottedKey(stmt, 0, ['=']);
+      checkSafePath(keyRes.parts);
       if (keyRes.next >= stmt.length || stmt[keyRes.next] !== '=') {
         throw new Error('缺少等号或语法无效');
       }
@@ -349,6 +399,7 @@ function parseDocument(text) {
         throw new Error('值后存在多余内容');
       }
       setPath(current.data, keyRes.parts, valRes.value);
+      current.entries.push({ parts: keyRes.parts, startLine, endLine: idx, value: valRes.value });
     } catch (e) {
       const msg = String(e?.message || '语法无效');
       throw new Error(msg.startsWith('第 ') ? msg : `第 ${startLine + 1} 行：${msg}`);
@@ -377,39 +428,45 @@ function hasUnsupportedForm(sections, name, rootKey = 'mcp_servers') {
 
 function parseMcpServers(text, rootKey = 'mcp_servers') {
   const { lines, sections } = parseDocument(text);
-  const servers = {};
+  const servers = Object.create(null);
   for (const sec of sections) {
     if (!sec.path.length) {
       // 顶层内联表或点键写法 mcp_servers.x = ... / mcp_servers.x.command = ...
       if (sec.data[rootKey] && typeof sec.data[rootKey] === 'object' && !Array.isArray(sec.data[rootKey])) {
         for (const [name, cfg] of Object.entries(sec.data[rootKey])) {
-          if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) servers[name] = { ...(servers[name] || {}), ...cfg };
+          checkSafeKey(name);
+          if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) servers[name] = Object.assign(Object.create(null), servers[name], cfg);
         }
       }
       continue;
     }
+    checkSafePath(sec.path);
     if (sec.path[0] !== rootKey) continue;
     if (sec.path.length === 1) {
       // [mcp_servers] 父表下的 x = { ... } 或 x.command = "..."
       for (const [name, cfg] of Object.entries(sec.data)) {
-        if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) servers[name] = { ...(servers[name] || {}), ...cfg };
+        checkSafeKey(name);
+        if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) servers[name] = Object.assign(Object.create(null), servers[name], cfg);
       }
       continue;
     }
     if (sec.path.length === 2) {
       const name = sec.path[1];
-      servers[name] = { ...(servers[name] || {}), ...sec.data };
+      servers[name] = Object.assign(Object.create(null), servers[name], sec.data);
       if (sec.meta) servers[name].meta = sec.meta;
     } else if (sec.path.length >= 3) {
       const name = sec.path[1];
-      servers[name] = servers[name] || {};
+      servers[name] = servers[name] || Object.create(null);
       let target = servers[name];
       for (let i = 2; i < sec.path.length - 1; i++) {
-        target[sec.path[i]] = target[sec.path[i]] || {};
-        target = target[sec.path[i]];
+        const seg = sec.path[i];
+        checkSafeKey(seg);
+        target[seg] = target[seg] || Object.create(null);
+        target = target[seg];
       }
       const sub = sec.path[sec.path.length - 1];
-      target[sub] = { ...(target[sub] || {}), ...sec.data };
+      checkSafeKey(sub);
+      target[sub] = Object.assign(Object.create(null), target[sub], sec.data);
     }
   }
   return { servers, sections, lines };
@@ -417,7 +474,7 @@ function parseMcpServers(text, rootKey = 'mcp_servers') {
 
 function parseTable(text, tableName) {
   const { sections } = parseDocument(text);
-  const out = {};
+  const out = Object.create(null);
   for (const sec of sections) {
     if (sec.path.length === 1 && sec.path[0] === tableName) {
       Object.assign(out, sec.data);
@@ -427,6 +484,7 @@ function parseTable(text, tableName) {
 }
 
 function formatMcpServerBlock(name, entry, meta, eol = '\n', rootKey = 'mcp_servers') {
+  checkSafeKey(name);
   const headerKey = `${formatKey(rootKey)}.${formatKey(name)}`;
   const out = [`[${headerKey}]`];
   if (meta && typeof meta === 'object' && Object.keys(meta).length) {
@@ -436,6 +494,16 @@ function formatMcpServerBlock(name, entry, meta, eol = '\n', rootKey = 'mcp_serv
   if (Array.isArray(entry.args)) out.push(`args = ${formatValue(entry.args)}`);
   if (entry.url !== undefined) out.push(`url = ${formatString(entry.url)}`);
   if (entry.enabled !== undefined) out.push(`enabled = ${formatValue(Boolean(entry.enabled))}`);
+  const extraTables = [];
+  for (const [k, v] of Object.entries(entry)) {
+    if (KNOWN_SERVER_KEYS.has(k) || v === undefined || v === null) continue;
+    checkSafeKey(k);
+    if (typeof v === 'object' && !Array.isArray(v)) {
+      extraTables.push([k, v]);
+    } else {
+      out.push(`${formatKey(k)} = ${formatValue(v)}`);
+    }
+  }
   if (entry.env && typeof entry.env === 'object' && Object.keys(entry.env).length) {
     out.push('');
     out.push(`[${headerKey}.env]`);
@@ -450,6 +518,16 @@ function formatMcpServerBlock(name, entry, meta, eol = '\n', rootKey = 'mcp_serv
     for (const [k, v] of Object.entries(entry.http_headers)) {
       if (v === undefined || v === null) continue;
       out.push(`${formatKey(k)} = ${formatString(String(v))}`);
+    }
+  }
+  for (const [subKey, subObj] of extraTables) {
+    const entries = Object.entries(subObj).filter(([, v]) => v !== undefined && v !== null);
+    if (!entries.length) continue;
+    out.push('');
+    out.push(`[${headerKey}.${formatKey(subKey)}]`);
+    for (const [k, v] of entries) {
+      checkSafeKey(k);
+      out.push(`${formatKey(k)} = ${formatValue(v)}`);
     }
   }
   return out.join(eol) + eol;
@@ -480,12 +558,24 @@ function sectionOwnedSpan(lines, sec, isLast) {
 function setMcpServer(text, name, entry, meta, rootKey = 'mcp_servers') {
   const src = String(text ?? '');
   const eol = detectEol(src);
-  const { lines, sections } = parseDocument(src);
+  const { servers, lines, sections } = parseMcpServers(src, rootKey);
   if (hasUnsupportedForm(sections, name, rootKey)) {
     throw Object.assign(new Error(UNSUPPORTED_FORM_MSG), { status: 400, unsupportedTomlForm: true });
   }
   const matches = matchingSections(sections, name, rootKey);
-  const block = formatMcpServerBlock(name, entry, meta, eol, rootKey);
+  // 重写已有服务时保留用户自定义字段（如 startup_timeout_ms 等非标准托管字段）
+  let mergedEntry = entry;
+  if (matches.length && servers[name]) {
+    const extras = {};
+    let hasExtras = false;
+    for (const [k, v] of Object.entries(servers[name])) {
+      if (KNOWN_SERVER_KEYS.has(k) || Object.hasOwn(entry, k)) continue;
+      extras[k] = v;
+      hasExtras = true;
+    }
+    if (hasExtras) mergedEntry = { ...extras, ...entry };
+  }
+  const block = formatMcpServerBlock(name, mergedEntry, meta, eol, rootKey);
 
   if (!matches.length) {
     if (!src.trim()) return block;
@@ -563,10 +653,9 @@ function setServerFlag(text, name, key, enabled, rootKey = 'mcp_servers') {
   }
   const sec = sections.find(s => !s.arrayTable && s.path.length === 2 && s.path[0] === rootKey && s.path[1] === name);
   if (!sec) throw Object.assign(new Error('配置里没有这一条'), { status: 404 });
-  const keyRe = new RegExp('^\\s*' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*=');
-  let at = -1;
-  for (let i = sec.startLine + 1; i < sec.endLine; i++) if (keyRe.test(lines[i].text)) { at = i; break; }
-  if (at >= 0 && !/^\s*[\w-]+\s*=\s*(true|false)\s*(#.*)?$/.test(lines[at].text)) {
+  const entry = (sec.entries || []).find(e => e.parts.length === 1 && e.parts[0] === key);
+  const at = entry ? entry.startLine : -1;
+  if (entry && (typeof entry.value !== 'boolean' || entry.startLine !== entry.endLine)) {
     throw Object.assign(new Error(`「${key}」这一行不是简单的 true / false，先手工改`), { status: 400 });
   }
   const out = lines.map(l => l.raw);
@@ -574,7 +663,11 @@ function setServerFlag(text, name, key, enabled, rootKey = 'mcp_servers') {
     if (at < 0) return src;
     out.splice(at, 1);
   } else if (at >= 0) {
-    out[at] = lines[at].text.replace(/=\s*(true|false)/, '= false') + lines[at].eol;
+    const keyRes = parseDottedKey(lines[at].text, 0, ['=']);
+    const eqPos = keyRes.next;
+    const beforeEq = lines[at].text.slice(0, eqPos);
+    const afterEq = lines[at].text.slice(eqPos).replace(/^=\s*(true|false)/, '= false');
+    out[at] = beforeEq + afterEq + lines[at].eol;
   } else {
     const hdr = lines[sec.startLine];
     if (!hdr.eol) out[sec.startLine] = hdr.raw + eol;

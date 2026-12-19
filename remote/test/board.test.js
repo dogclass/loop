@@ -1183,3 +1183,26 @@ test('看板建改机器验收并带进派单，文字验收仍进正文', async
   assert.equal(jobs[0].verify, 'node --test'); assert.deepEqual(jobs[0].lock, ['test.js']);
   assert.match(jobs[0].prompt, /验收项/);
 });
+
+test('L3-07：MCP 建单不能冒充 page 来源，页面通道建单仍为 page', async t => {
+  const { post, cwd } = setup(t);
+  // 正例：MCP 请求带 source: 'page' 写入后 source 仍是服务端通道值 master，不冒充 page
+  const [c1, t1] = await post('tickets', { cwd, title: 'mcp冒充', ifVersion: 0, source: 'page' }, 'mcp');
+  assert.equal(c1, 200);
+  assert.equal(t1.source, 'master');
+  assert.ok(!t1.labels.includes('source:page'));
+
+  // 正例：MCP 带自定义子来源名，source 仍为 master，自定义来源作为子标签记录
+  const [c2, t2] = await post('tickets', { cwd, title: 'mcp子标签', ifVersion: 0, source: 'bot-alpha' }, 'mcp');
+  assert.equal(c2, 200);
+  assert.equal(t2.source, 'master');
+  assert.ok(t2.labels.includes('source:bot-alpha'));
+
+  // 反例：页面通道（console）写入仍是 page；MCP 正常建单照常为 master
+  const [c3, t3] = await post('tickets', { cwd, title: '页面建单', ifVersion: 0 }, 'console');
+  assert.equal(c3, 200);
+  assert.equal(t3.source, 'page');
+  const [c4, t4] = await post('tickets', { cwd, title: 'mcp正常', ifVersion: 0 }, 'mcp');
+  assert.equal(c4, 200);
+  assert.equal(t4.source, 'master');
+});

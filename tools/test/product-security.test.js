@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const setup = require('../../local/setup.js');
+const { partialWrite } = require('../../remote/test/fixtures/partial-write.js');
+const { isolatedModule } = require('../../remote/test/fixtures/isolated-module.js');
 
 function fixture(t, profiles = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-product-test-'));
@@ -67,6 +69,36 @@ test('常规搭建信息只含服务器名字，登录页按需取白名单字�
   assert.deepEqual(servers, [{ id: saved.id, label: saved.label, host: saved.host, user: saved.user, port: saved.port, deployed: true, lastUsed: undefined }]);
 });
 
+test('登录页和向导只能请求本机同源接口，手机页、云端页面和跨域地址都不发包', async () => {
+  for (const page of ['login', 'wizard']) {
+    const script = fs.readFileSync(require.resolve('../../local/public/' + page + '.js'), 'utf8');
+    const calls = [], dataset = {}, location = { hostname: 'vpsc-' + 'a'.repeat(32) + '.localhost' };
+    const ctx = { location, document: { documentElement: { dataset } },
+      fetch: async (url, opts) => { calls.push({ url, opts }); return Response.json({ ok: true }); } };
+    require('node:vm').runInNewContext(script.slice(script.indexOf('async function api('), script.indexOf('\n}', script.indexOf('async function api(')) + 2), ctx);
+    const url = '/api/setup/' + (page === 'login' ? 'login' : 'run');
+    assert.equal((await ctx.api(url, { value: '测试' })).ok, true);
+    assert.equal(calls[0].url, url);
+    assert.equal(calls[0].opts.mode, 'same-origin');
+    assert.equal(calls[0].opts.redirect, 'error');
+    assert.equal(calls[0].opts.method, 'POST');
+    assert.equal(calls[0].opts.body, '{"value":"测试"}');
+    for (const path of ['//cloud.invalid/api/setup/login', 'https://cloud.invalid/', '/api/vps/fs/upload'])
+      await assert.rejects(ctx.api(path, {}), /本机程序/);
+    dataset.phone = '1';
+    await assert.rejects(ctx.api(url, {}), /本机程序/);
+    delete dataset.phone;
+    ctx.LoopPhone = { request() {} };
+    await assert.rejects(ctx.api(url, {}), /本机程序/);
+    delete ctx.LoopPhone;
+    for (const host of ['cloud.invalid', '127.0.0.1.cloud.invalid', '']) {
+      location.hostname = host;
+      await assert.rejects(ctx.api(url, {}), /本机程序/);
+    }
+    assert.equal(calls.length, 1);
+  }
+});
+
 test('登录页从精简状态和按需服务器列表显示当前连接，删除当前书签后仍显示实际连接', async () => {
   const script = fs.readFileSync(require.resolve('../../local/public/login.js'), 'utf8');
   const elements = new Map();
@@ -80,7 +112,7 @@ test('登录页从精简状态和按需服务器列表显示当前连接，删�
     '/api/setup/servers?view=login': { servers: [saved] }, '/api/connection': saved,
   };
   const context = require('node:vm').createContext({
-    document, location: { search: '' }, URLSearchParams,
+    document, location: { search: '', hostname: '127.0.0.1' }, URLSearchParams,
     fetch: async (p) => ({ ok: true, json: async () => { assert.ok(p in routes, p); return routes[p]; } }),
   });
   await require('node:vm').runInContext(script, context);
@@ -91,6 +123,25 @@ test('登录页从精简状态和按需服务器列表显示当前连接，删�
   assert.equal(document.querySelector('#saved-sec').hidden, true);
   assert.equal(document.querySelector('#cur-banner').hidden, false);
   assert.match(document.querySelector('#cur-text').innerHTML, /tester@one\.invalid/);
+});
+
+test('恢复生成的公钥保存失败不登记成功，原公钥不被截断，重试保留单个换行', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-adopt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const key = path.join(dir, 'test-key'), src = path.join(dir, 'source'), saved = [];
+  fs.writeFileSync(src, '仅用于测试的占位内容');
+  fs.writeFileSync(key + '.pub', '旧公钥\n');
+  const pub = 'ssh-ed25519 fixture 测试';
+  const make = isolatedModule(require.resolve('../../local/setup.js'), {
+    child_process: { execFile(bin, args, opts, cb) { cb(null, pub + '\r\n'); } },
+  }, { process: { env: { VPSC_SETUP_SELFTEST: '1' } } });
+  const { adoptKey } = make({ ED: { ROOT: dir, STATE_DIR: dir, KEY_FILE: key }, SSH_BIN: 'ssh',
+    saveConfig: b => saved.push(b), log() {} })._t;
+  await partialWrite(t, key + '.pub', () => assert.rejects(adoptKey(src), /本机公钥保存失败/));
+  assert.deepEqual(saved, []);
+  assert.equal(await adoptKey(src), true);
+  assert.equal(fs.readFileSync(key + '.pub', 'utf8'), pub + '\n');
+  assert.equal(saved[0].keyBackup.restored, true);
 });
 
 for (const windows of [false, true]) {
@@ -121,6 +172,7 @@ for (const windows of [false, true]) {
       getCfg: () => ({}), saveConfig() {}, log() {} });
     const exported = await handle._t.exportKey('test-passphrase');
     const output = path.join(exported, 'id_ed25519');
+    assert.match(fs.readFileSync(path.join(exported, '说明.txt'), 'utf8'), /^VPS 控制台 登录密钥备份\r\n/);
     assert.deepEqual(fs.readFileSync(key), original);
     assert.notDeepEqual(fs.readFileSync(output), original);
     await assert.rejects(exec(keygen, ['-y', '-P', '', '-f', output]));

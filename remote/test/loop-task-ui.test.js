@@ -822,8 +822,8 @@ test('④-6 认路弹窗不预选第一项且展示摘要与猜测原因；④-7
   h.ctx.ask = async (title, opts) => { asks.push({ title, opts }); return null; };
   await h.act['fl-revert']({ dataset: { id: 'j1' } });
   assert.match(asks[0].title, /恢复到这一单之前/);
-  assert.match(asks[0].opts.text, /这台电脑[\s\S]*你后来自己改的内容会保留/);
-  assert.doesNotMatch(asks[0].opts.text, /local-pc|撤销提交|没提交的改动/);
+  assert.match(asks[0].opts.html, /这台电脑[\s\S]*你后来自己改的内容会保留/);
+  assert.doesNotMatch(asks[0].opts.html, /local-pc|撤销提交|没提交的改动/);
 });
 
 test('④-8 详情页底部补充框带标题与开新任务入口，输入无关内容提示开新任务；O5/U10 带可点 @ 和 /', () => {

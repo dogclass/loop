@@ -19,6 +19,7 @@ const { projectRoot, projectInfo, gitBinary, cleanEnv, proxyGuard, proxyEnv } = 
 const flowFile = require('../remote/flow-file.js');
 const hybridMod = require('./node-hybrid.js');
 const rounds = require('../remote/flow-view.js');
+const sensitivePlaces = require('../remote/sensitive-places.js');
 const digest = b => crypto.createHash('sha256').update(b).digest('hex');
 const zeroList = bytes => bytes.toString().split('\0').filter(Boolean);
 const gitFlags = [ '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false'];
@@ -366,7 +367,7 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
   let jobDir, login, box, work, meta, base, policy, profileHome, ignored = [], patterns = [], deps = [], roDeps = [];
   let hybrid = null, out = '', guard = null; // 混合存底（视频文件夹）：原片不复制、跑时只读，输出写到 输出/<单号>/
   const oldFilters = [], diagnostics = privateDiagnostics();
-  let blocked = null, kept = '', noKeep = false;
+  let blocked = null, kept = '', noKeep = false, placeRoot = '';
   const proxyCheck = bwrapMode ? undefined : proxyGuard(proxyEnv(config.executors?.[spec.executor]?.proxy, proxySource));
   const outputSensitive = value => proxyCheck?.(value) || spec.budget && (diagnostics.sensitive(value) || privateText(value.toString()) ||
     Buffer.isBuffer(value) && privateText(value.toString('utf16le'))) || gateway?.sensitive(value) || login?.sensitive(value) || oldFilters.some(check => check(value));
@@ -457,6 +458,7 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
     const { root, head } = await projectInfo(project.path, dir, {
       profiles: Boolean(spec.accountSlot) || process.env.VPSC_EDITION === 'loop', signal,
     });
+    placeRoot = root;
     signal?.throwIfAborted();
     const shot = spec.relayFor || spec.shotOf;
     if (hybrid || shot) out = await hybridMod.ensureOut(root, spec.id);
@@ -835,6 +837,9 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
       if (checks) result.redChecks = await checks(tree, final.files, state.answer);
       if (final.files.length) Object.assign(result, { files: final.files, patch: final.bytes.toString('base64'),
         sha256: final.sha256, patchSize: final.bytes.length });
+      // 改到这台电脑的控制台配置目录、~/.ssh、浏览器配置目录（按真实路径，含软链 / 目录联接）：报给控制面进风险表（审计 A1-17(2a)）
+      const placeHits = final.files.length && placeRoot ? sensitivePlaces.hits(placeRoot, final.files, sensitivePlaces.localPlaces({ confDirs: [dir, process.env.VPSC_CONF_DIR], home: owner })) : [];
+      if (placeHits.length) result.places = placeHits.slice(0, 200);
       blocked = patchHits(final.bytes);
       if (!blocked.length) {
         blocked = null;

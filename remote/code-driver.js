@@ -18,6 +18,7 @@ const { StringDecoder } = require('node:string_decoder');
 
 const platform = require('./platform/index.js');
 const { capsOf, dropClaudeSession, dropGatewayEnv } = require('./executor-caps.js');
+const { isPrivatePath } = require('./actions.js');
 const { accountHome } = require('./node-proto.js');
 const { agyEnv, executable: accountCliExecutable } = require('./platform/account-cli.js');
 const { open: openAcp, connect: connectAcp } = require('./acp-client.js');
@@ -230,6 +231,24 @@ function loadTurnImages(images) {
 }
 
 const FILE_FIELDS = ['file_path', 'notebook_path', 'notebookPath', 'path', 'Path', 'TargetFile', 'filePath', 'AbsolutePath', 'target_file', 'file'];
+const MOVE_FIELDS = ['move_path', 'movePath'];
+const CWD_FIELDS = ['Cwd', 'cwd', 'WorkingDirectory', 'workingDirectory', 'working_directory'];
+const CMD_FIELDS = ['CommandLine', 'commandLine', 'command_line', 'command'];
+function extractFilePaths(input) {
+  if (!input || typeof input !== 'object') return [];
+  const out = [];
+  const addField = (val) => {
+    if (val === undefined || val === null || val === '') return;
+    if (typeof val === 'string') out.push(val.trim());
+    else out.push('');
+  };
+  for (const k of FILE_FIELDS) addField(input[k]);
+  for (const k of MOVE_FIELDS) addField(input[k]);
+  if (input.kind && typeof input.kind === 'object') {
+    for (const k of MOVE_FIELDS) addField(input.kind[k]);
+  }
+  return out;
+}
 function extractFilePath(input) {
   if (!input || typeof input !== 'object') return '';
   for (const k of FILE_FIELDS) {
@@ -244,10 +263,25 @@ function approvalMismatch(input, cwd, file, command) {
   return Boolean(input.unverified || input.grantRoot || input.grant_root || input.additionalPermissions ||
     input.additional_permissions || input.movePath || input.move_path || input.kind?.movePath ||
     input.kind?.move_path || input.type === 'move' || input.type === 'rename') ||
-    ['Cwd', 'cwd', 'WorkingDirectory', 'workingDirectory', 'working_directory'].some(k => input[k] && input[k] !== cwd) ||
-    ['CommandLine', 'commandLine', 'command_line', 'command'].some(k => input[k] && input[k] !== command) ||
+    CWD_FIELDS.some(k => input[k] && input[k] !== cwd) ||
+    CMD_FIELDS.some(k => input[k] && input[k] !== command) ||
     FILE_FIELDS.some(k => input[k] && (!file || typeof input[k] !== 'string' || input[k] !== input[k].trim() ||
       input[k].split(/[\\/]/).includes('..') || path.resolve(cwd, input[k]) !== path.resolve(cwd, file)));
+}
+
+// 自动改文件档的附加参数校验：放行仓库内正常编辑与重命名，拦截越界目录、附加权限、命令行或路径穿越。
+function autoEditMismatch(input, cwd) {
+  if (!input || typeof input !== 'object') return false;
+  if (input.unverified || input.grantRoot || input.grant_root || input.additionalPermissions || input.additional_permissions) return true;
+  const flags = approvalFlags(input);
+  if (flags.truncated || flags.background || flags.disableSandbox) return true;
+  if (CWD_FIELDS.some(k => input[k] && input[k] !== cwd)) return true;
+  if (CMD_FIELDS.some(k => Boolean(input[k]))) return true;
+  const badPath = (v) => v !== undefined && v !== null && v !== '' &&
+    (typeof v !== 'string' || v !== v.trim() || v.split(/[\\/]/).includes('..'));
+  if (FILE_FIELDS.some(k => badPath(input[k])) || MOVE_FIELDS.some(k => badPath(input[k]))) return true;
+  if (input.kind && typeof input.kind === 'object' && MOVE_FIELDS.some(k => badPath(input.kind[k]))) return true;
+  return false;
 }
 
 // 执行者可能会展开主目录或环境变量，不能按项目里同名的普通子目录授权。
@@ -263,6 +297,8 @@ function isPathInsideCwd(file, cwd, execCwd = cwd) {
     if (!platform.inside(abs, cwd) || abs === cwd) return false;
     const rel = path.relative(platform.canonical(cwd), platform.canonical(abs)).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || rel.split('/').some((seg) => /^\.git$/i.test(seg))) return false;
+    const origRel = path.relative(cwd, abs).split(path.sep).join('/');
+    if (isPrivatePath(rel) || (origRel && isPrivatePath(origRel))) return false;
     return true;
   } catch {
     return false;
@@ -282,17 +318,30 @@ function relToCwd(filePath, cwd) {
 
 function extractCodexApprovalFiles(params) {
   if (!params || typeof params !== 'object') return [];
-  if (Array.isArray(params.changes)) {
-    return params.changes.map((c) => (typeof c?.path === 'string' ? c.path.trim() : typeof c?.file === 'string' ? c.file.trim() : ''));
-  }
-  if (params.changes && typeof params.changes === 'object') {
-    return Object.keys(params.changes);
-  }
-  if (params.fileChanges && typeof params.fileChanges === 'object') {
-    return Object.keys(params.fileChanges);
-  }
-  const single = extractFilePath(params);
-  return single ? [single] : [];
+  const out = [];
+  const collectChanges = (changes) => {
+    if (!changes) return;
+    if (Array.isArray(changes)) {
+      for (const c of changes) {
+        const ps = extractFilePaths(c);
+        if (ps.length) out.push(...ps);
+        else out.push('');
+      }
+      return;
+    }
+    if (typeof changes === 'object') {
+      for (const [k, v] of Object.entries(changes)) {
+        out.push(typeof k === 'string' ? k.trim() : '');
+        out.push(...extractFilePaths(v));
+      }
+      return;
+    }
+    out.push('');
+  };
+  collectChanges(params.changes);
+  collectChanges(params.fileChanges);
+  out.push(...extractFilePaths(params));
+  return out;
 }
 
 function parseTokenCount(numStr, unitStr) {
@@ -497,6 +546,7 @@ function createCodeDriver({
   acpTimeout,
   acpMaxTimeout,
   baseEnv = null,
+  permSocket = '', // Linux 执行节点每轮独享的 Unix 套接字，不开放宿主回环网络
   now = Date.now,
   probeCacheFile = '', // 慢探测结果落盘位置；不给就只在内存里缓存（与以前一样）
 } = {}) {
@@ -511,7 +561,7 @@ function createCodeDriver({
   const defaultToolsInflight = new Map();
   const ctxProcs = new Map();
   const activeProbeProcs = new Set();
-  const permHandlers = new Map(); // sessionId -> async ({ sessionId, toolName, input }) => decision
+  const permHandlers = new Map(); // token -> { sessionId, fn }
   let closed = false;
 
   // 慢探测（Claude 默认工具、反重力 ACP 模式，各要 5 秒上下）结果落盘：重启后先用盘上的，后台再探一次刷新。
@@ -587,10 +637,22 @@ function createCodeDriver({
   }
 
   // ---------------------------------------------------------------- 回环权限桥 HTTP 服务（供 Claude --permission-prompt-tool）
-  const permSecret = crypto.randomBytes(24).toString('hex');
   let permServer = null;
   let permUrl = '';
   let permStarting = null;
+
+  function findPermEntry(tok) {
+    if (!/^[0-9a-f]{48}$/.test(tok)) return null;
+    const tokBuf = Buffer.from(tok);
+    let matched = null;
+    for (const [k, entry] of permHandlers.entries()) {
+      const keyBuf = Buffer.from(k);
+      if (keyBuf.length === tokBuf.length && crypto.timingSafeEqual(tokBuf, keyBuf)) {
+        matched = { token: k, ...entry };
+      }
+    }
+    return matched;
+  }
 
   async function ensurePermServer() {
     if (permUrl) return permUrl;
@@ -602,7 +664,8 @@ function createCodeDriver({
           return res.end(JSON.stringify({ error: 'not found' }));
         }
         const tok = String(req.headers['x-code-perm-token'] || '');
-        if (!/^[0-9a-f]{48}$/.test(tok) || !crypto.timingSafeEqual(Buffer.from(tok), Buffer.from(permSecret))) {
+        const matched = findPermEntry(tok);
+        if (!matched) {
           res.writeHead(403, { 'content-type': 'application/json' });
           return res.end(JSON.stringify({ error: 'forbidden' }));
         }
@@ -626,10 +689,26 @@ function createCodeDriver({
             return res.end(JSON.stringify({ behavior: 'deny', message: '请求格式错误' }));
           }
           try {
-            const handler = permHandlers.get(String(payload?.sessionId || ''));
-            const decision = handler
-              ? await handler(payload)
-              : { behavior: 'deny', message: '本轮已停止' };
+            const current = permHandlers.get(matched.token);
+            if (!current) {
+              if (!res.destroyed) {
+                res.writeHead(403, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ behavior: 'deny', error: 'forbidden', message: '本轮已停止' }));
+              }
+              return;
+            }
+            if (payload && payload.sessionId !== undefined && payload.sessionId !== null &&
+                String(payload.sessionId) !== '' && String(payload.sessionId) !== current.sessionId) {
+              if (!res.destroyed) {
+                res.writeHead(403, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ behavior: 'deny', error: 'forbidden', message: '会话不匹配' }));
+              }
+              return;
+            }
+            const safePayload = payload && typeof payload === 'object' && !Array.isArray(payload)
+              ? { ...payload, sessionId: current.sessionId }
+              : { sessionId: current.sessionId };
+            const decision = await current.fn(safePayload);
             if (!res.destroyed) {
               res.writeHead(200, { 'content-type': 'application/json' });
               res.end(JSON.stringify(decision));
@@ -646,23 +725,35 @@ function createCodeDriver({
       srv.requestTimeout = 30000;
       srv.headersTimeout = 15000;
       srv.once('error', reject);
-      srv.listen(0, '127.0.0.1', () => {
+      const ready = () => {
         srv.unref();
         permServer = srv;
-        permUrl = `http://127.0.0.1:${srv.address().port}/code-perm`;
+        permUrl = permSocket ? 'http://unix/code-perm' : `http://127.0.0.1:${srv.address().port}/code-perm`;
         resolve(permUrl);
-      });
+      };
+      if (permSocket) srv.listen(permSocket, ready);
+      else srv.listen(0, '127.0.0.1', ready);
     });
     try { return await permStarting; }
     finally { permStarting = null; }
   }
 
   function registerPermHandler(sessionId, fn) {
-    permHandlers.set(sessionId, fn);
+    const token = crypto.randomBytes(24).toString('hex');
+    permHandlers.set(token, { sessionId: String(sessionId), fn });
+    return token;
   }
 
-  function unregisterPermHandler(sessionId, fn) {
-    if (!fn || permHandlers.get(sessionId) === fn) permHandlers.delete(sessionId);
+  function unregisterPermHandler(key, fn) {
+    const k = String(key || '');
+    const direct = permHandlers.get(k);
+    if (direct) {
+      if (!fn || direct.fn === fn) permHandlers.delete(k);
+      return;
+    }
+    for (const [tok, entry] of [...permHandlers.entries()]) {
+      if (entry.sessionId === k && (!fn || entry.fn === fn)) permHandlers.delete(tok);
+    }
   }
 
   // ---------------------------------------------------------------- 执行者二进制与四档权限探测
@@ -954,7 +1045,7 @@ function createCodeDriver({
       if (!driver || driver.protocol !== 'claude-stream' || !bin) return resolve(null);
       let p;
       try {
-        const [exe, argv] = directCommand(bin, ['-p', 'hi', '--output-format', 'stream-json', '--verbose', '--no-session-persistence']);
+        const [exe, argv] = directCommand(bin, ['-p', 'hi', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', 'user']);
         p = spawn(exe, argv, { cwd: dirExists(cwd) ? cwd : (dirExists(HOME) ? HOME : os.tmpdir()), env: buildExecutorEnv(executor, 'default'), shell: false, stdio: ['pipe', 'pipe', 'pipe'], detached: platform.processGroup, windowsHide: true });
       } catch { return resolve(null); }
       activeProbeProcs.add(p);
@@ -1229,15 +1320,6 @@ function createCodeDriver({
     }
     if (run.stopped) return { ok: false, failed: false, cost: 0, tok: null, errText: '' };
 
-    const permBridgeConfig = {
-      mcpServers: {
-        vpsc_perm: {
-          command: process.execPath,
-          args: [path.join(__dirname, 'code-perm-mcp.js')],
-        },
-      },
-    };
-
     let execCwd = cwd;
     const permHandler = async ({ toolName, input }) => {
       if (run.stopped) return { behavior: 'deny', message: '本轮已停止' };
@@ -1252,9 +1334,12 @@ function createCodeDriver({
         if (outcome.cancelled) return { behavior: 'deny', message: '用户取消了回答' };
         return { behavior: 'allow', updatedInput: { ...input, answers: outcome.answers || {} } };
       }
-      const file = extractFilePath(input);
+      const files = extractFilePaths(input);
+      const file = files[0] || '';
       if (permMode === 'auto-edit' && EDIT_CLAUDE_TOOLS.has(toolName)) {
-        if (file && isPathInsideCwd(file, cwd, execCwd)) return { behavior: 'allow', updatedInput: input || {} };
+        if (files.length > 0 && !autoEditMismatch(input, execCwd) && files.every((f) => isPathInsideCwd(f, cwd, execCwd))) {
+          return { behavior: 'allow', updatedInput: input || {} };
+        }
       }
       const allowKey = 'tool:' + toolName;
       if (hasAllowKey?.(allowKey)) {
@@ -1282,21 +1367,40 @@ function createCodeDriver({
       }
       return { behavior: 'deny', message: outcome.reason || '用户拒绝了此操作' };
     };
-    registerPermHandler(sessionId, permHandler);
+    const permToken = registerPermHandler(sessionId, permHandler);
+    let permCfgDir = '';
+    let mcpConfigArg = '';
+
+    const permBridgeConfig = {
+      mcpServers: {
+        vpsc_perm: {
+          command: process.execPath,
+          args: permSocket ? ['/run/vpsc-code-perm.js', '--box'] : [path.join(__dirname, 'code-perm-mcp.js')],
+          ...(!permSocket && {
+            env: {
+              VPSC_CODE_PERM_URL: cbUrl,
+              VPSC_CODE_PERM_TOKEN: permToken,
+              VPSC_CODE_SESSION_ID: sessionId,
+              VPSC_CODE_TURN_N: String(turnN),
+            },
+          }),
+        },
+      },
+    };
 
     const runOnce = (resumeSid, allowFallback) => new Promise((resolve) => {
-      const env = buildExecutorEnv(executor, slot, {
+      const env = buildExecutorEnv(executor, slot, permSocket ? {
         VPSC_CODE_PERM_URL: cbUrl,
-        VPSC_CODE_PERM_TOKEN: permSecret,
+        VPSC_CODE_PERM_TOKEN: permToken,
         VPSC_CODE_SESSION_ID: sessionId,
         VPSC_CODE_TURN_N: String(turnN),
-      });
+      } : {});
       const cliArgs = [
         '-p',
         '--output-format', 'stream-json',
         '--verbose',
         '--permission-mode', permCap.native,
-        '--mcp-config', JSON.stringify(permBridgeConfig),
+        '--mcp-config', mcpConfigArg,
         '--permission-prompt-tool', 'mcp__vpsc_perm__approve',
       ];
       if (turnImages.length) cliArgs.push('--input-format', 'stream-json');
@@ -1563,6 +1667,20 @@ function createCodeDriver({
     });
 
     try {
+      if (permSocket) mcpConfigArg = JSON.stringify(permBridgeConfig);
+      else {
+        // 本轮令牌只交给 vpsc_perm：配置写进本轮私有临时文件，命令行只带路径，令牌不进执行器环境变量也不进命令行。
+        try {
+          permCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-perm-'));
+          const cfgFile = path.join(permCfgDir, 'mcp.json');
+          fs.writeFileSync(cfgFile, JSON.stringify(permBridgeConfig), { flag: 'wx', mode: 0o600 }); // guard:ok 本轮私有临时目录里的一次性 MCP 配置，轮末删除
+          mcpConfigArg = cfgFile;
+        } catch {
+          const msg = '无法准备本轮批准桥（临时目录不可写）';
+          onSys?.(msg, { err: true });
+          return { ok: false, failed: true, cost: 0, tok: null, errText: msg };
+        }
+      }
       const canFallback = Boolean(allowFreshOnMissing && ctx.sid);
       const res = await runOnce(ctx.sid || '', canFallback);
       if (res.sessionMissing && !run.stopped) {
@@ -1572,7 +1690,8 @@ function createCodeDriver({
       }
       return res;
     } finally {
-      unregisterPermHandler(sessionId, permHandler);
+      unregisterPermHandler(permToken, permHandler);
+      if (permCfgDir) try { fs.rmSync(permCfgDir, { recursive: true, force: true }); } catch { /* 临时目录清理失败不影响本轮结果 */ }
     }
   }
 
@@ -1923,8 +2042,9 @@ function createCodeDriver({
           }
         },
         async onPermission(call, options) {
-          const allowOpt = options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') || options[0];
           const once = options.find(o => o.kind === 'allow_once');
+          // ACP 的长期允许会超出本次请求乃至当前会话。找不到唯一的单次选项就取消授权。
+          const onceId = once?.optionId && options.filter(o => o.optionId === once.optionId).length === 1 ? once.optionId : null;
           const denyOpt = options.find((o) => o.kind === 'reject_once') || options.find((o) => o.kind?.startsWith('reject_'));
           const kind = String(call?.kind || 'other');
           if (permMode === 'plan' && ['edit', 'execute', 'delete', 'move'].includes(kind)) {
@@ -1933,17 +2053,22 @@ function createCodeDriver({
           const locPaths = Array.isArray(call?.locations) && call.locations.length
             ? call.locations.map((loc) => (typeof loc?.path === 'string' ? loc.path.trim() : ''))
             : [];
-          const fallbackFile = extractFilePath(call?.args || call?.rawInput);
-          const editPaths = locPaths.length ? locPaths : (fallbackFile ? [fallbackFile] : []);
+          const rawPaths = [...extractFilePaths(call), ...extractFilePaths(call?.args), ...extractFilePaths(call?.rawInput)];
+          const allEditPaths = [...locPaths, ...rawPaths];
+          const editPaths = locPaths.length ? locPaths : rawPaths;
           const file = editPaths[0] || '';
+          const execCwd = call?.rawInput?.Cwd || call?.rawInput?.cwd || call?.args?.Cwd || call?.args?.cwd || cwd;
           if (permMode === 'auto-edit' && kind === 'edit') {
-            if (editPaths.length > 0 && editPaths.every((p) => isPathInsideCwd(p, cwd, call?.rawInput?.Cwd))) {
-              return allowOpt?.optionId ?? null;
+            if (!(call?.locations != null && !Array.isArray(call.locations)) &&
+                allEditPaths.length > 0 &&
+                ![call, call?.args, call?.rawInput].some((x) => autoEditMismatch(x, cwd)) &&
+                allEditPaths.every((p) => isPathInsideCwd(p, cwd, execCwd))) {
+              return onceId;
             }
           }
           const allowKey = 'acp:' + (call?.name || kind);
           if (hasAllowKey?.(allowKey)) {
-            return allowOpt?.optionId ?? null;
+            return onceId;
           }
           flushText(); // 权限卡之前说的话不是拒绝后的回复
           const outcome = await requestApproval({
@@ -1951,10 +2076,9 @@ function createCodeDriver({
             kind,
             rawFile: file,
             ...approvalFlags(call), ...approvalFlags(call?.args), ...approvalFlags(call?.rawInput),
-            // 有的执行者把长期授权排在前面。手机只认明确、唯一的单次选项，原会话授权范围不变。
-            phoneOnceOnly: allowOpt?.kind !== 'allow_once',
-            unverified: !call?.name || editPaths.length > 1 || !once?.optionId ||
-              options.filter(o => o.optionId === once.optionId).length !== 1 ||
+            // 保留原手机会话授权范围。长期选项排在前面时依然只许手机点一次。
+            phoneOnceOnly: options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')?.kind !== 'allow_once',
+            unverified: !call?.name || editPaths.length > 1 || !onceId ||
               call?.locations != null && !Array.isArray(call.locations) ||
               call?.locations?.[0]?.path !== locPaths[0] ||
               [call, call?.args, call?.rawInput].some(input => approvalMismatch(input, cwd, file, call?.rawInput?.CommandLine)),
@@ -1963,11 +2087,10 @@ function createCodeDriver({
             command: call?.rawInput?.CommandLine || '',
             file: file ? relToCwd(file, cwd) : '',
           });
-          if (outcome.decision === 'allow_session') {
-            await onAllowSession?.(allowKey);
-            return allowOpt?.optionId ?? null;
+          if (outcome.decision === 'allow_session' || outcome.decision === 'allow') {
+            if (outcome.decision === 'allow_session' && onceId) await onAllowSession?.(allowKey);
+            return onceId;
           }
-          if (outcome.decision === 'allow') return (outcome.fromPhone ? once : allowOpt)?.optionId ?? null;
           return denyOpt?.optionId ?? null;
         },
       });
@@ -2179,8 +2302,18 @@ function createCodeDriver({
           const files = extractCodexApprovalFiles(params);
           const file = files[0] || '';
           const hasGrantRoot = Boolean(params?.grantRoot || params?.grant_root);
+          const changes = params.changes || params.fileChanges;
+          const changeEntries = [];
+          for (const bucket of [params?.changes, params?.fileChanges]) {
+            if (Array.isArray(bucket)) changeEntries.push(...bucket);
+            else if (bucket && typeof bucket === 'object') changeEntries.push(...Object.values(bucket));
+          }
           if (permMode === 'auto-edit' && isFile && !hasGrantRoot) {
-            if (files.length > 0 && files.every((f) => isPathInsideCwd(f, cwd, params?.cwd))) {
+            if (files.length > 0 &&
+                !(params?.changes && typeof params.changes !== 'object') &&
+                !(params?.fileChanges && typeof params.fileChanges !== 'object') &&
+                ![params, ...changeEntries].some((input) => autoEditMismatch(input, cwd)) &&
+                files.every((f) => isPathInsideCwd(f, cwd, params?.cwd || cwd))) {
               return { decision: 'accept' };
             }
           }
@@ -2188,7 +2321,6 @@ function createCodeDriver({
           if (!hasGrantRoot && hasAllowKey?.(allowKey)) {
             return { decision: 'accept' };
           }
-          const changes = params.changes || params.fileChanges;
           // 变更可以是数组，也可以用文件名作键。两种表示都要核对键里的目标和附加要求。
           const change = changes && typeof changes === 'object' && Object.values(changes)[0];
           flushBuf(); // 有的请求没有先发 item/started，出卡前的文字也要先记下来
@@ -2420,6 +2552,9 @@ module.exports = {
   IMAGE_EXT_RE,
   classifyTool,
   extractFilePath,
+  extractFilePaths,
+  approvalMismatch,
+  autoEditMismatch,
   hasPathExpansion,
   isPathInsideCwd,
   relToCwd,

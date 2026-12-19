@@ -7,6 +7,7 @@
 // 必须在 Syncthing 启动之前改 config.xml——它一启动就按配置开端口。
 // ============================================================================
 
+const path = require('path');
 const VERSION = 'v2.1.7';
 // 官方 sha256sum.txt.asc 里的值（install.sh 下载时核对）；EXE 是 Windows 压缩包里 syncthing.exe 本身（本机取到后核对）
 const SHA = {
@@ -72,4 +73,41 @@ function checkLocked(xml, { gui, listen }) {
   return bad;
 }
 
-module.exports = { VERSION, SHA, lockConfig, checkLocked };
+const VER_DAYS = 30; // 回收站保留天数（两边一样）
+const VPS_MIN_FREE_GB = 5;
+const deviceId = /^[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}$/;
+
+function remoteAbs(p, home) {
+  let s = String(p || '').trim().replace(/\\/g, '/');
+  if (s === '~' || s.startsWith('~/')) s = home + s.slice(1);
+  s = path.posix.normalize(s).replace(/\/+$/, '');
+  if (/[\0\r\n]/.test(s) || !s.startsWith(home + '/')) throw new Error('VPS 路径要在主目录（~）下面');
+  const top = s.slice(home.length + 1).split('/')[0];
+  if (top.startsWith('.') || ['vps-console', 'snap'].includes(top)) throw new Error('VPS 的 ~/' + top + ' 是程序自己用的，不能同步');
+  return s;
+}
+
+function folderBody(id, label, p, type, x, side) {
+  return {
+    id, label, path: p, type, paused: true,
+    devices: [{ deviceID: x.local }, { deviceID: x.remote }],
+    rescanIntervalS: 3600, fsWatcherEnabled: true, fsWatcherDelayS: 2,
+    order: 'smallestFirst', // 脚本、字幕这些小文件先到，不用排在几百 MB 的录屏后面
+
+    ignorePerms: side === 'local', autoNormalize: true,
+    minDiskFree: side === 'remote' ? { value: VPS_MIN_FREE_GB, unit: 'GB' } : { value: 1, unit: '%' },
+    versioning: { type: 'trashcan', params: { cleanoutDays: String(VER_DAYS) }, cleanupIntervalS: 3600 },
+  };
+}
+
+// 文件夹 ID 会插入 REST 路径和查询参数，两端都只接受单一 ID。
+function checkFolderId(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(id) ||
+      id.includes('..') || Object.hasOwn(Object.prototype, id)) throw Error('同步文件夹 ID 无效');
+}
+function checkIgnores(rules) {
+  if (!Array.isArray(rules) || rules.some(r => typeof r !== 'string' || /[\r\n\0]|^\s*#include/i.test(r)))
+    throw Error('忽略规则不能换行或引用其他文件');
+}
+
+module.exports = { VERSION, SHA, lockConfig, checkLocked, folderBody, remoteAbs, checkFolderId, checkIgnores, deviceId };

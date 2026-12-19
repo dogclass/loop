@@ -24,7 +24,8 @@ function probeArgs(modelId, standalone = false) {
 }
 
 function cleanWhy(raw) {
-  const s = sanitizeError(raw) || String(raw || '').replace(/\s+/g, ' ').trim();
+  // 打码后为空就落到「没回对」，不回退原文
+  const s = sanitizeError(raw);
   const safe = privateOutput(s) ? '' : s;
   return (safe || '没回对').slice(0, 160);
 }

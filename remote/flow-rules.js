@@ -234,11 +234,15 @@ module.exports = function rules({ DIR, getCfg, lessons, create, jobs = () => [],
         before: before.filter(t => t >= r.effectiveAt - Math.min(age, 90 * DAY)).length } };
     }) };
   }
+  // 这条教训是不是已同意规矩的常驻条目（同一 id）。主控删掉它会让 sync 把规矩改成停用，等于绕过窗口签名停用规矩。
+  function guards(id) {
+    return db.rules.some(r => r.id === id && (r.status === 'active' || r.status === 'landing') && pinned(r.form));
+  }
   function needs() {
     const pending = db.drafts.filter(d => d.status === 'pending');
     const label = pending.some(d => d.form === 'practice') ? '规则草稿' : '打回规则草稿';
     return pending.length ? [{ kind: 'rules', id: 'rules', title: '有 ' + pending.length + ' 条' + label + '等你过目', at: pending.at(-1).t }] : [];
   }
-  return { praise, note, candidates, draft, importDrafts, withdraw, decline, approve, retire, list, needs, sync };
+  return { praise, note, candidates, draft, importDrafts, withdraw, decline, approve, retire, list, needs, sync, guards };
 };
 module.exports.definition = definition;

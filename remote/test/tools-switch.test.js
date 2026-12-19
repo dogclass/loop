@@ -174,3 +174,46 @@ test('节点协议：tools-scan 认 off 列表和 plugin 类型，非法字段�
   assert.equal(wire.items[0].kind, 'plugin');
   assert.equal(sw.list(fs.mkdtempSync(path.join(process.env.VPSC_TEST_TMP || os.tmpdir(), 'sw-'))).length, 0);
 });
+
+test('L3-10：enable 前复查 A-MAL 封禁；setServerEnabled 写入前核对 contentHash 防并发覆盖', (t) => {
+  const home = temp(t);
+  install(home, ['claude', 'codex']);
+
+  // 先停用 Claude 的 MCP（进 switched-off.json）和 Codex 的 MCP（enabled = false）
+  assert.equal(flip(home, 'disable', key, ['claude', 'codex']).ok, true);
+
+  // 正例 1：该工具随后命中目录 A-MAL 恶意公告或封禁名单 -> enable（unstash 与 nativeOff）均被拒
+  const malCatalog = [{ ...sample, status: 'delisted', reason: '恶意投毒', malicious: [{ advisory: 'MAL-2026-999', pin: sample.pin }] }];
+  const blockedClaude = sw.toggle(home, { action: 'enable', key, to: ['claude'] }, { catalogItems: malCatalog });
+  assert.equal(blockedClaude.ok, false);
+  assert.equal(blockedClaude.errors[0].code, 409);
+  assert.match(blockedClaude.errors[0].error, /恶意/);
+
+  const blockedCodex = sw.toggle(home, { action: 'enable', key, to: ['codex'] }, { catalogItems: malCatalog });
+  assert.equal(blockedCodex.ok, false);
+  assert.equal(blockedCodex.errors[0].code, 409);
+
+  // 正例 2：配置文件在读取后被他人改动，setServerEnabled 拒绝覆盖并提示刷新
+  const codexFile = path.join(home, '.codex', 'config.toml');
+  const staleHash = tools.fileContentHash(codexFile);
+  fs.appendFileSync(codexFile, '\n# 外部并发修改\n');
+  const modifiedBefore = fs.readFileSync(codexFile, 'utf8');
+  assert.throws(
+    () => tools.setServerEnabled(home, 'codex', 'default', sample.name, true, process.platform, { contentHash: staleHash }),
+    e => e.status === 409 && /已被修改/.test(e.message),
+  );
+  assert.equal(fs.readFileSync(codexFile, 'utf8'), modifiedBefore, 'contentHash 不符时不得覆盖文件');
+
+  // 同样通过 toggle 的 beforeWrite 注入并发改动也应拦截
+  const concRes = sw.toggle(home, { action: 'enable', key, to: ['codex'] }, {
+    beforeWrite: () => fs.appendFileSync(codexFile, '# 竞态写入\n'),
+  });
+  assert.equal(concRes.ok, false);
+  assert.equal(concRes.errors[0].code, 409);
+
+  // 反例：未命中封禁且文件未并发修改时，正常启用成功
+  const okRes = sw.toggle(home, { action: 'enable', key, to: ['claude', 'codex'] });
+  assert.equal(okRes.ok, true, JSON.stringify(okRes));
+  assert.equal(cell(home, key, 'claude').status, 'have');
+  assert.equal(cell(home, key, 'codex').status, 'have');
+});

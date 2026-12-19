@@ -306,7 +306,7 @@ test('修复验证（4b）：卡片「盯守中 · 第几天 / 共几天」小�
     return route === '/board/tickets' ? { list: [ticket] } : ticket;
   });
   await w.ctx.boardPage();
-  assert.match(w.$('#bd-done-lane').innerHTML, /×2 次 <span class="badge wait">盯守中 · 第 2 天 \/ 共 7 天<\/span>/);
+  assert.match(w.$('#bd-done-lane').innerHTML, /×2 次 · 影响人数 — <span class="badge wait">盯守中 · 第 2 天 \/ 共 7 天<\/span>/);
   await w.act('open', { id: ticket.id });
   assert.match(w.$('#bd-dialog').innerHTML, /修复验证 <span class="badge wait">盯守中[\s\S]*1\.1 已上线，[\s\S]*前再出现就重开这张单；没升级的老版本报的不算（已报 2 次）/);
   assert.doesNotMatch(w.$('#bd-dialog').innerHTML, /bd-signal-live/, '盯守中不给「已发版」');
@@ -455,4 +455,140 @@ test('回环切到任务 / Code 页（S.page 还是 flow、#bd-page 还挂着 on
   assert.equal(calls, 1);
   flowOn = true; tick(); await Promise.resolve();
   assert.equal(calls, 2);
+});
+
+// ---- 第 7 批：回复反馈人（A）、影响多少人（D）
+function replyTicket(signal, status = 'done') {
+  return { ...fixture(7, status), labels: ['信号'], signal: { source: 'shop', severity: 'warn', lastAt: 123456, count: 5,
+    summary: '下单失败', metrics: {}, refs: 3, people: 2, replied: 0, replyHook: true, feed: 'https://cloud.example/v1/feed', ...signal } };
+}
+const draft = (extra = {}) => ({ draft: '下单问题已经修好了<img src=x onerror=alert(1)>', draftBy: 'model', mode: 'fixed',
+  sentAt: null, delivered: 0, failed: 0, pending: 0, error: '', ...extra });
+
+test('回复卡片（第 7 批 A）：电脑窗口可改正文后「发送给 N 人」，没验证修好要标出来；确认框不带草稿；外来文字转义', async () => {
+  let ticket = replyTicket({ canReply: true, replyCount: 3, replyVerified: false, reply: draft() });
+  const posts = [], asked = [];
+  const w = windowPage(async (route, opts) => {
+    if (opts) {
+      posts.push({ route, ...opts.body });
+      ticket = replyTicket({ canReply: false, replyCount: 0, replyVerified: false, replied: 3,
+        reply: draft({ sentAt: Date.UTC(2026, 11, 18, 2), delivered: 2, failed: 1, error: '<b>来源超时</b>' }) });
+      ticket.version = 2;
+    }
+    return route === '/board/tickets' ? { list: [ticket] } : ticket;
+  });
+  let answer = {};
+  w.ctx.ask = async (title, o) => { asked.push([title, o.text]); return answer; };
+  const copied = [];
+  w.ctx.copyText = async text => { copied.push(text); return true; };
+  await w.ctx.boardPage();
+  assert.match(w.$('#bd-done-lane').innerHTML, /×5 次 · 影响 2 人/);
+  await w.act('open', { id: ticket.id });
+  const html = w.$('#bd-dialog').innerHTML;
+  assert.match(html, /影响 2 人 · ×5 次 · 3 位反馈人留了回执码/);
+  assert.match(html, /回复反馈人 <span class="badge">AI 起草<\/span>/);
+  assert.match(html, /<textarea id="bd-reply-text" rows="4" maxlength="500">下单问题已经修好了&lt;img src=x onerror=alert\(1\)&gt;<\/textarea>/);
+  assert.match(html, /data-act="bd-reply-send" >发送给 3 人<\/button> <span class="badge wait">还没验证修好<\/span>[\s\S]*data-act="bd-reply-copy"[\s\S]*data-act="bd-reply-skip" >不回复/);
+  assert.ok(!html.includes('<img'), '草稿不能当 HTML 插进页面');
+
+  w.$('#bd-reply-text').value = '你反馈的下单问题已经修好，谢谢。';
+  await w.act('reply-copy');
+  assert.deepEqual(copied, ['你反馈的下单问题已经修好，谢谢。'], '复制的是改过的正文');
+  answer = null;
+  await w.act('reply-send');
+  assert.equal(posts.length, 0, '确认框点取消就不发');
+  answer = {};
+  await w.act('reply-send');
+  assert.deepEqual(posts, [{ route: '/board/ticket', id: ticket.id, ifVersion: 1, action: 'signal-reply', mode: 'fixed', text: '你反馈的下单问题已经修好，谢谢。' }]);
+  assert.equal(asked[1][0], '发送给 3 人？');
+  assert.match(asked[1][1], /由来源方用自己的渠道发给 3 位反馈人[\s\S]*还没经过上线验证/);
+  assert.ok(asked.every(([title, text]) => !(title + text).includes('<img') && !(title + text).includes('下单问题已经修好')), '确认框只放固定文字和人数');
+
+  const after = w.$('#bd-dialog').innerHTML;
+  assert.match(after, /已发送 · [\s\S]*北京时间 · 送达 2 人 · 失败 1 人/);
+  assert.match(after, /最后一次错误 · &lt;b&gt;来源超时&lt;\/b&gt;/);
+  assert.doesNotMatch(after, /bd-reply-send|bd-reply-skip|bd-reply-text/, '发过以后只剩复制');
+  assert.match(after, /id="bd-reply-draft">下单问题已经修好了&lt;img/);
+});
+
+test('回复卡片：正文空着或超过 500 字不发；「不回复」要确认后才记', async () => {
+  const ticket = replyTicket({ canReply: true, replyCount: 2, replyVerified: true, reply: draft() });
+  const posts = [];
+  const w = windowPage(async (route, opts) => {
+    if (opts) posts.push({ route, ...opts.body });
+    return route === '/board/tickets' ? { list: [ticket] } : ticket;
+  });
+  let answer = {};
+  const asked = [];
+  w.ctx.ask = async (title, o) => { asked.push([title, o.text]); return answer; };
+  await w.ctx.boardPage();
+  await w.act('open', { id: ticket.id });
+  assert.doesNotMatch(w.$('#bd-dialog').innerHTML, /还没验证修好/, '验证过的单不加提示');
+  w.$('#bd-reply-text').value = '   ';
+  await w.act('reply-send');
+  assert.match(w.$('#bd-notice').textContent, /不能空着/);
+  w.$('#bd-reply-text').value = '修'.repeat(501);
+  await w.act('reply-send');
+  assert.match(w.$('#bd-notice').textContent, /最多 500 字/);
+  assert.equal(posts.length, 0);
+  answer = null;
+  await w.act('reply-skip');
+  assert.equal(posts.length, 0);
+  answer = {};
+  await w.act('reply-skip');
+  assert.deepEqual(posts, [{ route: '/board/ticket', id: ticket.id, ifVersion: 1, action: 'signal-no-reply', mode: 'fixed' }]);
+  assert.equal(asked.at(-1)[0], '不回复这张单？');
+});
+
+test('回复卡片：没设回调或没有回执码只给「复制」；手机上只看和复制，写「到电脑上发送」；复发、起草中、更正回复都有提示', async () => {
+  const w = windowPage(async () => ({ list: [] }));
+  await w.ctx.boardPage();
+  const render = t => { w.ctx.bdDetail(w.ctx.bdPublicData(t)); return w.$('#bd-dialog').innerHTML; };
+
+  for (const signal of [{ replyHook: false }, { refs: 0, people: 0, audience: 'person' }]) {
+    const html = render(replyTicket({ ...signal, canReply: false, reply: draft({ draftBy: 'template' }) }));
+    assert.match(html, /固定模板[\s\S]*data-act="bd-reply-copy" >复制<\/button> <span class="muted">来源没接回复回调，复制后用你自己的渠道发。/);
+    assert.doesNotMatch(html, /bd-reply-send|bd-reply-skip|bd-reply-text/);
+  }
+  assert.match(render(replyTicket({ refs: 0, people: 0 })), /影响人数 — · ×5 次<\/p>/, '没带 who 显示「—」，不按次数猜');
+  const mail = render({ ...replyTicket({ source: 'mail', kind: 'mail', feed: undefined, refs: [], replyHook: false, reply: draft({ draftBy: 'template' }) }) });
+  assert.match(mail, /邮件来的信号没有回执码，复制后自己回邮件/);
+
+  w.ctx.window = { LoopPhone: { can: m => m === 'GET' } };
+  // 手机端：就算接口误给了 canReply，也不露发送按钮
+  const phone = render(replyTicket({ canReply: true, replyCount: 3, reply: draft() }));
+  assert.match(phone, /id="bd-reply-draft">下单问题已经修好了&lt;img[\s\S]*data-act="bd-reply-copy" >复制<\/button> <span class="muted">到电脑上发送<\/span>/);
+  assert.doesNotMatch(phone, /bd-reply-send|bd-reply-skip|bd-reply-text/);
+  assert.match(phone, /改单子、挪状态要到电脑上做/);
+  const $0 = w.ctx.$, copied = [];
+  w.ctx.$ = k => (k === '#bd-reply-text' ? null : $0(k));
+  w.ctx.copyText = async text => { copied.push(text); };
+  await w.act('reply-copy');
+  assert.deepEqual(copied, ['下单问题已经修好了<img src=x onerror=alert(1)>'], '手机上复制原文（剪贴板里是纯文本）');
+  w.ctx.$ = $0;
+  delete w.ctx.window;
+
+  const relapse = render(replyTicket({ replied: 2, watch: { state: 'still', round: 2, old: 0 }, reply: draft({ sentAt: 5, delivered: 2 }) }, 'todo'));
+  assert.match(relapse, /问题复发<\/span> 已回复过 2 人，问题复发/);
+  assert.match(render(replyTicket({ drafting: 4 })), /正在起草回复…/);
+  assert.match(render(replyTicket({}, 'triage')), /有 3 位反馈人留了回执码，修好关单后回环会起草回复，你点发送才会发出/);
+  assert.match(render(replyTicket({ followup: true, canReply: true, replyCount: 2, replyVerified: true, reply: draft({ mode: 'followup' }) })),
+    /<span class="badge wait">复发后更正<\/span>[\s\S]*发送给 2 人/);
+  assert.match(render(replyTicket({ canReply: false, reply: draft() }, 'todo')), /单子重开了，修好关单后再发/);
+  assert.match(render(replyTicket({ canReply: false, reply: draft({ dismissed: true }) })), /已选不回复/);
+});
+
+test('影响多少人（第 7 批 D）：看板可按「影响人数 → 次数」排序，没带人数的排在后面', async () => {
+  const mk = (n, people, count) => ({ ...fixture(n, 'triage'), signal: { source: 'shop', severity: 'info', lastAt: 1, count, summary: '', metrics: {}, refs: 0, ...(people == null ? {} : { people }) } });
+  const list = [mk(1, null, 9), mk(2, 5, 1), mk(3, 5, 3), { ...fixture(4, 'triage') }, mk(5, 1, 1)];
+  const w = windowPage(async () => ({ list }));
+  await w.ctx.boardPage();
+  assert.match(w.$('#bd-page').innerHTML, /<select id="bd-sort" aria-label="排序">[\s\S]*按影响人数 → 次数/);
+  const order = () => [...w.$('#bd-triage-lane').innerHTML.matchAll(/data-id="(BD-\d+)"/g)].map(m => m[1]);
+  assert.deepEqual(order(), ['BD-1', 'BD-2', 'BD-3', 'BD-4', 'BD-5']);
+  assert.match(w.$('#bd-triage-lane').innerHTML, /data-id="BD-1"[\s\S]*×9 次 · 影响人数 —[\s\S]*data-id="BD-2"[\s\S]*×1 次 · 影响 5 人/);
+  w.$('#bd-sort').value = 'people'; w.trigger('#bd-sort', 'change');
+  assert.deepEqual(order(), ['BD-3', 'BD-2', 'BD-5', 'BD-1', 'BD-4']);
+  w.$('#bd-sort').value = ''; w.trigger('#bd-sort', 'change');
+  assert.deepEqual(order(), ['BD-1', 'BD-2', 'BD-3', 'BD-4', 'BD-5']);
 });

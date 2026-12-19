@@ -8,6 +8,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const { writeText } = require('./jsonfile.js');
 
 module.exports = function notify({ HOME, CONF_DIR, listSlotNames, slotPaths }) {
   const EVENTS = path.join(CONF_DIR, 'events.jsonl');
@@ -20,7 +21,7 @@ module.exports = function notify({ HOME, CONF_DIR, listSlotNames, slotPaths }) {
     const lines = txt.split('\n').filter(Boolean);
     if (!forCards && txt.length > 256e3) {
       const keep = lines.slice(-200).join('\n') + '\n';
-      await fsp.writeFile(EVENTS + '.tmp', keep, { mode: 0o600 }).then(() => fsp.rename(EVENTS + '.tmp', EVENTS)).catch(() => {});
+      writeText(EVENTS, keep); // 只做瘦身，失败保留整份事件，下次读取再试
     }
     const list = [];
     for (const l of (forCards ? lines : lines.slice(-200))) {

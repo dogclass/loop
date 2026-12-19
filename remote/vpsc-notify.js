@@ -11,15 +11,25 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const FILE = path.join(os.homedir(), '.config', 'vpsc', 'events.jsonl');
-const args = process.argv.slice(2);
-let level = 'ok';
-if (args[0] === '--err') { level = 'err'; args.shift(); }
-if (!args.length || args[0] === '-h' || args[0] === '--help') {
-  console.log('用法：vpsc-notify [--err] 标题 [正文]');
-  process.exit(args.length ? 0 : 2);
-}
 const clip = (s, n) => String(s).replace(/\s+/g, ' ').trim().slice(0, n);
-const rec = { t: Date.now(), ev: 'Notify', level, title: clip(args[0], 60), msg: clip(args.slice(1).join(' '), 300), cwd: clip(process.cwd(), 200) };
-fs.mkdirSync(path.dirname(FILE), { recursive: true, mode: 0o700 });
-fs.appendFileSync(FILE, JSON.stringify(rec) + '\n', { mode: 0o600 });
+// 命令行参数 → { rec } 要记的一条；或 { usage: 退出码 }（没给标题 = 2，要帮助 = 0）
+function parse(argv, { cwd = '', now = Date.now() } = {}) {
+  const args = argv.slice();
+  let level = 'ok';
+  if (args[0] === '--err') { level = 'err'; args.shift(); }
+  if (!args.length || args[0] === '-h' || args[0] === '--help') return { usage: args.length ? 0 : 2 };
+  return { rec: { t: now, ev: 'Notify', level, title: clip(args[0], 60), msg: clip(args.slice(1).join(' '), 300), cwd: clip(cwd, 200) } };
+}
+
+module.exports = { parse };
+
+if (require.main === module) {
+  const r = parse(process.argv.slice(2), { cwd: process.cwd() });
+  if (!r.rec) {
+    console.log('用法：vpsc-notify [--err] 标题 [正文]');
+    process.exit(r.usage);
+  }
+  const FILE = path.join(os.homedir(), '.config', 'vpsc', 'events.jsonl');
+  fs.mkdirSync(path.dirname(FILE), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(FILE, JSON.stringify(r.rec) + '\n', { mode: 0o600 });
+}

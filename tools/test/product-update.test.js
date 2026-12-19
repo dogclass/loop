@@ -6,6 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const update = require('../../local/update.js');
+const { partialWrite } = require('../../remote/test/fixtures/partial-write.js');
+const { waitFor } = require('../../remote/test/helpers/wait-for.js');
 
 test('R1211-S1 守卫阻止在共享临时目录下重新使用固定更新路径', () => {
   const rule = require('../guard.js').LINE_RULES.find(r => r.id === 'shared-update-dir');
@@ -124,16 +126,12 @@ test('下载同大小但 SHA256 不同的文件，退出安装流程并清除半
   set();
   assert.equal((await route()).body.available, true);
   assert.equal((await route('install')).code, 200);
-  for (let i = 0; i < 100; i++) {
+  const body = await waitFor(async () => {
     const { body } = await route('state');
-    if (body.dl.state === 'error') {
-      assert.match(body.dl.err, /校验不通过/);
-      assert.deepEqual(fs.readdirSync(path.join(dir, 'vpsc-update')), []);
-      return;
-    }
-    await new Promise((done) => setTimeout(done, 10));
-  }
-  assert.fail('更新未按预期拒装');
+    return body.dl.state === 'error' ? body : null;
+  }, { timeout: 10000, step: 10, message: '更新未按预期拒装' });
+  assert.match(body.dl.err, /校验不通过/);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'vpsc-update')), []);
 });
 test('R1211-S1 同版本的并发更新用不同的私有目录，写流独占，失败只清自己的文件', async t => {
   const { client, set, dir } = fixture(t);
@@ -263,6 +261,124 @@ test('换文件小助手脚本能编译，换回旧版时留失败标记', () =>
   assert.match(update.SWAP, /markFailed\('start'\)/);
   assert.match(update.SWAP, /markFailed\('swap'\)/);
   assert.match(update.SWAP, /update-failed\.json/);
+});
+
+test('已验证版本写到一半失败时保留上一条，拒装并能重新检查', async t => {
+  const { set, client, dir, time } = fixture(t);
+  const route = client();
+  set();
+  assert.equal((await route()).body.available, true);
+  set({ version: '2.0.2', issuedAt: time + 2 });
+  const file = path.join(dir, 'update-highest.json');
+  await partialWrite(t, file, async () => {
+    const { body } = await route();
+    assert.match(body.error, /无法记录已验证的更新版本/);
+    assert.equal(body.available, false);
+    assert.equal((await route('install')).code, 400);
+  });
+  assert.equal((await route()).body.available, true);
+  assert.equal(JSON.parse(fs.readFileSync(file)).version, '2.0.2');
+});
+
+test('程序包解到一半失败，报告原因并清理 app.new，运行目录不变', async t => {
+  const { set, client, dir, ED } = fixture(t);
+  const runtime = '0123456789abcdef', staged = path.join(dir, 'app.new');
+  fs.mkdirSync(ED.ROOT);
+  fs.writeFileSync(path.join(ED.ROOT, 'runtime.id'), runtime);
+  fs.writeFileSync(path.join(ED.ROOT, 'VERSION'), ED.APP_VERSION);
+  fs.writeFileSync(path.join(dir, 'vps-console.exe'), '');
+  const bytes = require('node:zlib').gzipSync(JSON.stringify({ version: '2.0.1', files: {
+    VERSION: Buffer.from('2.0.1').toString('base64'), 'local/server.js': Buffer.from('新程序').toString('base64'),
+  } }));
+  set({ runtime, app: { file: 'test.pkg', size: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') } });
+  const route = client();
+  assert.equal((await route()).body.latest.mode, 'app');
+  global.fetch = async () => ({ ok: true, body: [bytes] });
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (file, data, opts) => {
+    if (file !== path.join(staged, 'local/server.js')) return write(file, data, opts);
+    write(file, data.subarray(0, 1));
+    throw Error('解包时磁盘满');
+  });
+  assert.equal((await route('install')).code, 200);
+  assert.match(await downloadError(route), /解包时磁盘满/);
+  assert.equal(fs.existsSync(staged), false);
+  assert.equal(fs.readFileSync(path.join(ED.ROOT, 'VERSION'), 'utf8'), ED.APP_VERSION);
+});
+
+// 执行真正传给 node -e 的脚本。目录换名用临时文件，Windows 注册表、启动器和时钟用替身。
+async function swap(t, { regError, logError, failSwap, busyRestores = 0, portable } = {}) {
+  const inst = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-swap-'));
+  t.after(() => fs.rmSync(inst, { recursive: true, force: true }));
+  const state = path.join(inst, 'state'), app = path.join(inst, 'app'), next = app + '.new', old = app + '.old';
+  for (const dir of [state, app, next]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(app, 'VERSION'), '2.0.0');
+  fs.writeFileSync(path.join(next, 'VERSION'), '2.0.1');
+  const proc = { argv: ['node', inst, '3900', '2.0.1', '2.0.0', '123', state], kill() { throw Error('已退出'); } };
+  const reg = [], launches = [], errors = [];
+  let restores = 0;
+  const io = { ...fs,
+    appendFileSync(file, ...args) {
+      if (logError && path.dirname(file) === inst) throw Error('日志被占用');
+      if (logError === 'both') throw Error('状态目录不可写');
+      fs.appendFileSync(file, ...args);
+    },
+    renameSync(from, to) {
+      if (from === next && failSwap) throw Error('新目录被占用');
+      if (from === old && ++restores <= busyRestores) throw Error('旧目录被占用');
+      fs.renameSync(from, to);
+    },
+  };
+  const child = {
+    execFileSync(cmd, args) {
+      reg.push(args[0]);
+      if (regError === args[0]) throw Error('注册表访问被拒');
+      return portable ? '其他安装目录' : inst;
+    },
+    spawn() { const v = path.join(app, 'VERSION'); launches.push(fs.existsSync(v) ? fs.readFileSync(v, 'utf8') : '无运行目录'); return { unref() {} }; },
+  };
+  const auth = { readToken() {}, existingInstance: async () => ({ version: '2.0.1' }) };
+  const modules = { fs: io, path, child_process: child, [path.join(app, 'local', 'caller-auth.js')]: auth };
+  await require('node:vm').runInNewContext(update.SWAP, {
+    process: proc, require: id => modules[id], setTimeout: queueMicrotask,
+    console: { error(...parts) { errors.push(parts.join(' ')); } },
+  });
+  const log = logError === 'both' ? '' : fs.readFileSync(path.join(logError ? state : inst, 'update.log'), 'utf8');
+  return { log, reg, launches, proc, inst, old, errors, restores };
+}
+
+test('换版成功才记启动确认，免安装版不改注册表，日志和注册表失败能追查', async t => {
+  const ok = await swap(t);
+  assert.deepEqual(ok.reg, ['query', 'add']);
+  assert.deepEqual(ok.launches, ['2.0.1']);
+  assert.match(ok.log, /新版本已运行 2\.0\.1/);
+  assert.deepEqual((await swap(t, { portable: true })).reg, ['query']);
+  const query = await swap(t, { regError: 'query' });
+  assert.deepEqual(query.reg, ['query']);
+  assert.match(query.log, /查询安装目录失败.*注册表访问被拒/);
+  const add = await swap(t, { regError: 'add', logError: true });
+  assert.match(add.log, /日志被占用.*版本号未能更新为 2\.0\.1.*注册表访问被拒/);
+  assert.deepEqual(add.launches, ['2.0.1']);
+  const blocked = await swap(t, { logError: 'both', failSwap: true });
+  assert.match(blocked.errors.join('\n'), /状态目录不可写.*换文件失败.*新目录被占用/);
+  assert.equal(blocked.proc.exitCode, 1);
+  assert.deepEqual(blocked.launches, ['2.0.0']);
+});
+
+test('换文件失败留标记并重启旧版，恢复也失败时保留旧目录、报错并照样启动让外壳报缺文件', async t => {
+  for (const busyRestores of [0, 1, Infinity]) {
+    const r = await swap(t, { failSwap: true, busyRestores });
+    assert.match(r.log, /换文件失败.*新目录被占用/);
+    assert.doesNotMatch(r.log, /新版本已运行/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(r.inst, 'update-failed.json'))).why, 'swap');
+    assert.deepEqual(r.launches, busyRestores === Infinity ? ['无运行目录'] : ['2.0.0']);
+    if (busyRestores === 1) assert.equal(r.restores, 2);
+    if (busyRestores === Infinity) {
+      assert.match(r.log, /恢复旧版失败.*旧目录被占用/);
+      assert.equal(fs.readFileSync(path.join(r.old, 'VERSION'), 'utf8'), '2.0.0');
+      assert.equal(r.proc.exitCode, 1);
+    }
+  }
 });
 
 test('超大更新元数据在验签和更新已见版本之前就被拒绝', async t => {

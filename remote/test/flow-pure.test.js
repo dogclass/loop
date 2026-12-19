@@ -1,5 +1,6 @@
 'use strict';
 const { gitRepo } = require('./helpers/git-fixture.js');
+const { testWindow } = require('./fixtures/window.js');
 // 工作流里最容易悄悄算错的纯函数：北京时间手算（定时、周起点）、风险判定、预算取整、存盘保留、
 // 重启接住半截改动、临时副本清扫、额度速度预测、相关段落挑选、审查意见抠取、机制效果统计。
 // 跑法：node --test remote/test/*.test.js   （不引任何依赖；需要本机有 git）
@@ -165,9 +166,39 @@ test('重档 + 审查固定（12-11 用户定 Codex 平常用 gpt-6.3-astra max�
   assert.equal(notTop.effort, 'max', '不是固定模型跑的：照常升到重档用固定的 max');
 });
 
+test('自动选模三个写入口都要窗口签名，不能篡改档位或夹带清空敏感目录，查表仍可用', async () => {
+  const { f, conf } = mkFlow(null, { autoModel: { sensitive: ['secret-repo'] } });
+  const sign = testWindow(conf);
+  const post = (b, source = 'client', p = '/flow/autopick') => f.handle(p, 'POST', new URLSearchParams(), () => b, source);
+  const signed = '/flow/window-action';
+  const action = { action: 'autopick', id: 'autopick' };
+  const set = { ...action, tool: 'codex', level: 'mid', model: 'example-1', top: { model: 'example-2', effort: 'high' } };
+  for (const source of ['client', 'console', 'mcp', 'feishu']) {
+    assert.equal((await post({ sensitive: [] }, source))[0], 403);
+    assert.equal((await post({ ...action, sensitive: [] }, source))[0], 403);
+  }
+  for (const altered of [{ sensitive: [] }, { tool: 'agy' }, { level: 'light' }, { model: '' }, { top: { ...set.top, hours: 4 } }]) {
+    assert.equal((await post({ ...sign(set), ...altered }, 'client', signed))[0], 403);
+  }
+  assert.equal((await post({ ...sign({ ...action, sensitive: ['other'] }), sensitive: [] }))[0], 403);
+  assert.equal((await post(sign(set), 'mcp', signed))[0], 403);
+  assert.deepEqual(f.cfg().autoModel.sensitive, ['secret-repo']);
+  const proof = sign(set);
+  assert.equal((await post(proof, 'client', signed))[0], 200);
+  assert.equal((await post(proof, 'client', signed))[0], 403);
+  const [status, view] = await f.handle('/flow/autopick', 'GET', new URLSearchParams(), () => ({}), 'mcp');
+  assert.equal(status, 200);
+  assert.deepEqual(view.sensitive, ['secret-repo']);
+  assert.equal(view.overrides.codex.mid, 'example-1');
+  assert.equal(view.top.codex.model, 'example-2');
+  assert.equal((await post(sign({ ...action, sensitive: [] }), 'console'))[0], 200);
+  assert.deepEqual(f.cfg().autoModel.sensitive, []);
+});
+
 test('重档 + 审查固定的设置接口：存、读回、强度不对拒、清空取消', async () => {
   const { f, conf } = mkFlow();
-  const post = (b) => f.handle('/flow/autopick', 'POST', new URLSearchParams(), () => b, 'console');
+  const sign = testWindow(conf);
+  const post = (b) => f.handle('/flow/autopick', 'POST', new URLSearchParams(), () => sign({ action: 'autopick', id: 'autopick', ...b }), 'console');
   await post({ tool: 'codex', top: { model: 'gpt-6.3-astra', effort: 'max', long: 'persistent', hours: '6' } });
   const want = { codex: { model: 'gpt-6.3-astra', effort: 'max', long: 'persistent', hours: 6 } };
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(conf, 'flow/config.json'), 'utf8')).autoModel.top, want);
@@ -591,7 +622,7 @@ test('主控派本机写单时就收到非 git 目录的原因，只读单和仓
 });
 
 test('waitFor 重启后保留 VPS 等候队列及旧上游，不占指定账号；启动时重算取消', async t => {
-  const { home, f } = mkFlow();
+  const { home, conf, f } = mkFlow();
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const job = (id, fields) => ({ id, title: id, cwd: home, executor: 'codex', mode: 'read', createdAt: Date.now(),
     from: 'claude', log: '', files: [], ...fields });
@@ -601,7 +632,7 @@ test('waitFor 重启后保留 VPS 等候队列及旧上游，不占指定账号�
     job('down', { status: 'queued', waitFor: ['old', 'review', 'queued'], waitingPick: {}, account: 'sample' }));
   f._t.saveNow();
   const restarted = mkFlow(home).f;
-  await new Promise(resolve => setImmediate(resolve));
+  await restarted._t.startupDependencies;
   const saved = restarted._t.jobs(), down = saved.find(j => j.id === 'down');
   assert.ok(saved.some(j => j.id === 'old'));
   assert.equal(down.status, 'queued');
@@ -611,10 +642,13 @@ test('waitFor 重启后保留 VPS 等候队列及旧上游，不占指定账号�
   saved.find(j => j.id === 'review').status = 'rejected';
   restarted._t.saveNow();
   const again = mkFlow(home).f;
-  await new Promise(resolve => setImmediate(resolve));
+  await again._t.startupDependencies;
   const cancelled = again._t.jobs().find(j => j.id === 'down');
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(cancelled.error, '上游 review 没做成，没开跑');
+  const notice = JSON.parse(fs.readFileSync(path.join(conf, 'events.jsonl'), 'utf8'));
+  assert.equal(notice.sid, cancelled.id);
+  assert.equal(notice.msg, cancelled.title + '：' + cancelled.error);
   again._t.saveNow();
 });
 
@@ -816,4 +850,295 @@ test('验收教训 2c：退路文本、机械核对、按原文比对合并、�
     assert.equal(hit.again, true);
     assert.deepEqual(hit.row.ev.map(e => [e.fail.slice(0, 3), e.fail.length, e.files.length, e.said]), [['第3次', 200, 3, '说3'], ['第4次', 200, 3, '说4'], ['末次', 2, 0, undefined]]);
   } finally { fs.rmSync(DIR, { recursive: true, force: true }); }
+});
+
+test('L1-01 flow-context：拒绝软链与越界目录读取项目规矩，普通与子目录规矩照常读入', (t) => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const outside = path.join(root, 'outside-secret.md');
+  fs.writeFileSync(outside, '## 红线\nSECRET_KEY_SHOULD_NOT_LEAK\n');
+  const ws = path.join(root, 'ws');
+  const repo = path.join(ws, 'repo');
+  const sub = path.join(repo, 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+
+  // 正例 1：指向仓库外文件的软链不读入（Windows 无权建文件软链时退化用 junction，并另测 realpath 分支）
+  const linkPath = path.join(repo, 'CLAUDE.md');
+  let linked = false;
+  try {
+    fs.symlinkSync(outside, linkPath);
+    linked = true;
+  } catch {
+    const outDir = path.join(root, 'outside-dir');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'CLAUDE.md'), '## 红线\nSECRET_KEY_SHOULD_NOT_LEAK\n');
+    const junc = path.join(ws, 'junc');
+    try {
+      fs.symlinkSync(outDir, junc, 'junction');
+      assert.strictEqual(ctx.rulesOf(junc, ws), '');
+      linked = true;
+    } catch { /* fallback checked below via realpath branch */ }
+  }
+  if (linked && fs.existsSync(linkPath)) {
+    const built = ctx.build({ repo, prompt: 'test', stopAt: ws });
+    assert.strictEqual(ctx.rulesOf(repo, ws), '');
+    assert.doesNotMatch(built.text, /SECRET_KEY_SHOULD_NOT_LEAK/);
+    fs.unlinkSync(linkPath);
+  }
+
+  // 正例 2：显式断言 realpath 越界判定分支被调用（跨平台 / Windows 大小写）
+  const checks = [];
+  const fakeFs = {
+    constants: { O_RDONLY: 0 },
+    lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => true, size: 32n, dev: 1n, ino: 2n }),
+    realpathSync: (p) => p.includes('CLAUDE.md') ? 'C:\\Other\\CLAUDE.md' : 'C:\\Repo',
+    openSync: () => { throw new Error('越界后不应 open'); },
+  };
+  assert.strictEqual(ctx.readSafe('C:\\Repo\\CLAUDE.md', 200e3, {
+    root: 'C:\\Repo', fs: fakeFs, platform: 'win32', onRealpathCheck: (c) => checks.push(c),
+  }), '');
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].inside, false);
+  assert.equal(ctx.isInsideDir('C:\\Repo\\Sub\\CLAUDE.md', 'c:\\repo', 'win32'), true);
+  assert.equal(ctx.isInsideDir('C:\\Repo2\\CLAUDE.md', 'c:\\repo', 'win32'), false);
+
+  // 反例：普通规矩文件与仓库内子目录里的规矩文件照常读入
+  fs.writeFileSync(path.join(repo, 'CLAUDE.md'), '## 红线\n普通仓库规矩内容\n');
+  assert.match(ctx.rulesOf(repo, ws), /普通仓库规矩内容/);
+  assert.match(ctx.rulesOf(sub, ws), /普通仓库规矩内容/);
+  fs.writeFileSync(path.join(sub, 'CLAUDE.md'), '## 规则\n子目录规矩内容\n');
+  assert.match(ctx.rulesOf(sub, ws), /子目录规矩内容/);
+});
+
+test('L1-04 budgetOf：budget_tok 严格校验正安全整数，非法值按未设置并打告警', (t) => {
+  const { f } = mkFlow();
+  const warns = [];
+  t.mock.method(console, 'warn', (msg) => warns.push(String(msg)));
+  for (const bad of ['Infinity', Infinity, -1, 0, 1.5, 1e300, 'abc', NaN, true]) {
+    assert.strictEqual(f._t.budgetOf({ budget_tok: bad }), undefined, `非法值 ${String(bad)} 应按未设置处理`);
+  }
+  assert.ok(warns.length >= 6);
+  assert.deepStrictEqual(f._t.budgetOf({ budget_tok: 50000 }), { tok: 50000 });
+  assert.deepStrictEqual(f._t.budgetOf({ budget_tok: '50000' }), { tok: 50000 });
+});
+
+test('L1-05 敏感目录归一化与节点路径解析（pickRaw / nextCascadeLevel / generateText）', async () => {
+  const makePicker = require('../flow-model.js');
+  const models = async () => ({ list: [{ id: 'opencode/mini-free' }, { id: 'deepseek/deepseek-v4-flash' }] });
+  const cfg = { autoModel: { sensitive: ['~/secret'], autoFree: true } };
+  const nodeMap = {
+    n1: {
+      secret: { path: '/home/u/secret', platform: 'linux' },
+      normal: { path: '/home/u/work', platform: 'linux' },
+      winsec: { path: 'C:\\Users\\u\\Secret', platform: 'win32' },
+    },
+  };
+  const posixPicker = makePicker({
+    models, getCfg: () => cfg, homeDir: '/home/u', platformName: 'linux',
+    resolveNodePath: (node, rest) => {
+      const [proj, ...sub] = rest.split('/');
+      const entry = nodeMap[node]?.[proj];
+      if (!entry) return null;
+      return { path: sub.length ? entry.path + '/' + sub.join('/') : entry.path, platform: entry.platform };
+    },
+  });
+  const winPicker = makePicker({
+    models, getCfg: () => cfg, homeDir: 'C:\\Users\\u', platformName: 'win32',
+    resolveNodePath: (node, rest) => {
+      const [proj] = rest.split('/');
+      return nodeMap[node]?.[proj] || null;
+    },
+  });
+
+  // 正例：~ 展开、Windows 大小写反斜杠、节点真实根、解析不了的节点路径（保守）
+  assert.strictEqual(posixPicker.resolveSensitive('/home/u/secret/x'), true);
+  assert.strictEqual(winPicker.resolveSensitive('C:\\Users\\u\\Secret\\x'), true);
+  assert.strictEqual(posixPicker.resolveSensitive('node:n1/secret'), true);
+  assert.strictEqual(posixPicker.resolveSensitive('node:n1/secret/sub'), true);
+  assert.strictEqual(winPicker.resolveSensitive('node:n1/winsec'), true);
+  assert.strictEqual(posixPicker.resolveSensitive('node:unknown/repo'), true);
+
+  // 反例：前缀相似不同路径段、普通仓库不敏感且可选免费/外部模型
+  assert.strictEqual(posixPicker.resolveSensitive('/home/u/secretary'), false);
+  assert.strictEqual(winPicker.resolveSensitive('C:\\Users\\u\\Secretary\\x'), false);
+  assert.strictEqual(posixPicker.resolveSensitive('/home/u/work'), false);
+  assert.strictEqual(posixPicker.resolveSensitive('node:n1/normal'), false);
+
+  const sensPick = await posixPicker.pick({ executor: 'opencode', cwd: 'node:n1/secret', mode: 'read', prompt: 'hi' });
+  assert.strictEqual(sensPick.model, 'deepseek/deepseek-v4-flash');
+  const normPick = await posixPicker.pick({ executor: 'opencode', cwd: 'node:n1/normal', mode: 'read', prompt: 'hi' });
+  assert.strictEqual(normPick.model, 'opencode/mini-free');
+
+  // 集成：flow.js 的 nextCascadeLevel 与 generateText 都走 resolveSensitive
+  const dir = tmpDir(), conf = tmpDir();
+  const { f } = mkFlow(dir, { autoModel: { sensitive: ['~/secret'] } });
+  const cascadeSens = { cwd: 'node:missing/proj', cascade: { target: 'heavy', upgrades: 0 }, pick: { level: 'light' }, verifySource: 'saved' };
+  assert.strictEqual(f._t.nextCascadeLevel(cascadeSens), '');
+  const cascadeNorm = { cwd: '/tmp/regular-project', cascade: { target: 'heavy', upgrades: 0 }, pick: { level: 'light' }, verifySource: 'saved' };
+  assert.strictEqual(f._t.nextCascadeLevel(cascadeNorm), 'mid');
+  let gwCalled = 0;
+  const flow = require('../flow.js');
+  const f2 = flow({ HOME: dir, CONF_DIR: conf }, {
+    noTimers: true,
+    sizeProviders: { free: async () => { gwCalled++; return 'free-out'; }, hasPaid: () => false, hasHaiku: () => false },
+  });
+  f2.cfg().autoModel = { sensitive: ['~/secret'] };
+  const outSens = await f2.generateText('title', 'hello', { cwd: 'node:missing/proj' });
+  assert.strictEqual(outSens, null);
+  assert.strictEqual(gwCalled, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(conf, { recursive: true, force: true });
+});
+
+test('L1-06 freeConfig file 凭据进 privateRun，重启后重建私有上下文或整体遮蔽 diff', async (t) => {
+  const dir = tmpDir(), conf = tmpDir();
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(conf, { recursive: true, force: true });
+  });
+  const secretToken = 'freellm-super-secret-token-987654321';
+  fs.mkdirSync(path.join(dir, '.config', 'opencode'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.config', 'opencode', 'free.key'), secretToken + '\n', { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, '.config', 'opencode', 'opencode.jsonc'), JSON.stringify({
+    provider: { freellm: { options: { baseURL: 'http://127.0.0.1:18080/v1', apiKey: '{file:~/.config/opencode/free.key}' } } },
+  }), { mode: 0o600 });
+
+  // 正例 1：freeConfig file 分支把凭据写入 privateRun(j)，不出现在挂载参数里
+  const flow = require('../flow.js');
+  const f1 = flow({ HOME: dir, CONF_DIR: conf }, { noTimers: true });
+  const j1 = { id: 'j-file-cred', executor: 'opencode', model: 'freellm/auto' };
+  const mounts = [], fds = [];
+  let res;
+  try { res = f1._t.freeConfig(j1, mounts, fds); } catch { res = undefined; }
+  for (const fd of fds) try { fs.closeSync(fd); } catch {}
+  assert.ok(!mounts.join(' ').includes(secretToken));
+  if (process.platform === 'linux') {
+    // 免费兜底配置只在 Linux 沙箱（bwrap + /proc/self/fd 核对）里挂载
+    assert.ok(res && res.port === 18080);
+    assert.strictEqual(j1.credLoaded, true);
+    assert.ok(!res.data.includes(secretToken));
+    assert.strictEqual(f1._t.privateRun(j1).exact(secretToken), true);
+    assert.doesNotMatch(f1._t.privateRun(j1).redact('log leaked ' + secretToken), new RegExp(secretToken));
+  } else {
+    // Windows / macOS 没有这套沙箱挂载：不生成配置，也不把凭据带进挂载参数
+    assert.ok(!res || !String(res.data || '').includes(secretToken));
+  }
+
+  // 正例 2：模拟重启（新 flow 实例，空 WeakMap）重建私有上下文能识别凭据原文
+  const f2 = flow({ HOME: dir, CONF_DIR: conf }, { noTimers: true, offlineExecutors: true });
+  const j2 = { id: 'j-restart-ok', executor: 'opencode', model: 'freellm/auto', credLoaded: true };
+  const rbOk = f2._t.rebuildPrivateContext(j2);
+  assert.strictEqual(rbOk.ok, true);
+  assert.ok(rbOk.loaded >= 1);
+  assert.strictEqual(f2._t.privateRun(j2).exact(secretToken), true);
+  // 网关租约单：租约密钥由 recoverGateway 按原规则吊销，不算重建失败
+  const jLease = { id: 'j-lease', executor: 'opencode', model: 'freellm/auto', credLoaded: true, gatewayLease: { id: 'L1' } };
+  assert.strictEqual(f2._t.rebuildPrivateContext(jLease).ok, true);
+
+  // 正例 3：重启后凭据文件已丢失（重建失败）→ 已存补丁原样保留、照常可看，单子标明「只能看 / 返工 / 撤销」
+  fs.unlinkSync(path.join(dir, '.config', 'opencode', 'free.key'));
+  const wtDir = path.join(conf, 'wt-lost'), wtDir2 = path.join(conf, 'wt-lost-2');
+  fs.mkdirSync(wtDir, { recursive: true });
+  fs.mkdirSync(wtDir2, { recursive: true });
+  const store = path.join(conf, 'flow');
+  fs.mkdirSync(store, { recursive: true });
+  const halfPatch = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-old\n+half done\n';
+  fs.writeFileSync(path.join(store, 'j-lost-cred.patch'), halfPatch);
+  fs.writeFileSync(path.join(store, 'jobs.json'), JSON.stringify([{
+    id: 'j-lost-cred', status: 'running', executor: 'opencode', mode: 'write', sha256: 'x'.repeat(64),
+    cwd: dir, base: 'abc123', wt: wtDir, credLoaded: true, files: [{ st: 'M', path: 'src/a.js' }], log: '', error: '',
+  }, {
+    id: 'j-lost-nopatch', status: 'running', executor: 'opencode', mode: 'write',
+    cwd: dir, base: 'abc123', wt: wtDir2, credLoaded: true, files: [], log: '', error: '',
+  }]));
+  const f3 = flow({ HOME: dir, CONF_DIR: conf }, { noTimers: true, offlineExecutors: true });
+  await f3._t.recoverInterrupted();
+  const recovered = f3._t.jobs().find((x) => x.id === 'j-lost-cred');
+  assert.strictEqual(recovered.patchRedacted, undefined);
+  assert.strictEqual(recovered.ctxLost, true);
+  assert.match(recovered.error, /重启后上下文没重建，只能看 \/ 返工 \/ 撤销/);
+  assert.match(recovered.error, /半截改动已存成补丁（1 个文件）/);
+  assert.deepStrictEqual(recovered.files, [{ st: 'M', path: 'src/a.js' }]);
+  assert.strictEqual(fs.readFileSync(path.join(store, 'j-lost-cred.patch'), 'utf8'), halfPatch);
+  // 没存过补丁的：照常从临时副本出补丁（这里不是 git 仓库出不来就记原因），绝不写「已隐藏」占位补丁
+  const noPatch = f3._t.jobs().find((x) => x.id === 'j-lost-nopatch');
+  assert.strictEqual(noPatch.patchRedacted, undefined);
+  assert.ok(!fs.existsSync(path.join(store, 'j-lost-nopatch.patch')) || !/已隐藏/.test(fs.readFileSync(path.join(store, 'j-lost-nopatch.patch'), 'utf8')));
+
+  // 反例：普通无凭据单重启后 rebuildPrivateContext 返回 ok，不被误遮蔽
+  const f4 = flow({ HOME: dir, CONF_DIR: conf }, { noTimers: true, offlineExecutors: true });
+  const plainJob = { id: 'j-plain', executor: 'cursor', mode: 'write', credLoaded: false };
+  const rbPlain = f4._t.rebuildPrivateContext(plainJob);
+  assert.strictEqual(rbPlain.ok, true);
+  assert.strictEqual(rbPlain.loaded, 0);
+});
+
+test('L1-11 保留期清理扩展到 patch/round/preview 与内存收缩，保护进行中/未超期/收藏单', (t) => {
+  const dir = tmpDir(), conf = tmpDir();
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(conf, { recursive: true, force: true });
+  });
+  let clock = Date.UTC(2026, 11, 20, 0, 0, 0);
+  const flow = require('../flow.js');
+  const f = flow({ HOME: dir, CONF_DIR: conf }, { noTimers: true, offlineExecutors: true, now: () => clock });
+  const store = path.join(conf, 'flow');
+  const mkArtifacts = (id) => {
+    fs.writeFileSync(path.join(store, id + '.patch'), 'diff --git a/x b/x\n');
+    fs.writeFileSync(path.join(store, id + '.r1.patch'), 'round1\n');
+    fs.writeFileSync(path.join(store, id + '.r1.delta.patch'), 'delta1\n');
+    fs.mkdirSync(path.join(store, id + '.preview'), { recursive: true });
+    fs.writeFileSync(path.join(store, id + '.preview', 'a.txt'), 'preview');
+  };
+  const hasAny = (id) => [id + '.patch', id + '.r1.patch', id + '.r1.delta.patch', id + '.preview']
+    .some((n) => fs.existsSync(path.join(store, n)));
+  const hasAll = (id) => [id + '.patch', id + '.r1.patch', id + '.r1.delta.patch', id + '.preview']
+    .every((n) => fs.existsSync(path.join(store, n)));
+
+  const oldDone = { id: 'j-expired', status: 'applied', endedAt: clock - 20 * 864e5, log: 'L'.repeat(500), answer: 'A'.repeat(500), prompt: 'P'.repeat(500), rounds: [{ n: 1 }], msgs: [{ text: 'm' }] };
+  const freshDone = { id: 'j-fresh', status: 'applied', endedAt: clock - 2 * 864e5, log: 'fresh-log', answer: 'fresh-ans' };
+  const runningJob = { id: 'j-running', status: 'running', startedAt: clock - 20 * 864e5, log: 'run-log' };
+  const pinnedJob = { id: 'j-pinned', status: 'applied', endedAt: clock - 30 * 864e5, pinned: true, log: 'pin-log' };
+  const starredJob = { id: 'j-starred', status: 'applied', endedAt: clock - 30 * 864e5, starred: true, log: 'star-log' };
+  for (const j of [oldDone, freshDone, runningJob, pinnedJob, starredJob]) {
+    mkArtifacts(j.id);
+    f._t.jobs().push(j);
+  }
+
+  // 反例 0：没配 artifactKeepDays 时沿用 trace 规则，仍在保留表里的旧单产物不动
+  f._t.saveNow();
+  assert.strictEqual(hasAll('j-expired'), true, '未配保留天数时保留表里的单不按天数清');
+  assert.strictEqual(f._t.jobs().find((j) => j.id === 'j-expired').compacted, undefined);
+
+  f.cfg().artifactKeepDays = 14;
+  f._t.saveNow();
+
+  // 正例：超期已完成单的 patch / round / preview 均被删除，内存条目被收缩
+  assert.strictEqual(hasAny('j-expired'), false, '超期已完成单的磁盘产物应全部删除');
+  const expMem = f._t.jobs().find((j) => j.id === 'j-expired');
+  assert.strictEqual(expMem.compacted, true);
+  assert.strictEqual(expMem.rounds, undefined);
+  assert.strictEqual(expMem.msgs, undefined);
+  assert.ok(expMem.log.length <= 200);
+
+  // 反例：进行中、未超期、被 pin / 收藏的单文件与内存字段均保留
+  for (const id of ['j-fresh', 'j-running', 'j-pinned', 'j-starred']) {
+    assert.strictEqual(hasAll(id), true, id + ' 的产物文件应保留');
+    const mem = f._t.jobs().find((j) => j.id === id);
+    assert.strictEqual(mem.compacted, undefined);
+  }
+
+  // 正例 2：移出保留表（超过最近 80 单）的已结束单，默认规则下产物删除、内存移除
+  const conf2 = tmpDir();
+  t.after(() => fs.rmSync(conf2, { recursive: true, force: true }));
+  const g = flow({ HOME: dir, CONF_DIR: conf2 }, { noTimers: true, offlineExecutors: true, now: () => clock });
+  const store2 = path.join(conf2, 'flow');
+  fs.writeFileSync(path.join(store2, 'j-dropped.patch'), 'diff\n');
+  g._t.jobs().push({ id: 'j-dropped', status: 'applied', endedAt: clock - 864e5, log: '' });
+  for (let i = 0; i < 80; i++) g._t.jobs().push({ id: 'j-new-' + i, status: 'applied', endedAt: clock - 1000, log: '' });
+  fs.writeFileSync(path.join(store2, 'j-new-0.patch'), 'diff\n');
+  g._t.saveNow();
+  assert.strictEqual(fs.existsSync(path.join(store2, 'j-dropped.patch')), false);
+  assert.strictEqual(g._t.jobs().some((j) => j.id === 'j-dropped'), false);
+  assert.strictEqual(fs.existsSync(path.join(store2, 'j-new-0.patch')), true);
 });

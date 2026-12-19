@@ -16,6 +16,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { writeJson } = require('../remote/jsonfile.js');
 const { PS_EXE, psEnv } = require('./win-ps.js');
 const { winToast } = require('./win-toast.js');
 const { sshEnv } = require('../remote/platform/ssh-env.js'); // ssh 只带白名单环境（12-10 防封 S1）
@@ -82,7 +83,7 @@ const { callerAuth } = require('./caller-auth.js');
 const { windowSigner } = require('./window-sign.js');
 const { windowHtml, frameSources, proxyPolicy } = require('./window-content.js');
 const { createPreviewRun, checkRequestGuard } = require('./preview-run.js');
-const { actionPath } = require('../remote/window-proof.js');
+const { actionPath, protectedFlowRoute } = require('../remote/window-proof.js');
 const previewRun = createPreviewRun();
 setInterval(() => previewRun.prune(), 60e3).unref();
 let signer;
@@ -120,20 +121,15 @@ function setState(s, err) {
 // 反重力桌面版接工作流：在它的 MCP 配置里加一个 flow，经 SSH 在 VPS 上跑 flow-mcp.js。
 // 是反重力自己用我们的工具（它支持的用法），我们不去操控反重力。
 const AGY_MCP = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
-function agyMcpRead() {
-  let t = '';
-  try { t = fs.readFileSync(AGY_MCP, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  if (!t.trim()) return {};
-  try { return JSON.parse(t); } catch { throw new Error('反重力的 MCP 配置不是合法 JSON，先在反重力里打开改好：' + AGY_MCP); }
-}
 const bridge = path.join(ROOT, 'remote', 'flow-mcp.js');
 const bridgeEnv = () => ({ ...(ED.loop && { VPSC_EDITION: 'loop' }), VPSC_LOCAL_CONTROL: '1', VPSC_CONF_DIR: ED.CONTROL_DIR, VPSC_AGENT_PORT: String(cfg.local.agent) });
 const directMcp = v => v?.command === process.execPath && v.args?.length === 1 && v.args[0] === bridge;
 const agyOurs = (v) => localControl ? directMcp(v) : Boolean(v && v.command === SSH_BIN && Array.isArray(v.args) && v.args.some((a) => /flow-mcp\.js$/.test(String(a))));
 async function agyFlow(b) {
+  const config = require('../remote/file-update.js').mcpConfig(AGY_MCP);
   if (b) {
     fs.mkdirSync(path.dirname(AGY_MCP), { recursive: true });
-    require('../remote/file-update.js').editJson(AGY_MCP, agyMcpRead, j => {
+    config.edit(j => {
       j.mcpServers ||= {};
       const cur = j.mcpServers.flow;
       if (b.on) {
@@ -148,22 +144,19 @@ async function agyFlow(b) {
       } else if (agyOurs(cur)) delete j.mcpServers.flow;
     });
   }
-  const j = agyMcpRead();
+  const j = config.read();
   return { installed: fs.existsSync(path.join(os.homedir(), '.gemini', 'antigravity')), linked: agyOurs(j.mcpServers && j.mcpServers.flow) };
 }
 function localFlowLink(b) {
   const file = path.join(os.homedir(), '.claude.json');
-  const read = () => {
-    try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
-  };
-  const doc = b ? require('../remote/file-update.js').editJson(file, read, doc => {
+  const config = require('../remote/file-update.js').mcpConfig(file);
+  const doc = b ? config.edit(doc => {
     doc.mcpServers ||= {};
     const entry = doc.mcpServers.flow;
     if (entry && !directMcp(entry)) throw Error('已有其他 flow 配置，请先在 Claude 中核对');
     if (b.on) doc.mcpServers.flow = { type: 'stdio', command: process.execPath, args: [bridge], env: bridgeEnv() };
     else delete doc.mcpServers.flow;
-  }) : read();
+  }) : config.read();
   const linked = Boolean(directMcp(doc.mcpServers?.flow));
   return { local: true, slots: [{ slot: 'default', linked }], exe: process.execPath, bridge, note: '重开 Claude 会话后生效' };
 }
@@ -542,7 +535,7 @@ async function snapshotCreate(description) {
   const mine = snapLog().filter((m) => Date.now() - m.at < 400 * 86400e3);
   mine.push({ at: Date.now(), description: d });
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  fs.writeFileSync(SNAP_FILE, JSON.stringify(mine.slice(-100)));
+  if (!writeJson(SNAP_FILE, mine.slice(-100), undefined, { preserveMode: true })) throw new Error('快照请求已发出，但本机快照记录保存失败');
   snapCache.at = 0;
   log('快照: 已请求', d);
   return { ok: true, msg: `已开始建快照「${d}」，约 5–15 分钟${j.notificationEmail ? '，建好后 KiwiVM 会发邮件到 ' + j.notificationEmail : ''}` };
@@ -627,9 +620,28 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
   if (!remote) return json(res, 503, { error: '隧道未连接' });
   const cli = auth.cli(req);
   const route = sub.split('?')[0];
+  if (req.method !== 'GET' && req.method !== 'HEAD' &&
+      ['/accounts', '/ai/accounts', '/ai/login', '/ai/current', '/ai/account-reap', '/account-reap', '/ai/account-remove']
+        .some(r => route === r || route.startsWith(r + '/'))) {
+    if (cli || !auth.authorized(req)) return json(res, 403, { error: '请在控制台窗口操作账号' });
+  }
   if (route === '/flow/runs' && !['GET', 'POST'].includes(req.method)) return json(res, 405, { error: '流程操作需要 POST' });
-  let data, signed = false, nodeWeight = false;
-  if (req.method === 'POST' && (route === '/flow/nodes' || route === '/board/ticket' || route === '/board/github' || route === '/board/signals' || route === '/flow/action' || route === '/flow/runs' || route === '/flow/allow' || route === '/flow/feishu-app' || route === '/flow/backup-key' || route === '/flow/chat-auto-switch' || route === '/flow/auto-opt' || route === '/flow/products' || route === '/flow/memory' || route === '/flow/rules' || route === '/flow/lessons' || route === '/flow/loopdata' || route === '/flow/exam' || route === '/flow/gateway' || route === '/flow/idle-sources' || route === '/flow/learn' || route === '/flow/tools' || route === '/ai/account-remove' || route === '/flow/plugins')) {
+  let data, signed = false, nodeWeight = false, signalReply = false;
+  const codeRequest = route === '/flow/code/session' || route === '/flow/code/revert';
+  if (req.method === 'POST' && (route === '/flow/file-edit' || codeRequest)) {
+    if (cli || !auth.authorized(req)) return json(res, 403, { error: '请在控制台窗口核对并确认' });
+    if (!signer) return json(res, 403, { error: '本机窗口签名密钥不可用，请检查配置目录权限并重连' });
+    let b;
+    try { b = localBody || await readBody(req, 1 << 20); } catch { b = null; }
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return json(res, 400, { error: '请求格式不对' });
+    if (tun.remote !== remote) return json(res, 409, { error: '隧道已重连，请刷新后重试' });
+    // 仍走原来的窗口入口，把文件版本及要写的原文交给目标节点复核。
+    b.windowProof = signer.sign(codeRequest ? require('../remote/window-proof.js').codeAction('code-request', route, b)
+      : { action: 'file-edit', id: b.id, path: b.path, sha256: b.sha256, text: b.text });
+    data = Buffer.from(JSON.stringify(b));
+  }
+  const checkWrite = ['/flow/config', '/flow/jobs', '/flow/patrol', '/flow/act'].includes(route);
+  if (req.method === 'POST' && (checkWrite || route === '/flow/nodes' || route === '/board/ticket' || route === '/board/github' || route === '/board/signals' || route === '/flow/action' || route === '/flow/runs' || route === '/flow/allow' || route === '/flow/feishu-app' || route === '/flow/backup-key' || route === '/flow/chat-auto-switch' || route === '/flow/auto-opt' || route === '/flow/autopick' || route === '/flow/products' || route === '/flow/memory' || route === '/flow/rules' || route === '/flow/lessons' || route === '/flow/loopdata' || route === '/flow/exam' || route === '/flow/gateway' || route === '/flow/idle-sources' || route === '/flow/learn' || route === '/flow/tools' || route === '/ai/account-remove' || route === '/flow/plugins')) {
     let b;
     try { b = localBody || await readBody(req, 1 << 20); }
     catch (e) {
@@ -643,11 +655,28 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
     if (b.action === 'shot-file') return json(res, 403, { error: '请在电脑上选择视频，检查通过后再补镜头' });
     if (route === '/flow/nodes') { b.id = b.name; nodeWeight = b.action === 'node-weight'; }
     if (route === '/flow/tools' && String(b.action || '').startsWith('tools-') && !b.id) b.id = String(b.node || 'vps');
+    if (route === '/flow/autopick') { b.action = 'autopick'; b.id = 'autopick'; }
     if (route === '/board/github') { b.action = 'github-sync'; b.id = b.repo; }
     if (route === '/board/signals') { b.action = 'signals'; b.id = b.source; }
-    if (actionPath(b.action) === route && (b.action !== 'revert' || b.sha256 && !cli) && (route !== '/board/ticket' || b.status === 'done')) {
+    signalReply = route === '/board/ticket' && ['signal-reply', 'signal-no-reply'].includes(b.action);
+    const protectedWrite = checkWrite && protectedFlowRoute(route, b);
+    if (protectedWrite) {
+      delete b.windowProof;
+      b = { action: 'flow-write', id: route, values: b };
+    }
+    if (protectedWrite || actionPath(b.action) === route && (b.action !== 'revert' || b.sha256 && !cli) && (route !== '/board/ticket' || b.status === 'done' || signalReply)) {
       if (cli || !auth.authorized(req)) return json(res, 403, { error: '请在控制台窗口核对并确认' });
       if (!signer) return json(res, 403, { error: '本机窗口签名密钥不可用，请检查配置目录权限并重连' });
+      if (route === '/flow/tools') {
+        delete b.skillFiles;
+        delete b.skillManifest;
+        if (['tools-install', 'tools-upgrade'].includes(b.action) && b.spec?.kind === 'skill' &&
+            (localControl || b.node && b.node !== 'vps')) {
+          try { b.skillManifest = await require('../remote/tools-catalog.js').createCatalog().fetchSkillManifest(b.spec); }
+          catch { return json(res, 502, { error: '本机未能核对 GitHub 上锁定版本的 Skill 文件清单，请检查连接后重试' }); }
+          if (tun.remote !== remote) return json(res, 409, { error: '隧道已重连，请刷新后重试' });
+        }
+      }
       b.windowProof = signer.sign(b);
       // 旧 agent 对这个路由只会返回 404，不能用旧窗口头执行。
       if (!route.startsWith('/board/') && route !== '/flow/nodes') sub = '/flow/window-action';
@@ -657,7 +686,7 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
   }
   const headers = { 'x-vpsc-token': remote.token };
   // 窗口已经用会话验证过。只由代理加这个标记，脚本和浏览器自带的同名头都不能代填。
-  if ((sub.startsWith('/flow/') || sub.startsWith('/board/')) && (!signed || nodeWeight || route === '/board/signals' || route === '/board/github') && !cli) headers['x-vpsc-window'] = '1';
+  if ((sub.startsWith('/flow/') || sub.startsWith('/board/')) && (!signed || nodeWeight || signalReply || route === '/board/signals' || route === '/board/github') && !cli) headers['x-vpsc-window'] = '1';
   for (const h of ['content-type', 'content-length']) if (req.headers[h]) headers[h] = req.headers[h];
   if (data) headers['content-length'] = data.length;
   // 声音是一直不结束的流：单独一条连接，不占连接池；也走大文件通道（另一条 SSH），不排在远程桌面画面后面
@@ -675,7 +704,7 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
     h['cache-control'] = 'no-store';
     res.writeHead(pres.statusCode, h);
     if (stream) res.flushHeaders();
-    pres.pipe(res);
+    require('stream').pipeline(pres, res, err => { if (err) res.destroy(); });
     // 网页那头断了（关声音、关窗口）：把到 agent 的请求也断掉，VPS 上的 ffmpeg 才会停
     res.on('close', () => { if (!pres.complete) pr.destroy(); });
   });
@@ -685,7 +714,11 @@ async function proxyAgent(req, res, sub, uploadTimer, localBody) {
     req.on('data', () => uploadTimer.refresh());
     res.once('close', () => { if (!res.writableFinished) pr.destroy(); });
   }
-  if (data) pr.end(data); else req.pipe(pr);
+  if (data) pr.end(data);
+  else {
+    req.once('error', () => pr.destroy());
+    req.pipe(pr);
+  }
 }
 let lastSeen = Date.now();
 let loopToastAt = 0; // 回环系统通知上次弹的时间：2 秒内只弹一条
@@ -695,7 +728,8 @@ const opsHandle = !localControl && require('./ops.js')({
 });
 
 const streamMod = !localControl && require('./stream.js')({ getCfg: () => cfg, tun, bulk, log, STATE_DIR, agentReq });
-const syncMod = !localControl && require('./sync.js')({ getCfg: () => cfg, saveConfig, tun, bulk, log, STATE_DIR, agentReq, fwdProc: opsHandle.fwdProc });
+const syncMod = !localControl && require('./sync.js')({ getCfg: () => cfg, saveConfig, tun, bulk, log, STATE_DIR, agentReq, fwdProc: opsHandle.fwdProc,
+  sign: b => { if (!signer) throw Error('同步管理需要窗口签名，请重连控制台'); return signer.sign(b); } });
 
 // 发行版才有的登录 / 搭建向导接口
 const setupHandle = ED.product && !localControl ? require('./setup.js')({
@@ -761,8 +795,12 @@ async function handle(req, res, u, uploadTimer) {
         if (auth.cli(req)) return json(res, 403, { error: '请在回环窗口查看本机文件' });
         return media(req, res, u);
       }
-      if (ED.loop && p.startsWith('/api/vps/') && ['accounts','quotaProbe','usageLocal'].includes(feature))
+      if (ED.loop && p.startsWith('/api/vps/') && ['accounts','quotaProbe','usageLocal'].includes(feature)) {
+        if (req.method !== 'GET' && req.method !== 'HEAD' && feature === 'accounts' && auth.cli(req)) {
+          return json(res, 403, { error: '请在控制台窗口操作账号' });
+        }
         return proxyAgent(req, res, p.slice(8) + u.search);
+      }
       if (p === '/api/connection') return json(res, 200, { tunnelError: tun.err, serverLabel: '本机' });
       if (p === '/api/vps/flow/link' || p === '/api/flow/link') {
         if (req.method === 'POST' && auth.cli(req)) return json(res, 403, { error: '请在窗口配置工作流桥' });
@@ -877,17 +915,20 @@ async function handle(req, res, u, uploadTimer) {
     }
     if (p === '/api/desktop/password' && req.method === 'GET') return tun.remote ? json(res, 200, { password: tun.remote.vnc || '' }) : json(res, 503, { error: '隧道未连接' });
     if (p === '/api/stream/start' && req.method === 'POST') return json(res, 200, await streamMod.start(await readBody(req)));
-    // 文件同步：状态 / 开关 / 本机 Syncthing 管理接口（VPS 那边的走 /api/vps/sync/api/...）
+    // 同步页只调用下面的业务操作。两端的管理接口都不能由浏览器或脚本直通。
+    if (p.startsWith('/api/sync/local/') || p === '/api/vps/sync/api' || p.startsWith('/api/vps/sync/api/'))
+      return json(res, 403, { error: '不能直接使用同步管理接口' });
+    if (p.startsWith('/api/sync/') && req.method === 'POST' && auth.cli(req))
+      return json(res, 403, { error: '请在控制台窗口操作同步设置' });
     if (p === '/api/sync/state') return json(res, 200, syncMod.state());
     if (p === '/api/sync/on' && req.method === 'POST') return json(res, 200, await syncMod.setOn((await readBody(req)).on));
-    if (p.startsWith('/api/sync/local/')) return syncMod.proxyLocal(req, res, p.slice('/api/sync/local'.length) + u.search);
     // 同步页（local/sync-folders.js）
     if (p.startsWith('/api/sync/')) {
       const F = syncMod.folders, q = u.searchParams, post = req.method === 'POST';
       const b = post ? await readBody(req) : {};
       const r = p === '/api/sync/summary' ? await F.summary(syncMod.state())
         : p === '/api/sync/folder' && post ? await (b.id ? (b.remove ? F.remove(b.id) : F.update(b.id, b)) : F.create(b))
-        : p === '/api/sync/act' && post ? await (b.a === 'repair' ? F.repair(b.id) : F.act(b.id, b.a))
+        : p === '/api/sync/act' && post ? await (b.a === 'repair' ? F.repair(b.id, b.op) : F.act(b.id, b.a))
         : p === '/api/sync/conflicts' ? await F.conflicts()
         : p === '/api/sync/resolve' && post ? await F.resolveConflict(b)
         : p === '/api/sync/reveal' && post ? await F.reveal(b)

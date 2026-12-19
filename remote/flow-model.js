@@ -1,4 +1,5 @@
 'use strict';
+const os = require('os');
 const { capsOf } = require('./executor-caps.js');
 // 自动选模型：派单没指定模型（或填 auto）时，按难度 / 只读还是改文件 / 做还是审查 / 是不是重做来挑。
 //   档位：light 轻 / mid 中 / heavy 重（另有 vision 看图，只在有这类模型时用）
@@ -150,13 +151,74 @@ function expandModels(models, modelCaps) {
   });
 }
 
-module.exports = function makePicker({ models, getCfg, getStats, size, learn, gatewayRoutes }) {
+function normPathForSensitive(raw, homeDir, plat) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  const home = String(homeDir || os.homedir() || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (s === '~' || /^~[\\/]/.test(s)) s = home + s.slice(1);
+  s = s.replace(/\\/g, '/').replace(/\/{2,}/g, (m, off) => off === 0 && m.length === 2 ? '//' : '/');
+  if (s.length > 1 && !/^[a-zA-Z]:\/$/.test(s)) s = s.replace(/\/+$/, '');
+  return plat === 'win32' ? s.toLowerCase() : s;
+}
+
+function matchSensitiveRule(targetRaw, ruleRaw, { homeDir, platformName = process.platform } = {}) {
+  if (!ruleRaw || typeof ruleRaw !== 'string') return false;
+  const rTrim = ruleRaw.trim();
+  if (!rTrim) return false;
+  const tRaw = String(targetRaw || '').trim();
+  if (!tRaw) return false;
+  const winLike = platformName === 'win32' || /^[a-zA-Z]:[\\/]/.test(tRaw) || /^[a-zA-Z]:[\\/]/.test(rTrim) || (homeDir && /^[a-zA-Z]:[\\/]/.test(homeDir));
+  const effPlat = winLike ? 'win32' : platformName;
+  const target = normPathForSensitive(tRaw, homeDir, effPlat);
+  const rule = normPathForSensitive(rTrim, homeDir, effPlat);
+  if (!target || !rule) return false;
+  const targetSegs = target.split('/').filter(Boolean);
+  if (!rule.includes('/')) {
+    return targetSegs.includes(rule);
+  }
+  const ruleAbs = rule.startsWith('/') || /^[a-z]:\//i.test(rule);
+  if (ruleAbs) {
+    if (rule === '/' || /^[a-z]:\/$/i.test(rule)) return target.startsWith(rule);
+    return target === rule || target.startsWith(rule + '/');
+  }
+  const ruleSegs = rule.split('/').filter(Boolean);
+  if (!ruleSegs.length || ruleSegs.length > targetSegs.length) return false;
+  for (let i = 0; i <= targetSegs.length - ruleSegs.length; i++) {
+    let ok = true;
+    for (let j = 0; j < ruleSegs.length; j++) if (targetSegs[i + j] !== ruleSegs[j]) { ok = false; break; }
+    if (ok) return true;
+  }
+  return false;
+}
+
+module.exports = function makePicker({ models, getCfg, getStats, size, learn, gatewayRoutes, resolveNodePath, homeDir, platformName = process.platform }) {
   const conf = () => { const c = getCfg(); return c.autoModel || {}; };
   const sensitiveList = () => { const s = conf().sensitive; return Array.isArray(s) ? s : SENSITIVE_DEF; };
-  function isSensitive(cwd) {
-    // Windows 路径的反斜杠也认（本机控制面、在 Windows 上跑测试时目录是 C:\a\b 这种写法）
-    const full = String(cwd || '').replace(/\\/g, '/'), segs = full.split('/').filter(Boolean);
-    return sensitiveList().some((p) => p && (p.includes('/') ? full.includes(p) : segs.includes(p)));
+  function isSensitive(cwd, opts = {}) {
+    const plat = opts.platform || platformName;
+    const home = opts.homeDir !== undefined ? opts.homeDir : homeDir;
+    const rules = sensitiveList();
+    if (!rules.length) return false;
+    return rules.some((p) => matchSensitiveRule(cwd, p, { homeDir: home, platformName: plat }));
+  }
+  function resolveSensitive(cwd, opts = {}) {
+    const raw = String(cwd || '');
+    const m = /^node:([^/\\]+)\/(.+)$/.exec(raw.replace(/\\/g, '/'));
+    if (!m) {
+      if (raw.startsWith('node:') && sensitiveList().length) return true;
+      return isSensitive(raw, opts);
+    }
+    if (isSensitive(raw, opts)) return true;
+    const rules = sensitiveList();
+    if (!rules.length) return false;
+    if (typeof resolveNodePath !== 'function') return true;
+    let resolved;
+    try { resolved = resolveNodePath(m[1], m[2]); } catch { return true; }
+    if (!resolved) return true;
+    const realPath = typeof resolved === 'string' ? resolved : resolved.path;
+    const nodePlat = typeof resolved === 'object' && resolved.platform ? resolved.platform : opts.platform;
+    if (!realPath) return true;
+    return isSensitive(realPath, { ...opts, platform: nodePlat });
   }
   // 免费模型：OpenCode 自带的 *-free，加上自建的免费网关（默认 freellm/，即 FreeLLMAPI 这类把各家免费额度合成一个接口的服务）
   const freeProviders = () => { const p = conf().freeProviders; return Array.isArray(p) ? p.filter(prefix => !PAID_PROVIDER.test(prefix)) : ['freellm/']; };
@@ -180,7 +242,7 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
   }
 
   // 这家现在每一档用哪个、备用有哪些
-  const routesFor = (tool, cwd) => capsOf(tool).gateway && gatewayRoutes ? gatewayRoutes(isSensitive(cwd)) : null;
+  const routesFor = (tool, cwd) => capsOf(tool).gateway && gatewayRoutes ? gatewayRoutes(resolveSensitive(cwd)) : null;
   const groupModel = lv => ({ id: 'vpsc/group/' + lv, gateway: true });
   // 存入选模型表的具体网关模型不在 CLI 目录里，只认当前目录策略允许的路由。
   const namedRoute = (id, routes) => typeof id === 'string' && id.startsWith('vpsc/') && !id.startsWith('vpsc/group/') &&
@@ -188,7 +250,7 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
   async function tiers(tool, cwd, routes = routesFor(tool, cwd), catalog) {
     const src = catalog ? { list: catalog } : await models(tool).catch(() => ({ list: [] }));
     const list = (src && src.list) || [];
-    const sens = isSensitive(cwd);
+    const sens = resolveSensitive(cwd);
     const T = { light: [], mid: [], heavy: [], vision: [] }, old = { light: [], mid: [], heavy: [], vision: [] };
     for (const m of list) {
       const c = cat(tool, m); if (!c) continue;
@@ -257,7 +319,7 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
   async function pickRaw(b, opt = {}, box = {}) {
     const tool = b.executor, role = opt.role || 'job';
     const explicit = b.model && b.model !== 'auto';
-    const sens = isSensitive(b.cwd), routes = Object.hasOwn(opt, 'routes') ? opt.routes : opt.legacy ? null : routesFor(tool, b.cwd);
+    const sens = resolveSensitive(b.cwd), routes = Object.hasOwn(opt, 'routes') ? opt.routes : opt.legacy ? null : routesFor(tool, b.cwd);
     const upgrade = !b.level && opt.cap && opt.parent?.pick?.auto && opt.parent.model;
     // 网关能确定模型时，不为列旧模型启动另一个带登录文件的执行者。
     let gatewayOnly = explicit ? usesGateway(b) : routes?.size && !upgrade;
@@ -404,7 +466,7 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
   // skip(id) → true 的跳过（冷却中的）。FreeLLMAPI 的 auto 自己会在各平台间轮换，排在 OpenCode 自带的 *-free 后面
   // 派单指定了模型的也不换（12-02 试考：指定 DeepSeek 的单被悄悄换成免费模型），同 Codex「指定了账号就不换」
   async function freeAlt(j, skip) {
-    if (j.executor !== 'opencode' || isSensitive(j.cwd) || j.pick?.auto === false) return null;
+    if (j.executor !== 'opencode' || resolveSensitive(j.cwd) || j.pick?.auto === false) return null;
     const src = await models(j.executor).catch(() => ({ list: [] }));
     const tried = new Set([...(j.tried || []), j.model]);
     const rank = (m) => (/-free$/.test(m.id) ? 0 : 2) + (/deepseek|qwen|kimi|glm|\/auto:smart$/i.test(m.id) ? 0 : 1);
@@ -423,8 +485,10 @@ module.exports = function makePicker({ models, getCfg, getStats, size, learn, ga
     return { light: row('light'), mid: row('mid'), heavy: row('heavy'), vision: row('vision'), top, sensitive: sens, error };
   }
 
-  return { pick, fallback, freeAlt, isFree, autoFree, freeProviders, table, tiers, routesFor, isSensitive, sensitiveList, LV, LV_NAME, SENSITIVE_DEF };
+  return { pick, fallback, freeAlt, isFree, autoFree, freeProviders, table, tiers, routesFor, isSensitive, resolveSensitive, sensitiveList, LV, LV_NAME, SENSITIVE_DEF };
 };
+module.exports.normPathForSensitive = normPathForSensitive;
+module.exports.matchSensitiveRule = matchSensitiveRule;
 module.exports.isFreeModel = isFreeModel;
 module.exports.MODEL_ERR = MODEL_ERR;
 module.exports.AGY_EFFORT = AGY_EFFORT;

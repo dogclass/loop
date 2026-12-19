@@ -9,19 +9,123 @@ const createCodeSession = require('../code-session.js');
 const png = Buffer.from('89504e470d0a1a0a', 'hex');
 const hour = 3600000;
 
-function fixture(t, prepare = () => {}) {
+function fixture(t, prepare = () => {}, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-storage-'));
   const staged = path.join(dir, 'code-attach', '_staged');
   const sessions = path.join(dir, 'flow', 'code-sessions');
   const state = { now: Date.now(), dir, staged, sessions };
   prepare(state);
-  const cs = createCodeSession({ HOME: dir, CONF_DIR: dir, now: () => state.now });
+  const cs = createCodeSession({ HOME: dir, CONF_DIR: dir, now: () => state.now, ...options });
   t.after(async () => { await cs.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const call = (endpoint, args = {}, body = null) => cs.handle('/flow/code/' + endpoint, body ? 'POST' : 'GET',
     new URLSearchParams(args), typeof body === 'function' ? body : async () => body, 'console');
   return Object.assign(state, { cs, call, upload: (buf = png) => call('attach', {}, buf),
     preview: aid => call('attach', { aid }), post: body => call('session', {}, body) });
 }
+
+test('改名写盘期间从节点终端补回的对话和终端关闭状态，不会被局部保存回滚或被全量保存抹掉', async t => {
+  const id = 'cstermrace';
+  let imported, importReply;
+  const appended = new Promise(resolve => { imported = resolve; });
+  const h = fixture(t, ({ sessions }) => {
+    fs.mkdirSync(sessions, { recursive: true });
+    fs.writeFileSync(path.join(sessions, id + '.json'), JSON.stringify({
+      id, env: 'node:worker', node: 'worker', project: 'app', cwd: '/project', executor: 'claude', title: '旧名字',
+      nodeTerm: { sid: 'sid', offset: 42 }, n: 1, msgs: [{ n: 1, role: 'user', text: '旧对话' }], turns: [],
+    }));
+  }, {
+    getNodes: () => [{ name: 'worker', online: true, codeTerminal: true }],
+    nodes: { codeRead: async (node, req) => {
+      assert.deepEqual([node, req.kind, req.offset], ['worker', 'term-import', 42]);
+      return { rows: [{ role: 'user', text: '终端问' }, { role: 'assistant', text: '终端答' }] };
+    } },
+    redact: text => { if (text === '终端答') imported(); return text; },
+    renameFile: async (src, dst) => {
+      if (!importReply) {
+        // 改名已序列化，在原子替换前补回对话。最后一条消息写入和全量保存入队在同一同步段。
+        h.now += 20;
+        importReply = h.post({ action: 'terminal-import', id });
+        await Promise.race([appended, importReply]);
+        assert.equal(h.cs._t.sessions.get(id).n, 3);
+      }
+      fs.renameSync(src, dst);
+    },
+  });
+  const [status, result] = await h.post({ action: 'rename', id, title: '新名字' });
+  assert.equal(status, 200, result.error);
+  const [rc, reply] = await importReply;
+  assert.equal(rc, 200, reply.error);
+  for (const s of [h.cs._t.sessions.get(id), JSON.parse(fs.readFileSync(path.join(h.sessions, id + '.json')))]) {
+    assert.deepEqual(s.msgs.map(m => m.text), ['旧对话', '终端问', '终端答']);
+    assert.equal(s.n, 3);
+    assert.equal(s.title, '新名字');
+    assert.equal(s.upd, h.now);
+    assert.equal(s.nodeTerm, undefined);
+  }
+});
+
+test('局部保存保留其他窗口的磁盘字段，也不清掉内存里后改的同名字段、删除操作和待保存标记', async t => {
+  const h = fixture(t), id = 'csownedsave';
+  const s = { id, cwd: h.dir, title: '本次', _titleDirty: true, beforePlanMode: undefined, msgs: [], turns: [] };
+  h.cs._t.sessions.set(id, s);
+  const file = path.join(h.sessions, id + '.json');
+  fs.mkdirSync(h.sessions, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ ...s, title: '旧', beforePlanMode: 'auto', pinned: true, terminalPid: 7 }));
+  const partial = h.cs.soloApi.save(s, ['title', 'beforePlanMode', 'upd']);
+  s.title = '后来改的';
+  s.beforePlanMode = 'ask';
+  s.queueHold = s._queueHoldDirty = true;
+  await partial;
+  const disk = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([disk.title, disk.pinned, disk.terminalPid], ['本次', true, 7]);
+  assert.ok(!Object.hasOwn(disk, 'beforePlanMode'));
+  assert.equal(s.terminalPid, undefined);
+  assert.deepEqual([s.title, s.beforePlanMode, s._titleDirty, s._queueHoldDirty], ['后来改的', 'ask', true, true]);
+  await h.cs.soloApi.save(s, null);
+  const saved = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([saved.title, saved.beforePlanMode, saved.queueHold, saved.pinned], ['后来改的', 'ask', true, true]);
+  assert.equal(saved.terminalPid, undefined);
+  assert.ok(!Object.keys(saved).some(k => k.endsWith('Dirty')));
+});
+
+test('局部保存队列时取回草稿，已排队的全量保存不能把取走的消息添回来', async t => {
+  const id = 'csqueuerace';
+  let full, take, removed;
+  const changed = new Promise(resolve => { removed = resolve; });
+  const h = fixture(t, undefined, {
+    renameFile: async (src, dst) => {
+      if (!full) {
+        // 旧队列已序列化。全量保存排在它之后、取回动作的局部保存之前。
+        full = h.cs.soloApi.save(s, null);
+        take = h.post({ action: 'unqueue', id, qid: 'first' });
+        await Promise.race([changed, take]);
+        assert.deepEqual(s.queue.map(q => q.qid), ['second']);
+      }
+      fs.renameSync(src, dst);
+    },
+  });
+  const s = { id, cwd: h.dir, msgs: [], turns: [], queue: [{ qid: 'first' }, { qid: 'second' }] };
+  h.cs._t.sessions.set(id, s);
+  const file = path.join(h.sessions, id + '.json');
+  fs.mkdirSync(h.sessions, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(s));
+  Object.defineProperty(s.queue, 'splice', { value(...args) {
+    const result = Array.prototype.splice.apply(this, args);
+    removed();
+    return result;
+  } });
+  s._queueDirty = true;
+  await h.cs.soloApi.save(s, ['queue', 'upd']);
+  await full;
+  const afterFull = s.queue.map(q => q.qid);
+  const [status, result] = await take;
+  assert.equal(status, 200, result.error);
+  assert.deepEqual(afterFull, ['second']);
+  assert.deepEqual(s.queue.map(q => q.qid), ['second']);
+  assert.equal(s._queueDirty, undefined);
+  await h.cs.soloApi.save(s, null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).queue, [{ qid: 'second' }]);
+});
 
 test('图片暂存恰好到期后不能再预览或发送，文件为私有，后续上传回收旧图', async t => {
   const h = fixture(t);

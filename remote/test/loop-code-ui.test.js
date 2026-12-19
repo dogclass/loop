@@ -1275,7 +1275,7 @@ test('带回改动必须有清单，预览和确认之间变了会话或版本�
     assert.equal(calls.length, step === 'apply' ? 2 : 1); assert.equal(calls[0].dryRun, true);
     assert.ok(calls.every(b => b.expectUpd === 7));
     if (['empty', 'preview'].includes(step)) assert.equal(dlg.length, 0);
-    else assert.match(dlg[0].text, /原处.*一.txt/);
+    else assert.match(dlg[0].html, /原处.*一.txt/);
     if (step === 'empty') assert.match(h.notices.at(-1)[0], /清单/);
   }
 });
@@ -1289,7 +1289,7 @@ test('删会话提醒独立副本和待发消息，取消、列表变化和错�
     h.add('cm-rowm', { dataset: { v: s1 } });
     h.ux.draftPut('code:' + s2, '另一份');
     await h.rowAct('row-del');
-    assert.match(dlg.text, /&lt;稿&gt;.*1 条待发.*独立副本.*改动会丢/); assert.equal(dlg.cancel, '保留');
+    assert.match(dlg.text, /「<稿>」.*1 条待发[^]*独立副本.*改动会丢/); assert.equal(dlg.html, undefined, '标题按纯文本交给 ask 转义'); assert.equal(dlg.cancel, '保留');
     if (mode === 'stale' || mode === 'cancel') assert.equal(sent, undefined);
     else assert.equal(sent.expectUpd, 1);
     assert.equal(h.CM.id, mode === 'ok' ? '' : s1);
@@ -3955,9 +3955,9 @@ test('安全撤回 S2：回到这里与编辑重来确认框（restore/merge/con
   // 1) 只有 restore：照旧列出，无 merge 标注、无冲突段、无 overwrite 勾选，老接口缺 how 也一致
   for (const files of [[{ path: 'a.js', st: 'M', how: 'restore' }], [{ path: 'a.js', st: 'M' }]]) {
     const r = await runCase({ mode: 'rewind', preview: { files }, answer: {} });
-    assert.match(r.asked.text, /这些文件会退回到这条消息发出之前/);
-    assert.match(r.asked.text, /M a\.js/);
-    assert.doesNotMatch(r.asked.text, /别处也改过|默认不动|文件都不会动/);
+    assert.match(r.asked.html, /这些文件会退回到这条消息发出之前/);
+    assert.match(r.asked.html, /M a\.js/);
+    assert.doesNotMatch(r.asked.html, /别处也改过|默认不动|文件都不会动/);
     assert.equal(r.asked.fields, undefined);
     assert.equal(r.calls.length, 1);
     assert.equal(Object.hasOwn(r.calls[0], 'overwrite'), false);
@@ -3970,9 +3970,9 @@ test('安全撤回 S2：回到这里与编辑重来确认框（restore/merge/con
       preview: { files: [{ path: 'a.js', st: 'M', how: 'restore' }, { path: 'b.js', st: 'M', how: 'merge' }] },
       answer: mode === 'edit' ? { rf: true } : {},
     });
-    assert.match(r.asked.text, /M a\.js<\/li>/);
-    assert.match(r.asked.text, /M b\.js（别处也改过，只撤本会话的改动）<\/li>/);
-    assert.doesNotMatch(r.asked.text, /默认不动|要强行退回请到电脑上操作/);
+    assert.match(r.asked.html, /M a\.js<\/li>/);
+    assert.match(r.asked.html, /M b\.js（别处也改过，只撤本会话的改动）<\/li>/);
+    assert.doesNotMatch(r.asked.html, /默认不动|要强行退回请到电脑上操作/);
   }
 
   // 3) 带 conflicts：另起一段 + 默认不勾勾选框；不勾不带 overwrite，勾了才带 overwrite
@@ -3982,16 +3982,16 @@ test('安全撤回 S2：回到这里与编辑重来确认框（restore/merge/con
       conflicts: [{ path: 'c.js', st: 'M', why: '同一处被别处改过' }, { path: 'd.js', st: 'A', why: '这一轮缺快照' }],
     };
     const unchecked = await runCase({ mode, preview, answer: mode === 'edit' ? { rf: true, overwrite: false } : { overwrite: false } });
-    assert.match(unchecked.asked.text, /这几个文件之后被别处改过，和本会话的改动分不开，默认不动：/);
-    assert.match(unchecked.asked.text, /M c\.js（同一处被别处改过）/);
-    assert.match(unchecked.asked.text, /A d\.js（这一轮缺快照）/);
+    assert.match(unchecked.asked.html, /这几个文件之后被别处改过，和本会话的改动分不开，默认不动：/);
+    assert.match(unchecked.asked.html, /M c\.js（同一处被别处改过）/);
+    assert.match(unchecked.asked.html, /A d\.js（这一轮缺快照）/);
     const owField = unchecked.asked.fields.find((f) => f.name === 'overwrite');
     assert.ok(owField, '电脑端有冲突时必须提供强行退回勾选框');
     assert.equal(owField.type, 'checkbox');
     assert.equal(owField.label, '这几个也强行退回（会丢掉别处的改动）');
     assert.equal(owField.value, false, '默认必须不勾');
     assert.equal(Object.hasOwn(unchecked.calls[0], 'overwrite'), false, '不勾时请求不能带 overwrite');
-    assert.doesNotMatch(unchecked.asked.text.replace(/<[^>]+>/g, ' '), /\b(?:overwrite|conflicts|merge|restore|expectUpd|kept|undo)\b/i);
+    assert.doesNotMatch(unchecked.asked.html.replace(/<[^>]+>/g, ' '), /\b(?:overwrite|conflicts|merge|restore|expectUpd|kept|undo)\b/i);
 
     const checked = await runCase({ mode, preview, answer: mode === 'edit' ? { rf: true, overwrite: true } : { overwrite: true } });
     assert.deepEqual(checked.calls[0].overwrite, ['c.js', 'd.js'], '勾了之后请求里必须带所有冲突路径');
@@ -4001,9 +4001,9 @@ test('安全撤回 S2：回到这里与编辑重来确认框（restore/merge/con
   for (const mode of ['rewind', 'edit']) {
     const preview = { files: [], conflicts: [{ path: 'only.js', st: 'M', why: '改了同一行' }] };
     const noOw = await runCase({ mode, preview, answer: { overwrite: false } });
-    assert.match(noOw.asked.text, /文件都不会动，只退对话记录/);
-    assert.match(noOw.asked.text, /这几个文件之后被别处改过，和本会话的改动分不开，默认不动：/);
-    assert.match(noOw.asked.text, /M only\.js（改了同一行）/);
+    assert.match(noOw.asked.html, /文件都不会动，只退对话记录/);
+    assert.match(noOw.asked.html, /这几个文件之后被别处改过，和本会话的改动分不开，默认不动：/);
+    assert.match(noOw.asked.html, /M only\.js（改了同一行）/);
     assert.equal(noOw.asked.fields.length, 1);
     assert.equal(noOw.asked.fields[0].value, false);
     assert.equal(Object.hasOwn(noOw.calls[0], 'overwrite'), false);
@@ -4020,9 +4020,9 @@ test('安全撤回 S2：回到这里与编辑重来确认框（restore/merge/con
   ]) {
     const ph = await runCase({ mode: 'rewind', preview, answer: { overwrite: true }, phone: true });
     assert.equal(ph.asked.fields, undefined, '手机模式不得出现强行退回勾选框');
-    assert.match(ph.asked.text, /要强行退回请到电脑上操作/);
+    assert.match(ph.asked.html, /要强行退回请到电脑上操作/);
     assert.equal(Object.hasOwn(ph.calls[0], 'overwrite'), false, '手机模式请求不得带 overwrite');
-    if (!preview.files.length) assert.match(ph.asked.text, /文件都不会动，只退对话记录/);
+    if (!preview.files.length) assert.match(ph.asked.html, /文件都不会动，只退对话记录/);
   }
 });
 
@@ -4159,8 +4159,8 @@ test('安全撤回 S2：撤销这一轮确认框文案与 409 冲突清单提示
 
   // 1 个冲突（app.js 的 e.data.conflicts 形状）
   const r1 = await runTurn(Object.assign(new Error('冲突'), { status: 409, data: { conflicts: ['src/a.js'] } }));
-  assert.match(r1.asked.text, /别处也改过的文件会尽量只撤这一轮的改动；分不开的会提示冲突，这时一个都不动。/);
-  assert.doesNotMatch(r1.asked.text, /之后别的轮次也改过同一个文件的话/);
+  assert.match(r1.asked.html, /别处也改过的文件会尽量只撤这一轮的改动；分不开的会提示冲突，这时一个都不动。/);
+  assert.doesNotMatch(r1.asked.html, /之后别的轮次也改过同一个文件的话/);
   assert.equal(r1.notice[1], 'err');
   assert.match(r1.notice[0], /src\/a\.js/);
   assert.doesNotMatch(r1.notice[0], /等 \d+ 个/);
@@ -4197,9 +4197,9 @@ test('安全撤回 S2：文件名和原因含 HTML 特殊字符时只按纯文�
   h.CM.sess = detail(s1, { upd: 1, canRevert: true, turnsCount: 1, totalMsgs: 2, msgs: [{ n: 1, role: 'user', text: 'hi' }] });
   h.add('cm-input', { value: '' });
   await h.rewind(1);
-  assert.doesNotMatch(asked.text, /<img\b|<script\b|<b>conflict/i, '接口返回的文件名和原因绝不能原样拼进 HTML');
-  assert.match(asked.text, /&lt;img src=x onerror=alert\(1\)&gt;&amp;&quot;a&quot;\.js/);
-  assert.match(asked.text, /&lt;b&gt;conflict\.js&lt;\/b&gt;（&lt;script&gt;boom\(\)&lt;\/script&gt;）/);
+  assert.doesNotMatch(asked.html, /<img\b|<script\b|<b>conflict/i, '接口返回的文件名和原因绝不能原样拼进 HTML');
+  assert.match(asked.html, /&lt;img src=x onerror=alert\(1\)&gt;&amp;&quot;a&quot;\.js/);
+  assert.match(asked.html, /&lt;b&gt;conflict\.js&lt;\/b&gt;（&lt;script&gt;boom\(\)&lt;\/script&gt;）/);
 });
 
 test('安全撤回 S2 回归 #1：冲突清单超过 12 个时完整展示（不截断），非冲突退回清单仍只列前 12 个', async () => {
@@ -4218,11 +4218,11 @@ test('安全撤回 S2 回归 #1：冲突清单超过 12 个时完整展示（不
   h.add('cm-input', { value: '' });
   await h.rewind(1);
   // 全部 15 个冲突文件都必须展示，第 13~15 个不能漏掉
-  for (let i = 1; i <= 15; i++) assert.match(asked.text, new RegExp(`M conflict-${i}\\.js（原因${i}）`), `应展示第 ${i} 个冲突文件`);
+  for (let i = 1; i <= 15; i++) assert.match(asked.html, new RegExp(`M conflict-${i}\\.js（原因${i}）`), `应展示第 ${i} 个冲突文件`);
   // 非冲突文件清单仍保留前 12 个 + 「…还有 3 个」
-  assert.match(asked.text, /M normal-12\.js/);
-  assert.doesNotMatch(asked.text, /M normal-13\.js/);
-  assert.match(asked.text, /…还有 3 个/);
+  assert.match(asked.html, /M normal-12\.js/);
+  assert.doesNotMatch(asked.html, /M normal-13\.js/);
+  assert.match(asked.html, /…还有 3 个/);
   assert.equal(calls[0].overwrite.length, 15);
   assert.equal(calls[0].overwrite[14], 'conflict-15.js');
 });
@@ -4445,9 +4445,9 @@ test('安全撤回 S2 回归 #7：removedMsgs/removedTurns 非非负整数或含
       } else {
         await h.rewind(1);
       }
-      assert.doesNotMatch(asked.text, /<img\b|onerror|NaN|-3|1\.5/i, `非法计数值 ${String(bad)} 不得原样拼进 HTML`);
-      assert.match(asked.text, / 0 条消息/, `非法计数值 ${String(bad)} 应按 0 显示`);
-      if (mode === 'rewind') assert.match(asked.text, /（0 轮）/);
+      assert.doesNotMatch(asked.html, /<img\b|onerror|NaN|-3|1\.5/i, `非法计数值 ${String(bad)} 不得原样拼进 HTML`);
+      assert.match(asked.html, / 0 条消息/, `非法计数值 ${String(bad)} 应按 0 显示`);
+      if (mode === 'rewind') assert.match(asked.html, /（0 轮）/);
     }
   }
 
@@ -4551,8 +4551,8 @@ test('S1 对接：冲突带 noOverwrite 时不给勾、不放进 overwrite，清
   for (const mode of ['rewind', 'edit']) {
     const r = await s1Rewind({ mode, preview: mixed, answer: mode === 'edit' ? { rf: true, overwrite: true } : { overwrite: true } });
     assert.ok(r.asked.fields.some((f) => f.name === 'overwrite'), '有能强行退回的冲突时照旧给勾选框');
-    assert.match(r.asked.text, /l\.js（符号链接不自动撤回，不能强行退回）/);
-    assert.match(r.asked.text, /c\.js（第 1 轮之后被改过）<\/li>/);
+    assert.match(r.asked.html, /l\.js（符号链接不自动撤回，不能强行退回）/);
+    assert.match(r.asked.html, /c\.js（第 1 轮之后被改过）<\/li>/);
     assert.deepEqual(r.calls[0].overwrite, ['c.js'], 'noOverwrite 的路径不放进 overwrite');
   }
 
@@ -4561,14 +4561,14 @@ test('S1 对接：冲突带 noOverwrite 时不给勾、不放进 overwrite，清
   for (const mode of ['rewind', 'edit']) {
     const r = await s1Rewind({ mode, preview: onlyHard, answer: { overwrite: true } });
     assert.equal(r.asked.fields, undefined, '没有能强行退回的冲突时不出勾选框');
-    assert.match(r.asked.text, /文件都不会动，只退对话记录/);
+    assert.match(r.asked.html, /文件都不会动，只退对话记录/);
     assert.equal(r.calls[0].revertFiles, false);
     assert.equal(Object.hasOwn(r.calls[0], 'overwrite'), false);
   }
 
   // 手机上也不提「要强行退回请到电脑上操作」（到电脑上也退不了）
   const ph = await s1Rewind({ preview: onlyHard, phone: true });
-  assert.doesNotMatch(ph.asked.text, /要强行退回请到电脑上操作/);
+  assert.doesNotMatch(ph.asked.html, /要强行退回请到电脑上操作/);
 });
 
 test('S1 对接：撤回 / 编辑重来出错时按 rollback、undo、undoSaveFailed 说清结果', async () => {

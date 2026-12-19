@@ -5,6 +5,7 @@
 // ============================================================================
 const fs = require('fs');
 const path = require('path');
+const { writeJson, writeText } = require('../remote/jsonfile.js');
 const { winToast } = require('./win-toast.js');
 const { sshEnv } = require('../remote/platform/ssh-env.js'); // ssh 只带白名单环境（12-10 防封 S1）
 const net = require('net');
@@ -510,10 +511,10 @@ module.exports = function ops(ctx) {
         if (seen[f.p] === f.m && fs.existsSync(dest)) continue;
         const buf = await agentRaw('/chats/file?p=' + encodeURIComponent(f.p));
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest + '.tmp', buf); fs.renameSync(dest + '.tmp', dest);
+        if (!writeText(dest, buf, { preserveMode: true })) throw new Error('聊天记录保存失败：' + dest);
         seen[f.p] = f.m; cs.added++;
       }
-      fs.writeFileSync(CS_FILE, JSON.stringify(seen));
+      if (!writeJson(CS_FILE, seen, undefined, { preserveMode: true })) throw new Error('聊天同步进度保存失败');
       cs.err = ''; cs.lastOk = Date.now();
       if (cs.added) log(`聊天记录同步：新增/更新 ${cs.added} 份 → ${csDir()}`);
     } catch (e) { cs.err = e.message; } finally { cs.busy = false; }

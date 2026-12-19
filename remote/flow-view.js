@@ -16,15 +16,34 @@ function preview(full) {
   const patch = full.slice(0, limit);
   return { patch, previewCut: patch.length < full.length || patch.split('\n', 3001).length > 3000 };
 }
+// 这两种项目设置会在下一次从真目录启动 Code 时生效。也识别账号目录和 Windows 写法。
+const CODE_SETTINGS = /(?:^|[\\/])(?:\.claude[^\\/]*[\\/]settings[^\\/]*\.json|\.mcp\.json)[ .]*$/i;
+const SETTINGS_RISK = '改了项目的 Claude 设置或 MCP 配置';
+const LINK_RISK = '补丁里有符号链接';
+
+// Git 新增、改类型、改链接目标时的文件头不同。纯重命名可能根本不写 mode，另查 --raw 清单。
+function mergeBlock(files = [], patch = '') {
+  if (Buffer.isBuffer(patch)) patch = patch.toString();
+  if (files.some(f => String(f.mode) === '120000') ||
+      /(?:^|\n)(?:new (?:file )?mode|index [a-f0-9]+\.\.[a-f0-9]+) 120000\r?(?:\n|$)/.test(patch)) return LINK_RISK;
+  if (files.some(f => CODE_SETTINGS.test(f.path) || f.from && CODE_SETTINGS.test(f.from))) return SETTINGS_RISK;
+  // 老单和节点回执再对照实际合入的字节。只认 Git 文件头，不能把正文里的示例误判成配置。
+  for (const m of patch.matchAll(/(?:^|\n)(?:diff --git |(?:rename|copy) (?:from|to) )([^\n]+)/g)) {
+    if (CODE_SETTINGS.test(m[1].replace(/"?\r?$/, ''))) return SETTINGS_RISK;
+  }
+  return '';
+}
+
 // --raw --numstat -z -p 一次读取工作区。两份 NUL 分隔的清单之后是空字段和完整补丁。
-function fileList(header) {
+function fileList(header, forMerge = false) {
   const rows = header.toString().split('\0'), files = new Map(), blobs = [];
   let i = 0;
   while (rows[i]?.startsWith(':')) {
-    const [, , before, after, status] = rows[i++].split(' '), st = status[0];
+    const [, mode, before, after, status] = rows[i++].split(' '), st = status[0];
     const from = 'RC'.includes(st) ? rows[i++] : '';
     const name = rows[i++];
-    files.set(name, { file: { st, path: name, ...(from && { from }) }, before, after });
+    // 纯改名的补丁没有 mode 行，合入清单必须保留目标是链接这一事实。
+    files.set(name, { file: { st, path: name, ...(from && { from }), ...(forMerge && mode === '120000' && { mode }) }, before, after });
   }
   const result = [];
   while (rows[i]) {
@@ -36,14 +55,43 @@ function fileList(header) {
   }
   return { fileList: result, blobs };
 }
-async function patchPreview(bin, args, opts) {
+// 工作区补丁可能远大于预览额度。先按 Git 文件头筛选，再截断，避免前面一份大私密文件挤掉公开内容。
+function patchWriter(headers, write) {
+  const marker = Buffer.from('\ndiff --git ');
+  let pending = Buffer.alloc(0), show = null;
+  return bytes => {
+    if (!bytes) { if (show) write(pending); return; }
+    const data = pending.length ? Buffer.concat([pending, bytes]) : bytes;
+    let start = 0;
+    while (start < data.length) {
+      if (show === null) {
+        const end = data.indexOf(10, start);
+        if (end < 0 && data.length - start <= limit) break; // 文件头跨块
+        show = end >= 0 && headers.get(data.toString('utf8', start, end));
+      }
+      const next = data.indexOf(marker, start);
+      // 最后几个字节可能是跨块的分隔串，下一块一起判断。
+      const stop = next < 0 ? Math.max(start, data.length - marker.length + 1) : next + 1;
+      if (show) write(data.subarray(start, stop));
+      start = stop;
+      if (next < 0) break;
+      show = null;
+    }
+    pending = data.subarray(start);
+  };
+}
+async function patchPreview(bin, args, opts, visible) {
   const child = spawn(bin, args, { windowsHide: true, ...opts, stdio: ['ignore','pipe','ignore'] });
   const done = new Promise((resolve, reject) => {
     child.on('error', reject);
     child.on('close', code => code === 0 ? resolve() : reject(Error('无法读取 Git 差异')));
   });
   const hash = crypto.createHash('sha256'), chunks = [], headers = [];
-  let remaining = limit * 4 + 4, files, lastNul = false;
+  let remaining = limit * 4 + 4, files, lastNul = false, filter;
+  const write = bytes => {
+    if (remaining > 0) chunks.push(bytes.subarray(0, remaining));
+    remaining -= bytes.length;
+  };
   await Promise.all([done, (async () => {
     for await (let bytes of child.stdout) {
       if (!files) {
@@ -54,12 +102,17 @@ async function patchPreview(bin, args, opts) {
         }
         if (!splitDelimiter) headers.push(bytes.subarray(0, boundary));
         files = fileList(Buffer.concat(headers));
+        if (visible) {
+          const selected = require('./flow-file.js').selectPatch(files.fileList, visible);
+          files.fileList = selected.fileList;
+          filter = patchWriter(selected.headers, write);
+        }
         bytes = bytes.subarray(splitDelimiter ? 1 : boundary + 2);
       }
       hash.update(bytes);
-      if (remaining > 0) chunks.push(bytes.subarray(0, remaining));
-      remaining -= bytes.length;
+      if (remaining > 0) (filter || write)(bytes);
     }
+    filter?.();
   })()]);
   const result = preview(Buffer.concat(chunks).toString('utf8'));
   return { ...result, ...(files || { fileList: [], blobs: [] }), sha256: hash.digest('hex') };
@@ -100,7 +153,7 @@ async function checkBinary(blobs, root, bin, flags, opts, sensitive) {
     finally { if (child.exitCode === null) child.kill(); }
   }
 }
-async function readView(root, scope, sha, { bin = 'git', env = process.env, redact = redactStyle, sensitive = () => false } = {}) {
+async function readView(root, scope, sha, { bin = 'git', env = process.env, redact = redactStyle, sensitive = () => false, visible } = {}) {
   checkScope(scope, sha);
   if (['job', 'round', 'upto'].includes(scope)) throw Error('本单请读取任务补丁');
   if (!root || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) throw Error('项目目录不存在');
@@ -123,18 +176,19 @@ async function readView(root, scope, sha, { bin = 'git', env = process.env, reda
   const refs = [...(rev ? [rev] : []), '--'];
   try {
     const [result, log, untracked] = await Promise.all([
-      patchPreview(bin, [...flags, ...diff, '--raw', '--no-abbrev', '--numstat', '-z', '-p', '--binary', '--src-prefix=a/', '--dst-prefix=b/', ...refs], opts),
+      patchPreview(bin, [...flags, ...diff, '--raw', '--no-abbrev', '--numstat', '-z', '-p', '--binary', '--src-prefix=a/', '--dst-prefix=b/', ...refs], opts, visible),
       head ? run(['log', '-30', '-z', '--format=%H%x00%s%x00%at%x00%an', head, '--']) : '',
       scope === 'work' ? run(['ls-files', '--others', '--exclude-standard', '-z']) : '',
     ]);
     const { blobs, ...view } = result;
-    await checkBinary(blobs, fs.realpathSync(root), bin, flags, opts, sensitive);
-    if (/-----BEGIN [^-]*PRIVATE KEY-----/.test(view.patch)) throw Error('项目差异含私密字段');
+    const shown = visible && new Set(view.fileList.map(f => f.path));
+    await checkBinary(shown ? blobs.filter(b => shown.has(b.file.path)) : blobs, fs.realpathSync(root), bin, flags, opts, sensitive);
+    if (/-----BEGIN [^-]*PRIVATE KEY-----/.test(view.patch) || visible && sensitive(view.patch)) throw Error('项目差异含私密字段');
     const fields = log.split('\0'), commits = [];
     for (let i = 0; fields[i]; i += 4) commits.push({ sha: fields[i], subject: redact(fields[i+1]), at: Number(fields[i+2])*1000, author: redact(fields[i+3]) });
     for (const f of view.fileList) { f.path = redact(f.path); if (f.from) f.from = redact(f.from); }
     return { scope, ...view, patch: redact(view.patch), commits,
-      ...(scope === 'work' && { untracked: untracked.split('\0').filter(Boolean).slice(0, 200).map(redact) }) };
+      ...(scope === 'work' && { untracked: untracked.split('\0').filter(p => p && (!visible || visible(p))).slice(0, 200).map(redact) }) };
   } catch (e) { throw Error(e.message === '项目差异含私密字段' ? e.message : '无法读取项目差异'); }
 }
 
@@ -221,7 +275,7 @@ async function stageTree(git, work, base, excludes, exact, normalizeEol, notice)
 const diffTrees = ['diff', '--no-ext-diff', '--no-textconv', '-M', '--src-prefix=a/', '--dst-prefix=b/'];
 async function treeFiles(git, base, tree) {
   const header = await git([...diffTrees, '--raw', '--no-abbrev', '--numstat', '-z', base, tree, '--']);
-  return fileList(header);
+  return fileList(header, true);
 }
 async function treePatch(git, base, tree, exact) {
   const { fileList: files, blobs } = await treeFiles(git, base, tree);
@@ -325,4 +379,4 @@ async function pruneRefs(git, keep) {
       await git(['update-ref', '--no-deref', '-d', ref, oid]);
   }
 }
-module.exports = { checkScope, preview, readView, roundStyle, stageTree, treePatch, checkpoint, packRounds, boundRounds, dropRound, verified, pinCommit, pruneRefs, secretRound };
+module.exports = { CODE_SETTINGS, SETTINGS_RISK, LINK_RISK, mergeBlock, checkScope, preview, readView, fileList, roundStyle, stageTree, treePatch, checkpoint, packRounds, boundRounds, dropRound, verified, pinCommit, pruneRefs, secretRound };

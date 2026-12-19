@@ -72,14 +72,24 @@ if grep -Eq ':(6085|6086)\s|:(6080|6081|59[0-9]{2})\s.*(selkies|python|websockif
 fi
 
 say "2/6 口令"
+gen_alnum() {
+  local len=$1 out="" chunk=""
+  while [ "${#out}" -lt "$len" ]; do
+    chunk=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' || true)
+    out="${out}${chunk}"
+  done
+  out="${out:0:$len}"
+  [ "${#out}" -eq "$len" ] || { echo "!! 随机口令生成失败（长度不足 $len）" >&2; return 1; }
+  printf '%s' "$out"
+}
 install -d -m 700 "$CONF" "$APP/stream"
 # 部署和手动换钥都写 local.json；从读取旧钥到写完配置，使用 desktop.sh 的串流操作锁。
 exec 9<"$APP/stream"
 flock -x 9
 [ -s "$CONF/token" ] || { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$CONF/token"; echo; }
-[ -s "$CONF/vnc.pass" ] || { head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 8 >"$CONF/vnc.pass"; }
+[ -s "$CONF/vnc.pass" ] || gen_alnum 8 >"$CONF/vnc.pass"
 # 远程桌面视频的纠错通道（UDP）用的密钥，本机经 SSH 拿到
-[ -s "$CONF/fec.key" ] || { head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 20 >"$CONF/fec.key"; }
+[ -s "$CONF/fec.key" ] || gen_alnum 20 >"$CONF/fec.key"
 chmod 600 "$CONF/token" "$CONF/vnc.pass" "$CONF/fec.key"
 install -d -m 700 "$HOME/.vnc"
 # 两种工具写出的格式相同。优先 vncpasswd：从标准输入读，其他进程从命令行看不到密码。
@@ -88,10 +98,15 @@ if command -v vncpasswd >/dev/null; then vncpasswd -f <"$CONF/vnc.pass" >"$HOME/
 elif command -v x11vnc >/dev/null; then x11vnc -storepasswd "$(cat "$CONF/vnc.pass")" "$HOME/.vnc/passwd" >/dev/null 2>&1
 else : >"$HOME/.vnc/passwd"; fi
 chmod 600 "$HOME/.vnc/passwd"
-# 本机程序连上隧道时读这个文件拿口令（只经 SSH 传输）
-printf '{"token":"%s","vnc":"%s","fec":"%s","agentPort":7690,"ttydPort":7681,"novncPort":6080,"streamPort":6081,"fecPort":60996}\n' \
-  "$(cat "$CONF/token")" "$(cat "$CONF/vnc.pass")" "$(cat "$CONF/fec.key")" >"$CONF/local.json"
-chmod 600 "$CONF/local.json"
+# 本机程序连上隧道时读这个文件拿口令（只经 SSH 传输）；同目录临时文件原子替换
+(
+  local_tmp=$(mktemp "$CONF/.local.json.XXXXXXXX")
+  trap 'rm -f -- "$local_tmp"' EXIT
+  printf '{"token":"%s","vnc":"%s","fec":"%s","agentPort":7690,"ttydPort":7681,"novncPort":6080,"streamPort":6081,"fecPort":60996}\n' \
+    "$(cat "$CONF/token")" "$(cat "$CONF/vnc.pass")" "$(cat "$CONF/fec.key")" >"$local_tmp"
+  chmod 600 "$local_tmp"
+  mv -f -- "$local_tmp" "$CONF/local.json"
+)
 exec 9<&-
 echo "口令在 $CONF（600）"
 
@@ -201,7 +216,26 @@ if [ ! -x "$NODE22/bin/node" ]; then
   V=$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c "import json,sys; print(next(r['version'] for r in json.load(sys.stdin) if r['version'].startswith('v22.') and r.get('lts')))")
   case "$(uname -m)" in aarch64) NA=arm64 ;; *) NA=x64 ;; esac
   echo "下载 Node $V（工作台用；系统没有 Node 18+ 时管理接口也用它）"
-  install -d "$NODE22" && curl -fsSL "https://nodejs.org/dist/$V/node-$V-linux-$NA.tar.xz" | tar -xJ -C "$NODE22" --strip-components=1
+  (
+    install -d "$APP"
+    NODE_TMP=$(mktemp -d "$APP/.node22.XXXXXXXX")
+    trap 'rm -rf -- "$NODE_TMP"' EXIT
+    curl -fsSL "https://nodejs.org/dist/$V/node-$V-linux-$NA.tar.xz" | tar -xJ -C "$NODE_TMP" --strip-components=1
+    "$NODE_TMP/bin/node" --version >/dev/null
+    if [ -e "$NODE22" ]; then
+      NODE_OLD="${NODE22}.old.$$"
+      rm -rf -- "$NODE_OLD"
+      mv -- "$NODE22" "$NODE_OLD"
+      if mv -- "$NODE_TMP" "$NODE22"; then
+        rm -rf -- "$NODE_OLD"
+      else
+        mv -- "$NODE_OLD" "$NODE22" || true
+        exit 1
+      fi
+    else
+      mv -- "$NODE_TMP" "$NODE22"
+    fi
+  )
 fi
 # 管理接口：系统 Node 18+ 就用系统的（个人版一直是这样），否则用上面这份
 NODE_BIN=/usr/bin/node

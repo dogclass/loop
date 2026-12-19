@@ -13,6 +13,7 @@ const { writeJson, readJson } = require('./jsonfile.js');
 const MIN = 60e3, H = 60 * MIN, TZ = 8 * H;
 const WIN = [2, 7]; // 北京时间 [开始, 结束) 点
 const MAX_DIRS = 20, YIELD_MS = 5 * MIN, LOW_QUOTA = 10;
+const SIGNAL_MAX_RETRIES = 3, SIGNAL_BACKOFF_BASE = 60e3;
 const BAD = new Set(['fail', 'timeout', 'missing', 'error']);
 
 const bjHour = (t) => new Date(t + TZ).getUTCHours();
@@ -117,7 +118,34 @@ function make(o) {
     if (st.signalRun && signal) {
       // 先保存本轮结果。中途退出后仍可用相同事件 id 将余下的单送完。
       if (!save()) throw Error('巡检结果保存失败');
-      for (const item of patrolSignals(st, o.publicSignalText)) await signal(item);
+      const day = bjDay(t);
+      if (st.signalRetryDay && st.signalRetryDay !== day) {
+        st.signalRetryDay = day;
+        st.signalRetries = 0;
+        delete st.signalNextAt;
+      }
+      try {
+        for (const item of patrolSignals(st, o.publicSignalText)) await signal(item);
+        delete st.signalNextAt;
+        delete st.signalFailed;
+        delete st.signalError;
+      } catch (e) {
+        if (st.signalRetryDay !== day) { st.signalRetryDay = day; st.signalRetries = 0; }
+        st.signalRetries = (st.signalRetries || 0) + 1;
+        const maxRetries = Math.max(1, Number(o.signalMaxRetries) || SIGNAL_MAX_RETRIES);
+        if (st.signalRetries >= maxRetries) {
+          st.signalFailed = true;
+          st.signalError = String(e.message || e).slice(0, 160);
+          delete st.signalNextAt;
+          st.done = true;
+          save();
+          o.beat && o.beat('patrol-signal', false, `巡检交单连续失败 ${st.signalRetries} 次，已放弃本轮交单：${st.signalError}`);
+          return;
+        }
+        st.signalNextAt = t + SIGNAL_BACKOFF_BASE * (2 ** (st.signalRetries - 1));
+        save();
+        throw e;
+      }
     }
     const left = st.skipped;
     st.done = true; save();
@@ -134,12 +162,18 @@ function make(o) {
     if (!force && o.enabled && !o.enabled()) return null;
     if (running) return { running: true };
     const t = now(), day = bjDay(t);
-    if (st?.signalRun && !st.done) {
+    if (!force && st?.signalRun && !st.done) {
+      if (st.signalRetryDay && st.signalRetryDay !== day) {
+        st.signalRetryDay = day;
+        st.signalRetries = 0;
+        delete st.signalNextAt;
+      }
+      if ((st.signalNextAt || 0) > t) return null;
       running = true;
       try { await finish(t); return st; } finally { running = false; }
     }
     if (force) {
-      if (!st || st.done || st.day !== day) st = { day, startedAt: t, items: {} };
+      if (!st || st.done || st.day !== day || st.signalRun) st = { day, startedAt: t, items: {} };
       st.force = true; st.yieldUntil = 0; save(); // 今晚这轮还没完就接着它查，查过的不重跑
     }
     if (!st || (st.day !== day && !(st.force && !st.done))) { // 手动触发的那轮跨了零点也接着查完
@@ -197,4 +231,4 @@ function acked(st, now, within, short = (p) => p) {
     .map((x) => ({ kind: 'patrol', id: x.cwd, title: '夜间巡检：' + itemText(x, short), ackAt: x.ackAt }));
 }
 
-module.exports = { make, classify, summary, needs, acked, lowQuota, inWindow, bjDay, WIN, MAX_DIRS, YIELD_MS };
+module.exports = { make, classify, summary, needs, acked, lowQuota, inWindow, bjDay, WIN, MAX_DIRS, YIELD_MS, SIGNAL_MAX_RETRIES, SIGNAL_BACKOFF_BASE };

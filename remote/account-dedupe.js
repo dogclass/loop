@@ -130,6 +130,11 @@ function service({ HOME, CONF_DIR, NAME_RE, names, homeOf, slotPaths, current, b
     let pid = procs(dir, tool);
     if (pid && reapBeforeRemove && canReap(tool)) { await reap({ tool, slot }); pid = procs(dir, tool); }
     if (pid) throw fail(409, '还有程序在用这个号（进程 ' + pid + '，多半是没关的登录终端），先关掉再移除');
+    // reap 期间可能已切换当前账号或被新任务占用，rename 前复查一次
+    if (slot === 'default' || slot === current(tool)) throw fail(409, '不能移除 default 或当前账号');
+    const inUseAfter = busy(tool, slot);
+    if (inUseAfter) throw fail(409, inUseAfter + '正在使用此账号');
+    if (!realDir(dir) || !names(tool).includes(slot)) throw fail(409, '账号不存在或是保留目录');
     const keeper = preview(tool).accounts.find((a) => a.slot === slot)?.duplicateOf;
     if (duplicateOf != null && keeper !== duplicateOf) throw fail(409, '重复关系已变化，请刷新后重新确认');
 

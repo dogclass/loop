@@ -49,7 +49,7 @@ async function flAskPlace(pa, title = '这单放在哪个子项目？') {
     return [c.id, c.label, summary, why];
   });
   if (!options.length) { toast('这个文件夹里还没认出子项目，过一两分钟再试', 'err'); return ''; }
-  const v = await ask(title, { text: esc(pa.why || '还不确定这一单该放在哪里') + '，请点选一个后再继续：', fields: [{ name: 'place', type: 'radio', required: true, label: '选择要处理的子项目', options, value: '' }], ok: '就放这里' });
+  const v = await ask(title, { text: (pa.why || '还不确定这一单该放在哪里') + '，请点选一个后再继续：', fields: [{ name: 'place', type: 'radio', required: true, label: '选择要处理的子项目', options, value: '' }], ok: '就放这里' });
   return (v && v.place) || '';
 }
 async function loadFlow(background = false) {
@@ -911,7 +911,7 @@ async function flNoteDialog(id, d, pick, clicked) {
   const lines = String(pick.code).split('\n');
   let v;
   try {
-    v = await ask(pick.i2 !== pick.i ? '给选中的几行写批注' : '给这一行写批注', { text: `<code>${esc(where)}</code><br><code>${lines.slice(0, 12).map((l) => esc(l.slice(0, 200))).join('<br>')}${lines.length > 12 ? '<br>…' : ''}</code>`, fields: [{ name: 'text', type: 'textarea', maxChars: 2000, label: '意见（最多 2000 个字符，对方会看到选中的几行和你的话）', value: old ? old.text : '', placeholder: '例如：这里别写死，用配置里的值' }], ok: '保存' });
+    v = await ask(pick.i2 !== pick.i ? '给选中的几行写批注' : '给这一行写批注', { html: `<code>${esc(where)}</code><br><code>${lines.slice(0, 12).map((l) => esc(l.slice(0, 200))).join('<br>')}${lines.length > 12 ? '<br>…' : ''}</code>`, fields: [{ name: 'text', type: 'textarea', maxChars: 2000, label: '意见（最多 2000 个字符，对方会看到选中的几行和你的话）', value: old ? old.text : '', placeholder: '例如：这里别写死，用配置里的值' }], ok: '保存' }); // guard:ok 每行代码逐行 esc 过
   } finally { FL.sel = { id, i: clicked }; }
   const now = FL.detail[id];
   if (!v) return flRedetail(id);
@@ -1201,7 +1201,7 @@ Object.assign(ACTS, {
   'fl-rework': async (b) => {
     const id = b.dataset.id, L = flNotes(id), origin = flOrigin(id);
     if (L.some((n) => flIsStale(n, FL.detail[id]))) return toast('有批注是对着旧版改动写的，先删掉后重新选行', 'err');
-    const v = await ask(`带着 ${L.length} 条批注返工？`, { text: L.map((n, k) => `${k + 1}. <code>${esc(n.file)}:${n.line}${n.end && n.end !== n.line ? '-' + n.end : ''}</code> ${esc(n.text)}`).join('<br>'), fields: [{ name: 'note', type: 'textarea', maxChars: 4000, label: '整体意见（可空，最多 4000 个字符）', placeholder: '例如：顺便把测试也补上' }], ok: '返工' });
+    const v = await ask(`带着 ${L.length} 条批注返工？`, { html: L.map((n, k) => `${esc(k + 1)}. <code>${esc(n.file)}:${esc(n.line)}${n.end && n.end !== n.line ? '-' + esc(n.end) : ''}</code> ${esc(n.text)}`).join('<br>'), fields: [{ name: 'note', type: 'textarea', maxChars: 4000, label: '整体意见（可空，最多 4000 个字符）', placeholder: '例如：顺便把测试也补上' }], ok: '返工' }); // guard:ok 结束行号 esc 过
     if (!v || !origin.valid()) return;
     if (L !== flNotes(id) || L.some(n => flIsStale(n, FL.detail[id]))) return toast('批注或改动变了，请核对后再发。', 'err');
     const r = await flSendNotes(id, { note: v.note });
@@ -1219,7 +1219,7 @@ Object.assign(ACTS, {
     const v = await ask('添加节点', { fields: [{ name: 'name', label: '节点名', required: true }] });
     if (!v) return;
     const { token } = await vps('/flow/nodes', { method: 'POST', body: { action: 'add', name: v.name } });
-    const closed = ask('节点令牌只显示这一次', { text: '<code id="fl-token"></code> <button class="btn sm" type="button" id="fl-token-copy">复制</button>', ok: '已保存' });
+    const closed = ask('节点令牌只显示这一次', { html: '<code id="fl-token"></code> <button class="btn sm" type="button" id="fl-token-copy">复制</button>', ok: '已保存' });
     const field = $('#fl-token');
     field.textContent = token;
     $('#fl-token-copy').onclick = () => copyText(field.textContent);
@@ -1251,7 +1251,7 @@ Object.assign(ACTS, {
     const pair = await crypto.subtle.generateKey({ ...alg, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) }, false, ['encrypt','decrypt']);
     const pub = await crypto.subtle.exportKey('spki', pair.publicKey);
     await call('login-codex', { loginPublic: btoa(String.fromCharCode(...new Uint8Array(pub))) });
-    const closed = ask('在 ' + name + ' 登录 Codex', { text: '<p id="fl-device">等待执行机提供用户码…</p>', ok: '关闭' });
+    const closed = ask('在 ' + name + ' 登录 Codex', { html: '<p id="fl-device">等待执行机提供用户码…</p>', ok: '关闭' });
     const field = $('#fl-device');
     let open = true;
     Promise.resolve(closed).finally(() => { open = false; field.textContent = ''; });
@@ -1569,7 +1569,7 @@ Object.assign(ACTS, {
     const w = editing ? editing.when : { kind: 'daily', at: '09:00', days: [] };
     const freq0 = w.kind === 'every' ? 'every' : (w.days || []).join() === '1,2,3,4,5' ? 'work' : (w.days || []).join() === '0,6' ? 'weekend' : 'daily';
     const v = await ask(editing ? `更新定时任务「${editing.title}」` : '存成定时任务', {
-      text: '到点按上面表单的设置自动派一单（时间按北京时间）。连续失败 3 次会自动停用。<br>填了检查命令就只在检查没通过时派单（没填验收命令就拿它验收），连续几次派单都没修好会停用。' + (FL.mode === 'write' ? '<br>可改文件的定时任务默认先等你批准再合并（表单里的勾选为准）。' : '')
+      html: '到点按上面表单的设置自动派一单（时间按北京时间）。连续失败 3 次会自动停用。<br>填了检查命令就只在检查没通过时派单（没填验收命令就拿它验收），连续几次派单都没修好会停用。' + (FL.mode === 'write' ? '<br>可改文件的定时任务默认先等你批准再合并（表单里的勾选为准）。' : '')
         + (FL.mode === 'write' && !$('#fl-verify').value.trim() && FL.st?.verifyFirst !== false ? '<br><b>注意：表单里没填验收命令。</b>下面检查命令也不填、这个目录又没存过验收命令的话，到点派的单会被拦下（自动派的写单必须带验收），连着几次就停用了。' : ''),
       fields: [
         { name: 'title', label: '名字', value: editing ? editing.title : prompt.split('\n')[0].slice(0, 40) },
@@ -2174,8 +2174,8 @@ Object.assign(ACTS, {
     const why = (d.risk || []).map(flRisk).join('；');
     // 手机首屏右滑过来的（12-16 定案 6）：确认框留着防误批，只说一句人话和要改什么，不出 64 位指纹
     const v = b.dataset.slide
-      ? await ask('确定让它改文件吗？', { text: flApproveWhat(d) + (why ? `<br><span class="small muted">${why}</span>` : ''), ok: '确定改', cancel: '再看看' })
-      : await ask('把这版改动合并到真目录？', { text: `${esc(d.title)}<br>${why ? why + '<br>' : ''}完整补丁指纹（SHA-256） <code>${esc(d.sha256)}</code><br>还没看过改动的话，先打开任务详情。`, ok: '合并' });
+      ? await ask('确定让它改文件吗？', { html: flApproveWhat(d) + (why ? `<br><span class="small muted">${why}</span>` : ''), ok: '确定改', cancel: '再看看' }) // guard:ok why 是 flRisk 逐条 esc 过的
+      : await ask('把这版改动合并到真目录？', { html: `${esc(d.title)}<br>${why ? why + '<br>' : ''}完整补丁指纹（SHA-256） <code>${esc(d.sha256)}</code><br>还没看过改动的话，先打开任务详情。`, ok: '合并' }); // guard:ok why 是 flRisk 逐条 esc 过的
     if (!v) return;
     b.confirmed?.(); // 滑轨这时才从「等你确认…」换成「正在提交…」
     const r = await vps('/flow/action', { method: 'POST', body: { id, action: 'approve', sha256: d.sha256 } });
@@ -2360,7 +2360,7 @@ Object.assign(ACTS, {
   },
   'fl-tpl-run': async () => {
     const t = FL_TPL.list.find((x) => x.id === $('#fl-tpl').value); if (!t) return;
-    const v = await ask(`按模板「${t.name}」派单`, { text: `<b>${esc(t.job.executor)}</b> · ${t.job.mode === 'write' ? '可改文件' : '只读'} · <code>${esc(t.job.cwd)}</code>${t.job.verify ? ' · 验收 <code>' + esc(t.job.verify) + '</code>' : ''}<br><span class="small">${esc(t.job.prompt.slice(0, 300))}</span><br><span class="small muted">用的是存好的模板；表单里改过的内容不算，要用改过的请点「派单」。</span>`, fields: [{ name: 'extra', label: '这次补充（可空，拼在任务说明后面）', placeholder: '例如：重点看登录那块' }], ok: '派单' });
+    const v = await ask(`按模板「${t.name}」派单`, { html: `<b>${esc(t.job.executor)}</b> · ${t.job.mode === 'write' ? '可改文件' : '只读'} · <code>${esc(t.job.cwd)}</code>${t.job.verify ? ' · 验收 <code>' + esc(t.job.verify) + '</code>' : ''}<br><span class="small">${esc(t.job.prompt.slice(0, 300))}</span><br><span class="small muted">用的是存好的模板；表单里改过的内容不算，要用改过的请点「派单」。</span>`, fields: [{ name: 'extra', label: '这次补充（可空，拼在任务说明后面）', placeholder: '例如：重点看登录那块' }], ok: '派单' }); // guard:ok 验收命令 esc 过
     if (!v) return;
     const body = { action: 'run', id: t.id, extra: v.extra };
     // 和派单按钮一样：写单没带验收、目录也没存过就问一次（选的命令只用这一次）
@@ -2447,7 +2447,7 @@ Object.assign(ACTS, {
     const { id, sha256 } = b.dataset; const d = FL.detail[id] || {};
     if (Array.isArray(d.fileList) && d.fileList.length === 0) return toast('这一单没有改任何文件，无需批准。');
     const msg = (($('#fl-cm-' + id) || {}).value || d.commitMsg || d.title || '').trim();
-    if (!(await ask('合并并提交？', { text: `先把改动合进 <code>${esc(d.cwd || '')}</code>，再用以下提交信息记录本单已批准的补丁：<br><b>${esc(msg)}</b><br><span class="small muted">要改提交信息就先在详情里改好再点。</span>`, ok: '合并并提交' }))) return;
+    if (!(await ask('合并并提交？', { html: `先把改动合进 <code>${esc(d.cwd || '')}</code>，再用以下提交信息记录本单已批准的补丁：<br><b>${esc(msg)}</b><br><span class="small muted">要改提交信息就先在详情里改好再点。</span>`, ok: '合并并提交' }))) return;
     const r = await vps('/flow/action', { method: 'POST', body: { id, action: 'approve', sha256, commit: msg } });
     if (r.status !== 'applied') flApplyToast(r);
     else if (r.commitError) toast('合并了，但提交没成功：' + r.commitError, 'err');
@@ -2487,7 +2487,7 @@ Object.assign(ACTS, {
     const id = b.dataset.id; const d = FL.detail[id] || {}, node = flOnNode(d);
     const part = (d.revertedFiles || []).length, left = Math.max(0, (d.fileList || []).length - part);
     const ok = await ask(part ? `把剩下的 ${left} 个文件恢复到这一单之前？` : '恢复到这一单之前？', {
-      text: (part ? `已经按文件恢复过 ${part} 个，这次只恢复还没恢复的；全部恢复完这一单才算恢复完成。<br>` : '') + (node
+      html: (part ? `已经按文件恢复过 ${esc(part)} 个，这次只恢复还没恢复的；全部恢复完这一单才算恢复完成。<br>` : '') + (node
         ? `要把「${esc(d.title || '')}」在 <b>${esc(flNodeLabel(d.node))}</b> 上改过的文件恢复到这一单之前吗？<br>你后来自己改的内容会保留：如果这些文件后来又被你改过，系统会停下提醒，不会直接覆盖。`
         : `要把「${esc(d.title || '')}」在 <code>${esc(d.cwd || '')}</code> 里改过的文件恢复到这一单之前吗？<br>你后来自己改的内容会保留：遇到冲突会自动停下并在记录里列出文件，不会直接覆盖。`),
       ok: '恢复到这一单之前',
@@ -2507,7 +2507,7 @@ Object.assign(ACTS, {
     const id = b.dataset.id, f = b.dataset.f; const d = FL.detail[id] || {}, node = flOnNode(d);
     const last = (d.fileList || []).length - (d.revertedFiles || []).length <= 1;
     const ok = await ask('只恢复这个文件？', {
-      text: `把 <code>${esc(f)}</code> 恢复到「${esc(d.title || '')}」之前的样子，这一单其它文件不动。<br>`
+      html: `把 <code>${esc(f)}</code> 恢复到「${esc(d.title || '')}」之前的样子，这一单其它文件不动。<br>`
         + `你后来自己改的内容会保留：如果 ${esc(flNodeLabel(d.node))} 上这个文件后来又被你改过，系统会停下提醒，不会直接覆盖。`
         + (last ? '<br>这是最后一个没恢复的文件，恢复完这一单就算全部恢复。' : ''),
       ok: '恢复这个文件',
@@ -2528,8 +2528,8 @@ Object.assign(ACTS, {
     if (!R.ids.length) return toast('这一轮没有可恢复的改动');
     const byId = new Map(R.members.map((m) => [m.id, m]));
     const title = (x) => (byId.get(x) || {}).title || x;
-    const list = R.ids.map((x, k) => { const m = byId.get(x) || {}; return `${k + 1}. ${esc(m.title || x)} · ${m.files || 0} 个文件 <span class="jv-add">+${m.add || 0}</span> <span class="jv-del">−${m.del || 0}</span>${m.appliedAt ? ' · ' + esc(flAgo(m.appliedAt)) + '生效' : ''}`; }).join('<br>');
-    if (!(await ask(`把这一轮的 ${R.ids.length} 单都恢复到改之前？`, { text: `按时间从新到旧逐单恢复；如果哪一单里你后来自己改过内容，会停下并保留你后来改的内容，已恢复的保留。<br><br>${list}`, ok: '全部恢复' }))) return;
+    const list = R.ids.map((x, k) => { const m = byId.get(x) || {}; return `${k + 1}. ${esc(m.title || x)} · ${Number(m.files) || 0} 个文件 <span class="jv-add">+${Number(m.add) || 0}</span> <span class="jv-del">−${Number(m.del) || 0}</span>${m.appliedAt ? ' · ' + esc(flAgo(m.appliedAt)) + '生效' : ''}`; }).join('<br>');
+    if (!(await ask(`把这一轮的 ${R.ids.length} 单都恢复到改之前？`, { html: `按时间从新到旧逐单恢复；如果哪一单里你后来自己改过内容，会停下并保留你后来改的内容，已恢复的保留。<br><br>${list}`, ok: '全部恢复' }))) return; // guard:ok list 里的标题、时间都 esc 过
     let r;
     try { r = await vps('/flow/action', { method: 'POST', body: { id, action: 'revert-round', sha256: R.roundHash } }); }
     catch (e) {
@@ -2702,7 +2702,7 @@ Object.assign(ACTS, {
     // 内置流程没有自己的目录：用派单表单里的目录当默认；验收命令空着 = 用目录保存的
     const extra = p.builtin ? [{ name: 'cwd', label: '目录', required: true, value: ($('#fl-cwd') && $('#fl-cwd').value.trim()) || '' },
       { name: 'verify', label: '验收命令（空着就用这个目录保存的）', placeholder: '例如：npm test' }] : [];
-    const v = await ask(`运行流程「${p.name}」？`, { text: p.text.map(esc).join('<br>') + (p.builtin ? '<br><span class="small muted">需求写清接口（文件、函数、命令、输入输出）：测试只按需求写，写不清的会列在「需求要补」里。</span>' : ''), ok: '运行', fields: [...(p.needPrompt ? [{ name: 'prompt', label: '这次的需求（执行者看不到别的上下文，写清楚）', required: true }] : []), ...extra] });
+    const v = await ask(`运行流程「${p.name}」？`, { html: p.text.map(esc).join('<br>') + (p.builtin ? '<br><span class="small muted">需求写清接口（文件、函数、命令、输入输出）：测试只按需求写，写不清的会列在「需求要补」里。</span>' : ''), ok: '运行', fields: [...(p.needPrompt ? [{ name: 'prompt', label: '这次的需求（执行者看不到别的上下文，写清楚）', required: true }] : []), ...extra] });
     if (!v) return;
     await vps('/flow/pipes', { method: 'POST', body: { action: 'run', id: p.id, prompt: v.prompt, ...(p.builtin && { cwd: v.cwd, verify: v.verify }) } });
     toast('已开始', 'ok'); await loadPipes(); loadFlow();
@@ -2846,18 +2846,18 @@ async function fcAllow(btn) {
       const bad = c.checks.find((x) => x.bad), wide = c.checks.filter((x) => x.wide);
       if (bad) return toast(`「${bad.rule}」${bad.bad}，请用「挑选加入」`, 'err');
       if (wide.length) return toast(`有 ${wide.length} 条范围太大（${wide[0].rule}：${wide[0].wide}），请用「挑选加入」逐条确认`, 'err');
-      const v = await ask('加入 Claude 命令白名单', { text: '加入后 Claude 用这些命令不再问你：<br>' + d.rules.map((r) => `<code>${esc(r)}</code>`).join('<br>') + note, fields: [fileField], ok: '加入' });
+      const v = await ask('加入 Claude 命令白名单', { html: '加入后 Claude 用这些命令不再问你：<br>' + d.rules.map((r) => `<code>${esc(r)}</code>`).join('<br>') + note, fields: [fileField], ok: '加入' });
       if (!v) return;
       return await fcAllowSend(v.file, d.rules, false);
     }
     const have = new Set(c.allow);
     const rows = c.checks.map((x, i) => `<label class="fc-pick${x.wide ? ' wide' : ''}${x.bad ? ' bad' : ''}"><input type="checkbox" data-rule="${i}" ${x.bad ? 'disabled' : x.wide ? '' : 'checked'}> <code>${esc(x.rule)}</code>${have.has(x.rule) ? ' <span class="small muted">已有</span>' : ''}${x.wide ? ` <span class="small">⚠ ${esc(x.wide)}</span>` : ''}${x.bad ? ` <span class="small">✕ ${esc(x.bad)}</span>` : ''}</label>`).join('');
-    const v = await ask('挑选加入白名单', { text: `勾上的规则加入后 Claude 用这些命令不再问你。标 ⚠ 的范围太大，默认不勾。${note}<span class="fc-picks">${rows}</span>`, fields: [fileField], ok: '加入勾选的' });
+    const v = await ask('挑选加入白名单', { html: `勾上的规则加入后 Claude 用这些命令不再问你。标 ⚠ 的范围太大，默认不勾。${note}<span class="fc-picks">${rows}</span>`, fields: [fileField], ok: '加入勾选的' }); // guard:ok note 是常量，rows 里的规则 esc 过
     if (!v) return;
     const picked = [...document.querySelectorAll('#dlg-body [data-rule]:checked')].map((x) => c.checks[Number(x.dataset.rule)]);
     if (!picked.length) return toast('没有勾选规则', 'err');
     const wide = picked.filter((x) => x.wide);
-    if (wide.length && !await ask('确认放行大范围规则', { text: '这几条放行后，Claude 不经你同意就能做范围很大的操作：<br>' + wide.map((x) => `<code>${esc(x.rule)}</code>：${esc(x.wide)}`).join('<br>'), ok: '我确认，加入' })) return;
+    if (wide.length && !await ask('确认放行大范围规则', { html: '这几条放行后，Claude 不经你同意就能做范围很大的操作：<br>' + wide.map((x) => `<code>${esc(x.rule)}</code>：${esc(x.wide)}`).join('<br>'), ok: '我确认，加入' })) return;
     await fcAllowSend(v.file, picked.map((x) => x.rule), wide.length > 0);
   } catch (e) { toast(friendlyErr(e), 'err'); }
 }

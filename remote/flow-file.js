@@ -49,9 +49,26 @@ function gitName(value, quoteHigh) {
   }
   return quoted ? '"' + escaped + '"' : escaped;
 }
+function patchHeaders(entry) {
+  return [true, false].map(q => 'diff --git ' + gitName('a/' + (entry.from || entry.path), q) + ' ' + gitName('b/' + entry.path, q));
+}
+// 只放行和公开文本清单唯一对应的文件头。重命名两端都要查，二进制文件只保留统计。
+function selectPatch(files, visible) {
+  const fileList = [], headers = new Map();
+  for (const f of files) {
+    if (!f?.path) continue;
+    const show = visible(f.path) && (!f.from || visible(f.from));
+    if (show) fileList.push(f);
+    for (const h of new Set(patchHeaders(f))) {
+      const key = Buffer.from(h, 'latin1').toString();
+      headers.set(key, !headers.has(key) && show && !f.bin);
+    }
+  }
+  return { fileList, headers };
+}
 function patchBlock(bytes, entry) {
   const lines = bytes.toString('latin1').split(/^(?=diff --git )/m);
-  const headers = [true, false].map(q => 'diff --git ' + gitName('a/' + (entry.from || entry.path), q) + ' ' + gitName('b/' + entry.path, q));
+  const headers = patchHeaders(entry);
   const matches = lines.filter(block => headers.includes(block.split('\n', 1)[0]));
   if (matches.length !== 1) throw badPatch('找不到唯一的文件块');
   return matches[0];
@@ -472,7 +489,7 @@ function service({ dir, nodes, isRemote, localControl, env, changed, snapshotGit
   }
 
   // 就地微调（2e ③ I4）：单子状态门槛在 flow.js 查，这里管文件这一层；节点单交给节点按它自己的合并记录再核一遍
-  async function editFile(j, name, { text, sha }) {
+  async function editFile(j, name, { text, sha, windowProof }) {
     const req = request(j, name, null);
     if (req.source !== 'disk') throw fault(409, '批准合并后才能微调');
     if (!editable(name)) throw fault(400, '这种文件不能在这里改（只支持 .md / .markdown / .txt / .srt / .json）');
@@ -481,7 +498,7 @@ function service({ dir, nodes, isRemote, localControl, env, changed, snapshotGit
     if (isRemote(j)) {
       if (typeof text !== 'string' || privateOutput(text) || sensitive(text)) throw fault(typeof text === 'string' ? 403 : 400, typeof text === 'string' ? '内容含私密字段，不保存' : '内容无效');
       if (Buffer.byteLength(text) > TEXT_MAX) throw large();
-      const r = await nodes().fileEdit(j, { path: name, entry: req.entry, sha, text, commit: j.commit || '', hash: j.sha256 });
+      const r = await nodes().fileEdit(j, { path: name, entry: req.entry, sha, text, windowProof, commit: j.commit || '', hash: j.sha256 });
       const hex = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
       if (r?.path !== name || !hex(r.sha256) || r.before !== sha || ![r.add, r.del, r.size].every(Number.isSafeInteger)) throw fault(400, '节点微调回执不符');
       return { path: name, sha256: r.sha256, before: r.before, size: r.size, add: r.add, del: r.del, ...(r.same && { same: true }) };
@@ -492,4 +509,4 @@ function service({ dir, nodes, isRemote, localControl, env, changed, snapshotGit
 
   return { previewArchive, previewFile, refreshPreviewList, kickPreviewList, editFile };
 }
-module.exports = { service, live, liveList, sourceOf, request, relative, read, applyHunks, patchBlock, fault, secret, archiveBase, fromNode, writeText, editable, EDIT_EXT };
+module.exports = { service, live, liveList, sourceOf, request, relative, read, applyHunks, patchBlock, selectPatch, fault, secret, archiveBase, fromNode, writeText, editable, EDIT_EXT };

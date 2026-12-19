@@ -5,14 +5,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const execFile = require('node:util').promisify(require('node:child_process').execFile);
-const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('./helpers/wait-for.js');
 const flow = require('../flow');
 
 // 要真的 bwrap 沙箱和 /usr/bin/git：只在 Linux 上跑（VPS / CI），本机 Windows 跳过
 const { noSandbox } = require('./fixtures/sandbox.js');
 test('派单、验收与定时检查的隔离边界', { skip: noSandbox() }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpsc-isolation-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const write = (name, contents) => {
     const file = path.join(dir, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -93,15 +93,10 @@ fi
     assert.equal(rc, 200, data.error);
     return data;
   };
-  async function until(read, done) {
-    const end = Date.now() + 15000;
-    while (Date.now() < end) {
-      const data = await read();
-      if (done(data)) return data;
-      await delay(25);
-    }
-    assert.fail('等待任务状态超时');
-  }
+  const until = (read, done) => waitFor(async () => {
+    const data = await read();
+    return done(data) ? data : null;
+  }, { timeout: 15000, step: 25, message: '等待任务状态超时' });
   const job = { cwd: path.join(repo, 'sub'), executor: 'codex', account: 'test', prompt: '测试', retries: 0, needs_approval: true };
   const dispatch = async (fields) => {
     const { id } = await success('jobs', { ...job, ...fields });
@@ -195,8 +190,8 @@ exec sleep 600
     assert.ok(Date.now() - started < 12000, '应在空闲上限后不久结束');
   });
   assert.deepEqual(fs.readdirSync(path.join(dir, '.cache/vpsc-flow')), []);
-  // 等最后一次延迟保存完成，再释放测试目录。
-  await delay(400);
+  // 立即完成延迟保存并取消防抖定时器，再释放测试目录。
+  api._t.saveNow();
 });
 
 test('登录文件与依赖按已打开的 fd 只读挂载，改换文件名不改变 fd', { skip: process.platform !== 'linux' }, (t) => {

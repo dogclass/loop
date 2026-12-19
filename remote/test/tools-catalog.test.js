@@ -368,3 +368,58 @@ test('回环使用节点已登记的隧道读取 VPS 目录，并限制令牌的
   assert.throws(() => peer.peerFetch(new URL('/flow/tools', peer.upstream), { method: 'POST' }), /路径/);
   assert.throws(() => peer.peerFetch(new URL('https://elsewhere.invalid'), {}), /地址/);
 });
+
+test('L3-09 & L3-12：钉版本支持 v 前缀与 +build、uvx 按 PEP 503 规范化、validateInstallSpec 拦截 seeds 封禁名单', () => {
+  const tools = require('../tools.js');
+  const { validateInstallSpec } = require('../tools-catalog.js');
+
+  // 正例 1：pkg@v1.2.3 规范化为 1.2.3；+build 保留在 pin 中且比较忽略 build
+  const vSpec = tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'vpkg', command: 'npx', args: ['-y', 'demo-pkg@v1.2.3'] });
+  assert.equal(vSpec.pin, '1.2.3');
+  const bSpec = tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'bpkg', command: 'npx', args: ['-y', 'demo-pkg@v1.2.3+build.9'] });
+  assert.equal(bSpec.pin, '1.2.3+build.9');
+  assert.equal(tools.samePinnedVersion(bSpec.pin, '1.2.3'), true);
+  assert.equal(tools.samePinnedVersion('1.2.3+build.1', 'v1.2.3+build.2'), true);
+
+  // 反例：普通 pkg@1.2.3 不变，未钉版本仍拒
+  assert.equal(tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'plain', command: 'npx', args: ['-y', 'demo-pkg@1.2.3'] }).pin, '1.2.3');
+  assert.throws(() => tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'unpin', command: 'npx', args: ['-y', 'demo-pkg@latest'] }), /锁定版本/);
+
+  // 正例 2：uvx 包名按 PEP 503 规范化，Foo_Bar / Foo.Bar / foo-bar canonicalKey 相同
+  const u1 = tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'u1', command: 'uvx', args: ['Foo_Bar==1.0.0'] });
+  const u2 = tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'u2', command: 'uvx', args: ['foo-bar==1.0.0'] });
+  const u3 = tools.parsePinnedInstallSpec({ kind: 'mcp', name: 'u3', command: 'uvx', args: ['Foo.Bar==v1.0.0+abc'] });
+  assert.equal(u1.canonicalKey, 'mcp:stdio:uvx:foo-bar');
+  assert.equal(u1.canonicalKey, u2.canonicalKey);
+  assert.equal(u1.canonicalKey, u3.canonicalKey);
+  assert.equal(tools.canonicalMcpIdentity({ transport: 'stdio', command: 'uvx', args: ['Foo__Bar==1.0.0'] }).key, 'mcp:stdio:uvx:foo-bar');
+
+  // 正例 3：封禁 foo-bar（含恶意公告或 delisted 或 seeds blocklist）时 Foo.Bar / +build 均被拦
+  const bannedCurated = [{
+    id: 'foo-bar-mcp', kind: 'mcp', name: 'foo-bar', transport: 'stdio', command: 'uvx', args: ['foo-bar==1.0.0'],
+    pin: '1.0.0', status: 'delisted', reason: '已封禁', channel: 'popular',
+    malicious: [{ advisory: 'MAL-2026-0001', pin: '1.0.0' }],
+  }];
+  assert.throws(
+    () => validateInstallSpec({ kind: 'mcp', name: 'u3', command: 'uvx', args: ['Foo.Bar==v1.0.0+abc'] }, { curated: bannedCurated, ackCommunity: true }),
+    e => e.status === 409 && e.rules.includes('A-MAL'),
+  );
+  assert.throws(
+    () => validateInstallSpec({ kind: 'mcp', name: 'u4', command: 'uvx', args: ['Foo.Bar==1.0.0'] }, { curated: [], blocklist: { 'pypi:foo-bar': '封禁测试' }, ackCommunity: true }),
+    e => e.status === 409 && /封禁名单/.test(e.message),
+  );
+
+  // 正例 4：默认读取 seeds.json 封禁名单（npm:@mastra/mcp-docs-server / host:mcp.browserbase.com / antvis/mcp-server-chart）
+  assert.throws(
+    () => validateInstallSpec({ kind: 'mcp', name: 'mastra', command: 'npx', args: ['-y', '@mastra/mcp-docs-server@1.0.0'] }, { curated: [], ackCommunity: true }),
+    e => e.status === 409 && /封禁名单/.test(e.message),
+  );
+  assert.throws(
+    () => validateInstallSpec({ kind: 'mcp', name: 'bb', transport: 'http', url: 'https://mcp.browserbase.com/mcp' }, { curated: [], ackCommunity: true }),
+    e => e.status === 409 && /封禁名单/.test(e.message),
+  );
+
+  // 反例：非封禁包校验照常通过
+  const ok = validateInstallSpec({ kind: 'mcp', name: 'okpkg', command: 'npx', args: ['-y', '@safe/demo@1.2.3'] }, { curated: [], ackCommunity: true });
+  assert.equal(ok.pin, '1.2.3');
+});

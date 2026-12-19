@@ -257,7 +257,7 @@
     let p = projects().find(x => target ? 't:local-pc/' + x.id === target : dir && (norm(x.path) === norm(dir) || 'local-pc/' + x.id === dir));
     if ((target || output) && !p) return toast('找不到原来的文件夹，请重新选择。', 'err');
     if (!p && (dir || !projects().length)) {
-      if (dir && !await ask('添加这个视频文件夹？', { text: esc(dir) + '<br>添加后就能从这里选视频。', ok: '添加文件夹' })) return;
+      if (dir && !await ask('添加这个视频文件夹？', { text: dir + '\n添加后就能从这里选视频。', ok: '添加文件夹' })) return;
       if (!current()) return;
       const value = await window.lpAddProject(dir || undefined);
       if (!value || !current()) return;

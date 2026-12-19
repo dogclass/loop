@@ -24,7 +24,7 @@ test('回环连接前保留标题栏，功能读取失败留在重试页，重�
 });
 
 test('本机断线、窗口失效、超时说清下一步，保留服务的具体错误', async () => {
-  const h = fixture(); h.part('app.js', 'async function api(', '// 操作记录');
+  const h = fixture({ location: { hostname: 'localhost' } }); h.part('app.js', 'async function api(', '// 操作记录');
   assert.match(h.ctx.friendlyErr('请从启动器打开窗口', 401), /重新打开回环/);
   assert.match(h.ctx.friendlyErr('ECONNREFUSED', 502), /这台电脑/);
   assert.doesNotMatch(h.ctx.friendlyErr('timeout'), /VPS/);
@@ -367,6 +367,23 @@ test('两个异步操作争用同一个确认框时，只能确认眼前这一�
   closes.shift()(); assert.ok(await pending);
   const next = h.ctx.ask('删除会话');
   assert.equal(h.elements.get('dlg-title').textContent, '删除会话'); closes.shift()(); assert.equal(await next, null);
+});
+
+test('12-19 确认框正文 text 按纯文本显示、换行保留；要排版的显式传 html', async () => {
+  const h = fixture(), closes = [];
+  h.part('app.js', 'function ask(', 'const fmtBytes =');
+  h.add('dlg', { showModal() {}, addEventListener(name, f) { if (name === 'close') closes.push(f); } });
+  for (const id of ['dlg-title', 'dlg-ok', 'dlg-cancel', 'dlg-body']) h.add(id);
+  const body = () => h.elements.get('dlg-body').innerHTML;
+  const plain = h.ctx.ask('恢复？', { text: '它因为 <img src=x onerror=alert(1)> 被停用 & 备份\n第二行' });
+  assert.equal(body(), '<p>它因为 &lt;img src=x onerror=alert(1)&gt; 被停用 &amp; 备份<br>第二行</p>');
+  closes.shift()(); await plain;
+  const rich = h.ctx.ask('结束会话', { html: '结束 <b>甲</b>？' });
+  assert.equal(body(), '<p>结束 <b>甲</b>？</p>');
+  closes.shift()(); await rich;
+  const none = h.ctx.ask('改名');
+  assert.equal(body(), '');
+  closes.shift()(); await none;
 });
 
 test('首屏只报真挡路的问题：没装的 AI 不报「节点设置」，没装 Git 说人话', () => {

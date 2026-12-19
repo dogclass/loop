@@ -16,6 +16,7 @@ const { writeJson } = require('../jsonfile.js');
 const { testWindow } = require('./fixtures/window.js');
 const { agentServer } = require('./fixtures/agent-http.js');
 const { connect } = require('./fixtures/http-wire.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 const NOW = Date.parse('2026-12-09T04:00:00Z');
 const OLD_DATE = '2026-11-01T00:00:00Z';
@@ -336,11 +337,10 @@ test('三条通路（VPS、配对回环、独立回环）与异步体检、审�
   assert.equal((await callVps('/flow/tools', 'main', vpsSign({ action: 'nomination-approve', id: review2[0].id })))[0], 200);
   now += 22000000; // 过 6 小时缓存，触发回环重新从上游拉目录（后台刷新，等落盘后再查）
   await loop.handle('/flow/tools/catalog', 'GET', new URLSearchParams({ scope: 'own' }), () => ({}), 'console');
-  for (let i = 0; i < 40; i++) {
+  await waitFor(async () => {
     const [, after] = await loop.handle('/flow/tools/catalog', 'GET', new URLSearchParams({ scope: 'own' }), () => ({}), 'console');
-    if (after.total === 0) break;
-    await new Promise(r => setTimeout(r, 20));
-  }
+    return after.total === 0;
+  }, { timeout: 5000, step: 20 }).catch(() => {});
   const [, loopOwnAfter] = await loop.handle('/flow/tools/catalog', 'GET', new URLSearchParams({ scope: 'own' }), () => ({}), 'console');
   assert.equal(loopOwnAfter.total, 0, '公共目录收录后回环个人目录自动撤掉');
 

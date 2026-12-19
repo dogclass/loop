@@ -207,6 +207,11 @@ test('B2 中间失败保留已撤单、剩余单原样；VPS 单撤支持未签�
   assert.deepEqual(result.done,[three.id]); assert.equal(result.failed.id,two.id); assert.deepEqual(result.left,[one.id]);
   assert.equal(r.read('行.txt').toString(),'two\n'); assert.ok(!one.reverted && !two.reverted);
   put(file,original);
+  // 审计 A1-10：没在控制台窗口批准合入过的单，Claude（MCP）撤不了；窗口批过且补丁指纹没变的才放行
+  assert.equal((await a.action(two.id,'revert',{},false,'mcp'))[0],403);
+  two.windowApproved = { at:1, sha256:'f'.repeat(64) };
+  assert.equal((await a.action(two.id,'revert',{},false,'mcp'))[0],403);
+  two.windowApproved = { at:1, sha256:two.appliedHash || two.sha256 };
   assert.equal((await a.action(two.id,'revert',{},false,'mcp'))[0],200);
 });
 test('B1/B3 节点签名、旧节点、离线、撤销中互斥和超时后的成功回执', async t => {

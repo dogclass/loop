@@ -8,7 +8,154 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const { realInside } = require('./workbench.js');
+const { redactStyle } = require('./flow-private-output.js');
 const { spawn } = require('child_process');
+const readBytes = require('util').promisify(fs.read);
+
+// 按打开时的长度定位，只多读一个字节判断首行是否完整。整行截断才不会漏出凭证的后半截。
+async function readLogTail(file, limit = 400000) {
+  const fd = require('./platform/index.js').openNoFollow(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw Error('日志不是普通文件');
+    const size = Math.min(st.size, limit + 1), buf = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await readBytes(fd, buf, offset, size - offset, st.size - size + offset);
+      if (!bytesRead) throw Error('日志已截短，请刷新');
+      offset += bytesRead;
+    }
+    const start = size <= limit ? 0 : buf.indexOf(10) + 1;
+    if (size > limit && !start) return '';
+    const end = fs.fstatSync(fd).size === st.size ? size : buf.lastIndexOf(10) + 1;
+    return buf.toString('utf8', start, end);
+  } finally { fs.closeSync(fd); }
+}
+
+// 只报告本地包索引里的候选，不能把查询失败、截断或未知输出解释成零条。
+function updateError(text) {
+  if (/could not (?:get|acquire).*lock|unable to (?:acquire|lock)|lock-frontend|lock is held/i.test(text)) return '软件包锁被占用';
+  if (/failed to fetch|could not resolve|temporary failure resolving|index files failed|GPG error|NO_PUBKEY|\brepository\b.*(?:not signed|no longer|does not have|not valid|invalid|failed|expired)/i.test(text))
+    return '软件仓库访问或校验失败';
+  return '';
+}
+async function availableUpdates(run) {
+  const r = await run('apt', ['list', '--upgradable'], { timeout: 30000, env: { ...process.env, LC_ALL: 'C' } });
+  const unknown = reason => ({ all: null, security: null, reason: '未知，' + reason });
+  const problem = updateError(r.stderr);
+  if (problem || r.code !== 0 || /^[EW]:/m.test(r.stderr || '')) return unknown(problem || '读取软件包列表失败');
+  const lines = (r.stdout || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (!/^Listing\.\.\.(?: Done)?$/.test(lines.shift() || '')) return unknown('无法识别软件包列表');
+  let security = 0;
+  for (const line of lines) {
+    const row = /^\S+?\/(\S+)\s+\S+\s+\S+\s+\[upgradable from: .+\]$/.exec(line);
+    if (!row) return unknown('软件包列表不完整');
+    if (row[1].split(',').some(source => source.endsWith('-security'))) security++;
+  }
+  return { all: lines.length, security };
+}
+
+const UPGRADE_LOG = '/var/log/unattended-upgrades/unattended-upgrades.log';
+// 只提取固定的结论和时间，不把包含仓库地址、用户名等的原始报错传给页面。
+function upgradeHistory(text, now, prior = {}) {
+  // 日志可能在同一轮中途轮转。保留安装时间和未结束的错误，本轮结果必须取自当前文件。
+  let last = null, installed = prior.installed || '', failure = prior.failure;
+  for (const line of text.split('\n')) {
+    const m = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:[,.]\d+)?\s+(INFO|WARNING|ERROR|CRITICAL)\s+(.+)/.exec(line);
+    if (!m) continue;
+    const [, time, level, msg] = m;
+    const at = Date.parse(time.replace(' ', 'T'));
+    if (!Number.isFinite(at)) continue;
+    const error = updateError(msg);
+    if (error || level === 'ERROR' || level === 'CRITICAL') {
+      last = failure = { at, error: error || '自动安装失败' };
+    } else if (/^Starting unattended upgrades script/.test(msg)) {
+      failure = null;
+      last = { at, error: '本轮结果未知' };
+    } else if (failure) last = failure;
+    else if (/^All upgrades installed\s*$/.test(msg)) {
+      if (at <= now) installed = time;
+      last = { at, result: '本轮已安装更新' };
+    }
+    else if (/^No packages found that can be upgraded unattended/.test(msg)) last = { at, result: '本轮无可自动安装的更新' };
+  }
+  return { last, installed, failure };
+}
+async function automaticUpdates(run, tail, now) {
+  const [[enabled, timer, service], previous, text] = await Promise.all([
+    require('./platform/linux.js').upgradeUnits(run),
+    tail(UPGRADE_LOG + '.1').catch(() => ''),
+    tail(UPGRADE_LOG).catch(() => ''),
+  ]);
+  const { last, installed } = upgradeHistory(text, now, upgradeHistory(previous, now));
+  const stamp = Date.parse(timer.LastTriggerUSec);
+  const checked = Number.isFinite(stamp) ? new Date(stamp).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '未知';
+  const stale = t => now - t > 48 * 3600e3;
+  let reason;
+  if (['disabled', 'masked'].includes(enabled.stdout?.trim())) reason = '自动安全更新未启用';
+  else if (enabled.code !== 0 || enabled.stdout?.trim() !== 'enabled') reason = '自动安全更新启用状态未知';
+  else if (timer.LoadState !== 'loaded' || !timer.ActiveState || !timer.UnitFileState) reason = '定时器状态未知';
+  else if (timer.ActiveState !== 'active' || timer.UnitFileState !== 'enabled') reason = '定时器未启用或已停止';
+  else if (service.LoadState !== 'loaded' || !service.ActiveState || !service.Result || !service.ExecMainStatus) reason = '最近运行结果未知';
+  else if (service.ActiveState === 'failed' || service.Result !== 'success' || service.ExecMainStatus !== '0') reason = '最近运行失败';
+  else if (service.ActiveState !== 'inactive') reason = '运行尚未结束，结果未知';
+  else if (!Number.isFinite(stamp) || stamp > now) reason = '最近触发时间未知';
+  else if (stale(stamp)) reason = '定时器超过 48 小时未触发';
+  else if (!last || last.at > now) reason = '安装结果未知，请核对日志及读取权限';
+  else if (last.error) reason = last.error;
+  else if (stale(last.at)) reason = '超过 48 小时没有新的运行记录';
+  else if (last.at < Math.floor(stamp / 1000) * 1000) reason = '日志早于最近触发，本轮结果未知';
+  const proof = installed ? '最近成功安装 ' + installed + '（服务器时间）' : '未找到成功安装记录';
+  return { ok: !reason && Boolean(installed), detail: [reason || last.result, '最近触发 ' + checked, proof].join('，') };
+}
+
+async function updateHealth(run, { tail = readLogTail, stat = fsp.stat, now = Date.now(), available = () => availableUpdates(run) } = {}) {
+  const [updates, autoUpdates, reboot] = await Promise.all([
+    available(), automaticUpdates(run, tail, now),
+    stat('/var/run/reboot-required').then(() => true, e => e.code === 'ENOENT' ? false : null),
+  ]);
+  const pkgs = reboot ? await tail('/var/run/reboot-required.pkgs', 8192).catch(() => '') : '';
+  return { updates, autoUpdates, reboot, rebootPkgs: pkgs.split('\n').filter(Boolean).join('、') };
+}
+
+// 监听地址、主机防火墙、云规则是三个不同的证据来源。即使 UFW 中有允许行，也不能据此推断公网可达。
+async function networkHealth(run) {
+  const [{ listen, listenProblem }, ufw, sshd, recidive] = await require('./platform/linux.js').networkStatus(run);
+  const services = {
+    TCP: { 22: 'SSH 默认端口', 3001: '工作台', 3002: '工作台代理', 5900: '桌面', 6080: '桌面网页',
+      6081: '视频网页', 7681: '终端', 7690: '管理接口', 7695: '网关', 8384: '同步管理', 22000: '同步' },
+    UDP: { 60996: '视频纠错', 60997: '视频媒体', 22000: '同步 QUIC', 21027: '同步发现' },
+  };
+  const rows = [];
+  const add = (name, ok, detail, hint = '') => rows.push({ name, ok, detail, hint });
+  for (const protocol of ['TCP', 'UDP']) {
+    const sockets = listen.filter(x => x.protocol === protocol && (!x.loopback || protocol === 'UDP' && [22000, 21027].includes(x.port)));
+    const text = sockets.map(x => [x.family, x.addr, services[protocol][x.port]].filter(Boolean).join(' '));
+    const unexpected = sockets.some(x => protocol !== 'TCP' || x.port !== 22 || x.proc && x.proc !== 'sshd');
+    add(protocol + ' 监听范围', !listenProblem && !unexpected, [listenProblem, ...text].filter(Boolean).join('，') || '未发现非回环监听',
+      '检查非回环地址和同步 UDP，视频使用时单独核对来源限制。监听地址不能证明公网可达');
+  }
+  if (ufw.code !== 0 || ufw.stderr?.trim() || !/^Status: (?:active|inactive)\s*$/m.test(ufw.stdout)) {
+    add('主机防火墙 UFW', false, '未知，未取得有效状态', '请核对 UFW 是否可用及状态查询权限');
+  } else if (/^Status: inactive\s*$/m.test(ufw.stdout)) {
+    add('主机防火墙 UFW', false, '未启用', '请核对实际使用的主机防火墙和云端规则');
+  } else {
+    const rules = new Set();
+    for (const line of ufw.stdout.split('\n')) {
+      const m = /^\s*(\d+)(?::(\d+))?(?:\/udp)?\s+(\(v6\)\s+)?(ALLOW|DENY|REJECT|LIMIT)\b/.exec(line);
+      if (!m) continue;
+      for (const port of [60996, 60997]) if (+m[1] <= port && port <= +(m[2] || m[1]))
+        rules.add('UDP ' + port + (m[3] ? ' IPv6 ' : ' IPv4 ') + m[4]);
+    }
+    add('主机防火墙 UFW', null, '已启用，' + (rules.size ? '视频相关规则 ' + [...rules].join('、') : '未识别出视频 UDP 专项规则') + '，实际来源限制和优先级待核对');
+  }
+  for (const [name, r] of [['sshd', sshd], ['recidive', recidive]]) {
+    const known = r.code === 0 && !r.stderr?.trim() && r.stdout.split(/\r?\n/).some(s => s.trim() === 'Status for the jail: ' + name);
+    add('fail2ban ' + name, known, known ? '已读到运行状态' : '未知，无法确认运行状态', '请核对服务、规则和读取权限');
+  }
+  add('云防火墙', null, '未知，请在云服务商控制台核对安全组、来源及 IPv4 和 IPv6 规则');
+  return rows;
+}
 
 module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion, listSlotNames }) {
   const APP = path.join(HOME, 'vps-console');
@@ -107,7 +254,8 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     jobs[name] = j;
     // detached：自成一个进程组，超时时整组结束（只杀 bash 的话 npm 等子进程还在跑，任务一直显示没完）
     const p = spawn('bash', ['-c', cmd], { windowsHide: true, cwd: HOME, detached: true, env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' } });
-    const isApt = /\b(apt|apt-get|dpkg)\b/.test(cmd);
+    // 安装更新经 harden.sh 间接调用 apt，命令行上看不到包管理器。
+    const isApt = name === 'm:updates' || /\b(apt|apt-get|dpkg)\b/.test(cmd);
     const add = (d) => { j.log = (j.log + d).slice(-20000); };
     p.stdout.on('data', add); p.stderr.on('data', add);
     const kill = setTimeout(() => {
@@ -204,34 +352,31 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
 
   // ---------------------------------------------------------------- 环境监测
   async function env() {
-    const [ps, failed, ufailed, ss, f2b, last, t] = await Promise.all([
+    const [ps, failed, ufailed, sockets, f2b, last, t, redact] = await Promise.all([
       run('ps', ['-eo', 'pid,rss,pcpu,etimes,comm,args', '--sort=-rss', '--no-headers']),
       run('systemctl', ['--failed', '--no-legend', '--plain']),
       run('systemctl', ['--user', '--failed', '--no-legend', '--plain']),
-      run('ss', ['-ltnpH']),
+      require('./platform/linux.js').socketListeners(run),
       run('sudo', ['-n', 'fail2ban-client', 'status', 'sshd'], { timeout: 10e3 }),
       run('last', ['-n', '8', '-i', '-w'], { timeout: 10e3 }),
       tuning(),
+      logRedactor().catch(() => (s) => s),
     ]);
     const procs = ps.stdout.split('\n').filter(Boolean).slice(0, 10).map((l) => {
       const m = l.trim().match(/^(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\S+)\s+(.*)$/);
-      return m && { pid: +m[1], rss: +m[2] * 1024, cpu: +m[3], age: +m[4], comm: m[5], args: m[6].slice(0, 120) };
+      return m && { pid: +m[1], rss: +m[2] * 1024, cpu: +m[3], age: +m[4], comm: m[5], args: redactStyle(redact(m[6])).slice(0, 120) };
     }).filter(Boolean);
     const units = (s, scope) => s.stdout.split('\n').filter(Boolean).map((l) => ({ scope, unit: l.trim().split(/\s+/)[0] }));
-    const listen = ss.stdout.split('\n').filter(Boolean).map((l) => {
-      const parts = l.trim().split(/\s+/);
-      const proc = (l.match(/users:\(\("([^"]+)"/) || [])[1] || '';
-      return { addr: parts[3], proc };
-    });
     const f2bNum = (k) => Number((f2b.stdout.match(new RegExp(k + ':\\s*(\\d+)')) || [])[1]);
+    const jail = { banned: f2bNum('Currently banned'), total: f2bNum('Total banned'), failed: f2bNum('Currently failed') };
     const logins = last.stdout.split('\n').filter((l) => /^\S+\s+pts\//.test(l) && !/\s0\.0\.0\.0\s/.test(l)).slice(0, 6).map((l) => {
       const p = l.trim().split(/\s+/);
       return { user: p[0], from: p[2], when: p.slice(3, 7).join(' '), still: /still logged in/.test(l) };
     });
     const swappinessOk = t.swappiness != null && t.swappiness <= 30;
     return {
-      procs, failed: [...units(failed, 'system'), ...units(ufailed, 'user')], listen, tuning: t, swappinessOk,
-      fail2ban: f2b.code === 0 ? { banned: f2bNum('Currently banned'), total: f2bNum('Total banned'), failed: f2bNum('Currently failed') } : null,
+      procs, failed: [...units(failed, 'system'), ...units(ufailed, 'user')], ...sockets, tuning: t, swappinessOk,
+      fail2ban: f2b.code === 0 && !f2b.stderr?.trim() && Object.values(jail).every(Number.isFinite) ? jail : null,
       logins,
     };
   }
@@ -263,9 +408,9 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     return { list, size, keep: [...keep] };
   }
   async function maint() {
-    const [up, claudes, tmux, jd, units] = await Promise.all([
+    const [health, claudes, tmux, jd, units] = await Promise.all([
       // apt list 每次要 1–3 秒 CPU：查一次、缓存 10 分钟，总数和安全更新数都从这一份里数
-      cached('apt', 600e3, async () => (await sh('apt list --upgradable 2>/dev/null', { timeout: 30e3 })).stdout),
+      updateHealth(run, { available: () => cached('apt', 600e3, () => availableUpdates(run)) }),
       run('pgrep', ['-c', '-x', 'claude']),
       run('tmux', ['ls']),
       run('journalctl', ['--disk-usage']),
@@ -276,9 +421,6 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
         return { unit: u, label, state: kv.ActiveState, mem: Number.isFinite(mem) ? mem : null, since: kv.ActiveEnterTimestamp || '' };
       })),
     ]);
-    const reboot = fs.existsSync('/var/run/reboot-required');
-    let pkgs = '';
-    if (reboot) pkgs = (await fsp.readFile('/var/run/reboot-required.pkgs', 'utf8').catch(() => '')).split('\n').filter(Boolean).join('、');
     const sizes = await cached('du', 120e3, async () => ({
       npm: await duOf(path.join(HOME, '.npm')),
       paste: await duOf(path.join(LOG_DIR, 'paste')),
@@ -289,8 +431,7 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     const jm = jd.stdout.match(/take up ([\d.]+)([KMGT]?)/);
     const journal = jm ? Number(jm[1]) * ({ '': 1, K: 1024, M: 2 ** 20, G: 2 ** 30, T: 2 ** 40 }[jm[2]]) : null;
     return {
-      updates: { all: (up.match(/upgradable/g) || []).length, security: (up.match(/^.*-security.*$/gm) || []).length },
-      reboot, rebootPkgs: pkgs,
+      ...health,
       claudeProcs: parseInt(claudes.stdout, 10) || 0,
       tmux: tmux.code === 0 ? tmux.stdout.split('\n').filter(Boolean).length : 0,
       sizes: { ...sizes, journal }, units, jobs: Object.fromEntries(Object.entries(jobs).filter(([k]) => k.startsWith('m:')).map(([k, j]) => [k.slice(2), { at: j.at, done: j.done, code: j.code, log: tail(j.log) }])),
@@ -350,35 +491,33 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
       return Object.entries(j.mcpServers || {}).map(([name, v]) => ({ name, type: v.type || (v.command ? 'stdio' : ''), url: v.url || null, command: v.command ? [v.command, ...(v.args || [])].join(' ') : null }));
     } catch { return []; }
   }
-  async function editMcp(slot, fn) {
-    let f = mcpFile(slot);
-    try { f = await fsp.realpath(f); } catch { /* 还不存在 */ } // 是软链接就改它指向的文件，别把链接换成普通文件
-    const readJ = async () => {
-      try { return JSON.parse(await fsp.readFile(f, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return {}; throw new Error('读配置失败：' + e.message); }
-    };
-    // 读完马上写，窗口只有几毫秒，尽量不覆盖 claude 刚写的内容
-    const apply = async () => {
-      const j = await readJ();
-      j.mcpServers = j.mcpServers || {};
+  function mcpEditor(file, name, fn) {
+    const config = require('./file-update.js').mcpConfig(file);
+    const value = j => JSON.stringify(j.mcpServers?.[name] ?? null);
+    let original;
+    const apply = () => value(config.edit(j => {
+      // 其他键可以合并。重试时若同一项也被改过，交由用户确认。
+      original ??= value(j);
+      if (value(j) !== original) throw Error('同名 MCP 配置正在被别的程序改，请稍后再试');
+      j.mcpServers ||= {};
       fn(j.mcpServers);
-      const tmp = f + '.vpsc-tmp';
-      await fsp.writeFile(tmp, JSON.stringify(j, null, 2), { mode: 0o600 });
-      await fsp.rename(tmp, f);
-      return JSON.stringify(j.mcpServers);
-    };
-    // 正在跑的 claude 会拿内存里的旧配置整份写回，把刚改的冲掉：隔 2 秒读回核对，不对再写一次
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    }));
+    return { apply, current: () => value(config.read()) };
+  }
+  async function editMcp(slot, name, fn) {
+    const editor = mcpEditor(mcpFile(slot), name, fn);
+    // Claude 可能把内存里的旧配置整份写回。放开锁再等，只核本次改的键。
     for (let i = 0; i < 2; i++) {
-      const want = await apply();
-      await sleep(2000);
-      if (JSON.stringify((await readJ()).mcpServers || {}) === want) return;
+      const want = editor.apply();
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (editor.current() === want) return;
     }
     throw new Error('改完又被正在运行的 Claude 覆盖了：先退出正在跑的 Claude 会话再试');
   }
   async function mcpAction(b) {
     const { action, name, slot = 'default' } = b;
     if (!NAME_RE.test(name || '')) throw new Error('名字只能用字母、数字、- 和 _');
-    if (action === 'remove') { await editMcp(slot, (m) => { delete m[name]; }); return { ok: true }; }
+    if (action === 'remove') { await editMcp(slot, name, (m) => { delete m[name]; }); return { ok: true }; }
     if (action !== 'add') throw new Error('bad action');
     let entry;
     if (b.transport === 'http' || b.transport === 'sse') {
@@ -394,7 +533,7 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
       }
       entry = { type: 'stdio', command: cmd[0], args: cmd.slice(1), env };
     } else throw new Error('bad transport');
-    await editMcp(slot, (m) => { m[name] = entry; });
+    await editMcp(slot, name, (m) => { m[name] = entry; });
     return { ok: true };
   }
 
@@ -408,14 +547,15 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
   // Antigravity CLI 的用户级 MCP 配置（agy mcp add 实测写这里；没有就新建）
   const AGY_MCP = path.join(HOME, '.gemini', 'config', 'mcp_config.json');
   async function readJ(f) { try { return JSON.parse(await fsp.readFile(f, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return null; throw new Error(`读 ${f} 失败：${e.message}`); } }
-  async function editAgyMcp(fn) {
-    const j = (await readJ(AGY_MCP)) || {};
-    j.mcpServers = j.mcpServers || {};
-    fn(j.mcpServers);
+  async function editAgyMcp(name, fn) {
     await fsp.mkdir(path.dirname(AGY_MCP), { recursive: true, mode: 0o700 });
-    const tmp = AGY_MCP + '.vpsc-tmp';
-    await fsp.writeFile(tmp, JSON.stringify(j, null, 2), { mode: 0o600 });
-    await fsp.rename(tmp, AGY_MCP);
+    mcpEditor(AGY_MCP, name, fn).apply();
+  }
+  function setBridge(m, name, on, isManaged, entry) {
+    if (on) {
+      if (m[name] && !isManaged(m[name])) throw Error('已有一个叫 ' + name + ' 的 MCP（不是这里装的），没动它');
+      m[name] = entry;
+    } else if (isManaged(m[name])) delete m[name];
   }
   // Codex 的命令沙箱靠 bwrap 建用户命名空间；Ubuntu 24.04 默认 apparmor_restrict_unprivileged_userns=1 会挡掉
   async function sandboxOk() {
@@ -449,11 +589,10 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     if (!on && b.action !== 'unlink') throw new Error('bad action');
     if (on && !fs.existsSync(BRIDGE)) throw new Error('VPS 上没有 codex-mcp.js，先运行一次部署');
     if (on && !fs.existsSync(CODEX)) throw new Error('VPS 上还没装 Codex CLI');
-    const set = (m) => { if (on) m[BRIDGE_NAME] = bridgeEntry(); else if (isOurs(m[BRIDGE_NAME])) delete m[BRIDGE_NAME]; };
     if (b.target === 'agy') {
       // Gemini 系的配置不认 type 字段，只留 command/args
       // 格式照 agy mcp add 写出来的样子（11-26 实测：~/.gemini/config/mcp_config.json）
-      await editAgyMcp((m) => { if (on) m[BRIDGE_NAME] = { command: process.execPath, args: [BRIDGE], disabled: false }; else if (isOurs(m[BRIDGE_NAME])) delete m[BRIDGE_NAME]; });
+      await editAgyMcp(BRIDGE_NAME, m => setBridge(m, BRIDGE_NAME, on, isOurs, { command: process.execPath, args: [BRIDGE], disabled: false }));
       return { ok: true };
     }
     if (b.target !== 'claude') throw new Error('bad target');
@@ -461,10 +600,7 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     const errs = [];
     for (const s of slots) {
       try {
-        const j = await readJ(mcpFile(s));
-        const cur = j && j.mcpServers && j.mcpServers[BRIDGE_NAME];
-        if (on && cur && !isOurs(cur)) { errs.push(`${s}：已有一个叫 codex 的 MCP（不是这里装的），没动它`); continue; }
-        await editMcp(s, set);
+        await editMcp(s, BRIDGE_NAME, m => setBridge(m, BRIDGE_NAME, on, isOurs, bridgeEntry()));
       } catch (e) { errs.push(`${s}：${e.message}`); }
     }
     return { ok: !errs.length, errors: errs, note: '已经开着的 Claude 会话要重开才会加载' };
@@ -497,10 +633,8 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
   async function agyFlowLinked() { try { const j = await readJ(AGY_MCP); return isFlow(j && j.mcpServers && j.mcpServers.flow); } catch { return false; } }
   async function agyFlowLink(on) {
     if (on && !fs.existsSync(FLOW_BRIDGE)) throw new Error('VPS 上没有 flow-mcp.js，先运行一次部署');
-    const j = await readJ(AGY_MCP);
-    const cur = j && j.mcpServers && j.mcpServers.flow;
-    if (on && cur && !isFlow(cur)) throw new Error('反重力里已有一个叫 flow 的工具（不是这里装的），没动它');
-    await editAgyMcp((m) => { if (on) m.flow = { command: process.execPath, args: [FLOW_BRIDGE], env: { VPSC_FLOW_VIA: 'agy' }, disabled: false }; else if (isFlow(m.flow)) delete m.flow; });
+    await editAgyMcp('flow', m => setBridge(m, 'flow', on, isFlow,
+      { command: process.execPath, args: [FLOW_BRIDGE], env: { VPSC_FLOW_VIA: 'agy' }, disabled: false }));
     return { ok: true, note: '反重力要重开（或在它的 MCP 设置里刷新）才会加载' };
   }
   async function flowLink(on) {
@@ -508,19 +642,17 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     const errs = [];
     for (const s of await listSlotNames()) {
       try {
-        const j = await readJ(mcpFile(s));
-        const cur = j && j.mcpServers && j.mcpServers.flow;
-        if (on && cur && !isFlow(cur)) { errs.push(`${s}：已有一个叫 flow 的 MCP（不是这里装的），没动它`); continue; }
-        await editMcp(s, (m) => { if (on) m.flow = { type: 'stdio', command: process.execPath, args: [FLOW_BRIDGE], env: {} }; else if (isFlow(m.flow)) delete m.flow; });
+        await editMcp(s, 'flow', m => setBridge(m, 'flow', on, isFlow,
+          { type: 'stdio', command: process.execPath, args: [FLOW_BRIDGE], env: {} }));
       } catch (e) { errs.push(`${s}：${e.message}`); }
     }
     try { await flowHooks.setup(on); } catch (e) { errs.push('进展钩子：' + e.message); }
     return { ok: !errs.length, errors: errs, slots: await flowLinkStatus(), note: '已经开着的 Claude 会话要重开才会加载' };
   }
   async function listening(ports) {
-    const r = await run('ss', ['-ltnH']);
-    const set = new Set(r.stdout.split('\n').map((l) => (l.trim().split(/\s+/)[3] || '').split(':').pop()));
-    return Object.fromEntries(ports.map((p) => [p, set.has(String(p))]));
+    const { listen, listenProblem } = await require('./platform/linux.js').socketListeners(run);
+    const tcp = new Set(listen.filter(l => l.protocol === 'TCP').map(l => l.port));
+    return Object.fromEntries(ports.map(p => [p, tcp.has(p) ? true : listenProblem ? null : false]));
   }
 
   // ---------------------------------------------------------------- 服务日志
@@ -567,22 +699,21 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
       return { lines: lines(r.stdout), note: r.stdout.trim() ? '' : '这个服务还没有日志（可能从没启动过）' };
     }
     if (src.files) {
-      const out = [];
+      const out = [], failed = [];
       for (const rel of src.files) {
         const f = path.join(HOME, rel);
         let txt;
-        try { txt = await fsp.readFile(f, 'utf8'); } catch { continue; }
-        // 从完整行开始，否则窗口边界可能切在凭证中间，剩下半截无法按原值识别。
-        const cut = txt.length - 400e3;
-        if (cut > 0) {
-          const newline = txt.indexOf('\n', cut - 1);
-          txt = newline < 0 ? '' : txt.slice(newline + 1);
+        try { txt = await readLogTail(f); }
+        catch (e) {
+          if (e.code !== 'ENOENT') failed.push(rel);
+          continue;
         }
         let ls = lines(txt);
         if (pri) ls = ls.filter((l) => WARN_RE.test(l));
         out.push(`==== ~/${rel} ====`, ...ls.slice(-Math.ceil(n / src.files.length)));
       }
-      return { lines: out, note: out.length ? '' : '没有日志文件（还没启动过）' };
+      const note = failed.length ? failed.join('、') + ' 读取失败，请核对文件和权限' : out.length ? '' : '没有日志文件';
+      return { lines: out, note };
     }
     // 系统服务：普通用户读不到系统日志，用免密 sudo；没有就说明一下
     const r = await run('sudo', ['-n', 'journalctl', '-u', src.sys, ...jargs], { timeout: 15e3 });
@@ -626,3 +757,5 @@ module.exports = function ops({ run, HOME, wb, NAME_RE, slotPaths, claudeVersion
     return false;
   };
 };
+module.exports.updateHealth = updateHealth;
+module.exports.networkHealth = networkHealth;

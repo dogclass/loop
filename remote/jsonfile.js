@@ -14,13 +14,26 @@ function writeJson(file, value, space, options) {
   try { text = JSON.stringify(value, null, space); } catch { return false; }
   return writeText(file, text, options);
 }
-function writeText(file, text, { durable = false } = {}) {
-  const tmp = `${file}.${process.pid}.${++seq}.tmp`;
+function writeText(file, text, { durable = false, preserveMode = false } = {}) {
+  let tmp;
   try {
+    // 原来按系统默认权限创建的文件才选用 preserveMode。替换普通文件时保留权限，新建仍受 umask 限制。
+    // 私有状态默认 0600，Windows 由目录继承 ACL。
+    const prev = preserveMode && process.platform !== 'win32' ? fs.lstatSync(file, { throwIfNoEntry: false }) : null;
+    const oldMode = prev?.isFile() ? prev.mode & 0o777 : null;
+    const mode = oldMode ?? (preserveMode ? 0o666 : 0o600);
+    tmp = `${file}.${process.pid}.${++seq}.tmp`;
     if (durable) { // 仅在外部操作开始前必须持久化的记录上使用，不让每次心跳都等磁盘
-      const fd = fs.openSync(tmp, 'wx', 0o600);
-      try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    } else fs.writeFileSync(tmp, text, { mode: 0o600 });
+      const fd = fs.openSync(tmp, 'wx', mode);
+      try {
+        fs.writeFileSync(fd, text);
+        if (oldMode !== null) fs.fchmodSync(fd, oldMode);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+    } else {
+      fs.writeFileSync(tmp, text, { flag: 'wx', mode });
+      if (oldMode !== null) fs.chmodSync(tmp, oldMode);
+    }
     platform.rename(tmp, file);
     if (durable && process.platform !== 'win32') {
       const dir = fs.openSync(require('path').dirname(file), 'r');
@@ -28,7 +41,7 @@ function writeText(file, text, { durable = false } = {}) {
     }
     return true;
   } catch (e) {
-    if (e.code !== 'EEXIST') try { fs.unlinkSync(tmp); } catch { /* 没写出来 */ }
+    if (tmp && e.code !== 'EEXIST') try { fs.unlinkSync(tmp); } catch { /* 没写出来 */ }
     return false;
   }
 }

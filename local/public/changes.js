@@ -163,7 +163,7 @@ function svSyncWarn() {
 function svResult(r) {
   if (!r) return;
   if (r.ok === false) {
-    ask('没法单独撤销这一档', { text: `${esc(r.error)}<br><br>冲突的文件：<br>${r.conflicts.map((x) => '<code>' + esc(x) + '</code>').join('<br>')}`, ok: '知道了', cancel: '关闭' });
+    ask('没法单独撤销这一档', { html: `${esc(r.error)}<br><br>冲突的文件：<br>${r.conflicts.map((x) => '<code>' + esc(x) + '</code>').join('<br>')}`, ok: '知道了', cancel: '关闭' }); // guard:ok 冲突文件逐个 esc 过
   } else toast(r.same ? '文件夹已经是这个样子，没有改动' : `已改 ${r.changed} 个文件，几秒内同步回本机`, 'ok');
   SV.head = ''; SV.sel = ''; svLoad();
 }
@@ -183,19 +183,19 @@ Object.assign(ACTS, {
   'sv-snap': async () => { const r = await svDo(() => vps('/shadow/snap', { method: 'POST', body: { folder: SV.folder } }), (x) => (x.same ? '没有新的改动' : '已存一档')); if (r) { SV.head = ''; svLoad(); } },
   'sv-undo': async () => {
     const c = SV.log.find((x) => x.h === SV.sel); if (!c) return;
-    if (!(await ask('撤销这一档', { text: `把「${esc(c.title)}」这一档的改动反着做一遍，之后别的轮的改动保留。<br>VPS 上的文件夹马上改，几秒后同步回本机；撤销本身也会存一档，可以再撤销回来。${svSyncWarn()}`, ok: '撤销' }))) return;
+    if (!(await ask('撤销这一档', { html: `把「${esc(c.title)}」这一档的改动反着做一遍，之后别的轮的改动保留。<br>VPS 上的文件夹马上改，几秒后同步回本机；撤销本身也会存一档，可以再撤销回来。${svSyncWarn()}`, ok: '撤销' }))) return;
     svResult(await svDo(() => vps('/shadow/undo', { method: 'POST', body: { folder: SV.folder, c: c.h } })));
   },
   'sv-restore': async (b) => {
     const c = SV.log.find((x) => x.h === SV.sel); if (!c) return;
     const before = b.dataset.w === 'before';
     const text = before ? `整个文件夹回到「${esc(c.title)}」<b>开始前</b>的样子：这一档和之后所有档的改动都会去掉。` : `整个文件夹变成「${esc(c.title)}」<b>刚存完</b>时的样子：之后所有档的改动都会去掉。`;
-    if (!(await ask(before ? '回到这一档之前' : '回到这一档之后', { text: `${text}<br>去掉的改动都还在存档里，随时可以再回来。VPS 上的文件夹马上改，几秒后同步回本机。${svSyncWarn()}`, ok: '确定退回' }))) return;
+    if (!(await ask(before ? '回到这一档之前' : '回到这一档之后', { html: `${text}<br>去掉的改动都还在存档里，随时可以再回来。VPS 上的文件夹马上改，几秒后同步回本机。${svSyncWarn()}`, ok: '确定退回' }))) return; // guard:ok text 里的标题 esc 过
     svResult(await svDo(() => vps('/shadow/restore', { method: 'POST', body: { folder: SV.folder, c: c.h, which: before ? 'before' : 'after' } })));
   },
   'sv-reset': async () => {
     const f = svF(); if (!f) return;
-    if (!(await ask('清空存档历史', { text: `删掉「${esc(f.label || f.id)}」的全部 ${f.n} 档存档（占用 ${fmtBytes(f.size)}），从现在的样子重新开始存。文件夹里的文件不动。<br><b>清空后就没法再退回到以前了。</b>`, ok: '清空' }))) return;
+    if (!(await ask('清空存档历史', { html: `删掉「${esc(f.label || f.id)}」的全部 ${esc(f.n)} 档存档（占用 ${fmtBytes(f.size)}），从现在的样子重新开始存。文件夹里的文件不动。<br><b>清空后就没法再退回到以前了。</b>`, ok: '清空' }))) return;
     const r = await svDo(() => vps('/shadow/reset', { method: 'POST', body: { folder: f.id } }), '已清空，从现在重新开始存档');
     if (r) { SV.head = ''; SV.sel = ''; svLoad(); }
   },

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('./helpers/wait-for.js');
 const flowChat = require('../flow-chat.js');
 
 function harness(t, platformName = 'win32') {
@@ -38,14 +39,12 @@ function harness(t, platformName = 'win32') {
     return path.join(projects, dir, session + '.jsonl');
   }
   async function closed(id) {
-    for (let n = 0; n < 300; n++) {
+    return waitFor(async () => {
       const c = await get(id);
-      if (!c.terminalOpen) return c;
-      await delay(10);
-    }
-    assert.fail('会话尚未交回');
+      return !c.terminalOpen && c;
+    }, { timeout: 5000, step: 10, message: '会话尚未交回' });
   }
-  t.after(async () => { await delay(350); fs.rmSync(home, { recursive: true, force: true }); });
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }));
   return { runs, opts, start, ready, call, get, closed, log, account, project, conf, slot, sid, text, bin };
 }
 const user = (content, extra) => JSON.stringify({ type: 'user', message: { content }, ...extra }) + '\n';
@@ -110,8 +109,12 @@ test('O1 按字节追加用户、助手和工具行，跳坏行与其他 sid，�
     ['terminal','user','终端提问'], ['terminal','user','第二问'], ['terminal','assistant','终端回答'], ['terminal','tool','查任务 demo'],
   ]);
   assert.equal(c.msgs.at(-1).tool, 'job_status');
-  await delay(350);
-  const saved = JSON.parse(fs.readFileSync(path.join(h.conf, 'flow', 'chats.json')))[0];
+  const saved = await waitFor(() => {
+    try {
+      const item = JSON.parse(fs.readFileSync(path.join(h.conf, 'flow', 'chats.json')))[0];
+      return item?.terminalOffset === fs.statSync(file).size ? item : null;
+    } catch { return null; }
+  }, { timeout: 5000, step: 10, message: '等待终端偏移落盘超时' });
   assert.equal(saved.terminalOffset, fs.statSync(file).size);
   await h.call('terminal', { id }); fs.appendFileSync(file, user('第二次开窗'));
   h.runs[2].proc.emit('exit', 0);
@@ -135,9 +138,14 @@ test('O1 重启后从已存偏移补到窗口退出，坏行之前的网页历�
   h.ready();
   const file = h.log(), previous = user('网页已入库');
   fs.writeFileSync(file,previous); await h.call('terminal',{id}); h.runs[1].proc.emit('exit',0);
-  await h.closed(id); await delay(350);
+  await h.closed(id);
   const store = path.join(h.conf,'flow','chats.json');
-  const records = JSON.parse(fs.readFileSync(store)), pid = 1234567;
+  const records = await waitFor(() => {
+    try {
+      const list = JSON.parse(fs.readFileSync(store));
+      return list[0]?.terminalOffset === fs.statSync(file).size ? list : null;
+    } catch { return null; }
+  }, { timeout: 5000, step: 10, message: '等待终端偏移落盘超时' }), pid = 1234567;
   records[0].terminalPid = pid; fs.writeFileSync(store,JSON.stringify(records));
   fs.appendFileSync(file,'{坏行}\n' + user('重启前终端新增'));
   t.mock.method(process,'kill',(p,signal) => {
@@ -150,7 +158,10 @@ test('O1 重启后从已存偏移补到窗口退出，坏行之前的网页历�
   for (let i = 0; i < 300; i++) { chat = await get(); if (!chat.terminalOpen) break; await delay(10); }
   assert.equal(chat.terminal,true);
   assert.deepEqual(chat.msgs.filter(m => m.via).map(m => m.text),['重启前终端新增']);
-  await delay(350);
+  await waitFor(() => {
+    try { return JSON.parse(fs.readFileSync(store))[0]?.terminalOffset === fs.statSync(file).size; }
+    catch { return false; }
+  }, { timeout: 5000, step: 10, message: '等待重启后终端偏移落盘超时' });
   assert.equal(JSON.parse(fs.readFileSync(store))[0].terminalOffset,fs.statSync(file).size);
 });
 

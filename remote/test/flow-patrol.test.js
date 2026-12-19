@@ -284,3 +284,90 @@ test('巡检交单中断后跨日重启，同一轮重用 id 和持久化的登�
   assert.deepEqual(sent.slice(0, 2), sent.slice(2, 4));
   assert.equal(sent[4].kind, 'patrol:quota');
 });
+
+test('L1-09 signalRun 重试上限、指数退避、日切归零与 force 打断', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'patrol-l109-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  // 正例 1：持续失败时，指数退避后第 3 次达到上限并记一条告警，第 4 次不再重试
+  let clock = night(2);
+  let attempts = 0;
+  const beats = [];
+  const file1 = path.join(home, 'p1.json');
+  const p1 = P.make({
+    FILE: file1, now: () => clock, busy: () => false,
+    dirs: () => [{ cwd: path.join(home, 'gone'), verify: 'test' }],
+    logins: () => [], quota: () => [],
+    beat: (id, ok, note) => beats.push({ id, ok, note }),
+    signal: async () => { attempts++; throw Error('下游故障'); },
+  });
+  await assert.rejects(p1.tick(), /下游故障/); // 第 1 次失败，退避 60s
+  assert.equal(attempts, 1);
+  clock += 30e3;
+  assert.equal(await p1.tick(), null, '退避期内不重试');
+  assert.equal(attempts, 1);
+  clock += 30e3; // +60s
+  await assert.rejects(p1.tick(), /下游故障/); // 第 2 次失败，退避 120s
+  assert.equal(attempts, 2);
+  clock += 120e3;
+  const afterCap = await p1.tick(); // 第 3 次失败，达到上限，放弃并写告警
+  assert.equal(attempts, 3);
+  assert.equal(afterCap.done, true);
+  assert.equal(afterCap.signalFailed, true);
+  const alerts = beats.filter((b) => b.id === 'patrol-signal' && !b.ok);
+  assert.equal(alerts.length, 1);
+  // 第 N+1 次不再重试，也不多写告警
+  clock += 600e3;
+  assert.equal(await p1.tick(), null);
+  assert.equal(attempts, 3);
+  assert.equal(beats.filter((b) => b.id === 'patrol-signal').length, 1);
+
+  // 正例 2：日切后计数归零，次日可正常重新巡检
+  clock += 86400e3;
+  let day2Ok = false;
+  const p1Next = P.make({
+    FILE: file1, now: () => clock, busy: () => false,
+    dirs: () => [{ cwd: path.join(home, 'gone'), verify: 'test' }],
+    logins: () => [], quota: () => [],
+    beat: (id, ok, note) => beats.push({ id, ok, note }),
+    signal: async () => { day2Ok = true; },
+  });
+  const d2 = await p1Next.tick();
+  assert.equal(d2.done, true);
+  assert.equal(day2Ok, true);
+
+  // 正例 3：force 能在重试/退避中立刻打断并执行新一轮
+  let clock2 = night(2);
+  let failSignal = true, forceRuns = 0;
+  const p2 = P.make({
+    FILE: path.join(home, 'p2.json'), now: () => clock2, busy: () => false,
+    dirs: () => [{ cwd: path.join(home, 'gone'), verify: 'test' }],
+    logins: () => [], quota: () => [],
+    signal: async () => { forceRuns++; if (failSignal) throw Error('暂不可用'); },
+  });
+  await assert.rejects(p2.tick(), /暂不可用/);
+  assert.equal(p2.state().done, undefined);
+  failSignal = false;
+  // 仍在退避期内（clock2 未推进），force 必须立刻执行完成
+  const forced = await p2.tick(true);
+  assert.equal(forced.done, true);
+  assert.equal(forceRuns, 2);
+
+  // 反例：第一次失败、第二次成功，流程照常且无 patrol-signal 告警
+  let clock3 = night(2);
+  let calls3 = 0;
+  const beats3 = [];
+  const p3 = P.make({
+    FILE: path.join(home, 'p3.json'), now: () => clock3, busy: () => false,
+    dirs: () => [{ cwd: path.join(home, 'gone'), verify: 'test' }],
+    logins: () => [], quota: () => [],
+    beat: (id, ok, note) => beats3.push({ id, ok, note }),
+    signal: async () => { calls3++; if (calls3 === 1) throw Error('偶发抖动'); },
+  });
+  await assert.rejects(p3.tick(), /偶发抖动/);
+  clock3 += P.SIGNAL_BACKOFF_BASE;
+  const ok3 = await p3.tick();
+  assert.equal(ok3.done, true);
+  assert.equal(beats3.filter((b) => b.id === 'patrol-signal').length, 0);
+  assert.ok(beats3.some((b) => b.id === 'patrol' && b.ok));
+});

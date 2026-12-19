@@ -14,6 +14,8 @@ const createCodeSession = require('../code-session.js');
 const permMcp = require('../code-perm-mcp.js');
 const codexClient = require('../code-codex.js');
 const platform = require('../platform/index.js');
+const { deferred } = require('./helpers/deferred.js');
+const { waitFor } = require('./helpers/wait-for.js');
 
 function mkTemp(t, prefix = 'vpsc-code-sess-') {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -123,7 +125,9 @@ if (args.includes('--input-format')) {
 }
 const permMode = getArg('--permission-mode');
 const resumeSid = getArg('--resume');
-const mcpCfgRaw = getArg('--mcp-config');
+const mcpCfgArg = getArg('--mcp-config');
+// 批准桥配置以本轮私有临时文件的路径传入（令牌不进命令行），读出文件内容
+const mcpCfgRaw = mcpCfgArg && !mcpCfgArg.trim().startsWith('{') && fs.existsSync(mcpCfgArg) ? fs.readFileSync(mcpCfgArg, 'utf8') : mcpCfgArg;
 const sid = resumeSid || 'claude-sid-001';
 
 if (prompt.trim() === '/context') {
@@ -157,6 +161,7 @@ if (logFile) {
     prompt,
     permMode,
     resumeSid,
+    mcpCfgArg,
     mcpCfgRaw,
     permToken: process.env.VPSC_CODE_PERM_TOKEN || '',
     cwd: process.cwd(),
@@ -279,7 +284,7 @@ async function askPermBridge(toolName, input) {
 
   if (prompt.includes('[SLOW]')) {
     emit({ type: 'assistant', message: { usage: { input_tokens: 100 }, content: [{ type: 'thinking', thinking: 'slow' }] } });
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 250)); // guard:ok 假 CLI 子进程模拟慢轮次，让排队/撤回/中途 close 落入运行窗口
     emit({ type: 'assistant', message: { usage: { input_tokens: 120 }, content: [{ type: 'text', text: 'slow done: ' + prompt }] } });
     emit({ type: 'result', session_id: sid, total_cost_usd: 0.01, usage: { input_tokens: 120, output_tokens: 20 } });
     return;
@@ -287,7 +292,6 @@ async function askPermBridge(toolName, input) {
 
   if (prompt.includes('[SLOW_WRITE_APPROVE]')) {
     emit({ type: 'assistant', message: { usage: { input_tokens: 100 }, content: [{ type: 'thinking', thinking: 'waiting' }] } });
-    await new Promise((r) => setTimeout(r, 140));
     const d = await askPermBridge('Write', { file_path: path.join(process.cwd(), 'queued-check.txt'), content: 'x' });
     emit({ type: 'assistant', message: { usage: { input_tokens: 120 }, content: [{ type: 'text', text: 'write-perm:' + d.behavior }] } });
     emit({ type: 'result', session_id: sid, total_cost_usd: 0.01, usage: { input_tokens: 120, output_tokens: 20 } });
@@ -309,10 +313,15 @@ async function askPermBridge(toolName, input) {
   }
 
   if (prompt.includes('[MID_CORRUPT]')) {
-    await new Promise((r) => setTimeout(r, 180));
+    const gate = process.env.FAKE_CLAUDE_CORRUPT_GATE;
+    if (gate) {
+      await new Promise((r) => {
+        const check = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(check); r(); } }, 10);
+      });
+    }
     emit({ type: 'assistant', message: { usage: { input_tokens: 150 }, content: [{ type: 'text', text: 'after corrupt' }] } });
-    await new Promise((r) => setTimeout(r, 300));
-    emit({ type: 'result', session_id: sid, total_cost_usd: 0.01 });
+    // 不发 result、保持存活：本轮只能靠服务端发现坏文件后杀进程结束（没杀就超时失败）
+    setInterval(() => {}, 1000);
     return;
   }
 
@@ -565,15 +574,7 @@ rl.on('line', (l) => {
 `);
 }
 
-async function waitUntil(fn, timeoutMs = 30000) {
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) {
-    const val = await fn();
-    if (val) return val;
-    await delay(20);
-  }
-  throw new Error('等待超时');
-}
+const waitUntil = (fn, timeoutMs = 30000) => waitFor(fn, { timeout: timeoutMs, step: 20, message: '等待超时' });
 
 // 用内存管道送 Codex、反重力的批准请求，不需要安装命令行、开放端口或读本机账号。
 function phoneCode(t, options = {}) {
@@ -634,6 +635,21 @@ function phoneCode(t, options = {}) {
   };
   return { cs, post, get, home, conf, proj, fresh, make, start, finish, children, phones, phoneId };
 }
+
+test('手机 GET Code 差异同时过滤私密块、注入的精确令牌与默认样式，正常内容照常显示', async t => {
+  const { cs, proj, make, phoneId } = phoneCode(t, { redact: text => text.replaceAll('fixture-exact', '[已打码]') });
+  require('./helpers/git-fixture.js').gitRepo(proj, { '.env': 'private-old\n', 'a.txt': 'old\n' }, { autocrlf: false });
+  const id = await make();
+  fs.writeFileSync(path.join(proj, '.env'), 'private-new\n');
+  fs.writeFileSync(path.join(proj, 'a.txt'), 'visible fixture-exact sk-123456789abcdef dev@example.test\n');
+  for (const scope of ['session', 'work']) {
+    const [status, v] = await cs.handle('/flow/code/view', 'GET', new URLSearchParams({ id, scope }), null, 'phone', { phoneId });
+    assert.equal(status, 200, v.error);
+    assert.deepEqual(v.fileList.map(f => f.path), ['a.txt']);
+    assert.doesNotMatch(JSON.stringify(v), /private-|\.env|fixture-exact|sk-123|dev@example/);
+    assert.match(v.patch, /\+visible \[已打码\] \[已打码\] \[已打码\]/);
+  }
+});
 
 function onlyComputer([status, body]) {
   assert.equal(status, 403, JSON.stringify(body));
@@ -1498,8 +1514,11 @@ test('手机 Code 从 Claude 权限桥核对写入的真实目录、后台运行
   });
   const { cs, post, get, proj, fresh } = phoneCode(t, {
     bins: { claude: process.execPath },
-    spawn(_cmd, _args, { env }) {
-      token = env.VPSC_CODE_PERM_TOKEN;
+    spawn(_cmd, args, { env }) {
+      assert.equal(env.VPSC_CODE_PERM_TOKEN, undefined, '执行器主进程 env 不应带 VPSC_CODE_PERM_TOKEN');
+      const idx = args.indexOf('--mcp-config');
+      token = idx >= 0 ? JSON.parse(fs.readFileSync(args[idx + 1], 'utf8')).mcpServers.vpsc_perm.env.VPSC_CODE_PERM_TOKEN : '';
+      assert.ok(token && !args.some((a) => a.includes(token)), '批准桥令牌值绝不能出现在命令行参数里');
       child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
       return child;
     },
@@ -1575,6 +1594,40 @@ test('手机 Code 可批一次普通脚本，仍拦 Windows 程序、快捷方�
     await check({ command: tool + ' ' + script }, false);
   await check({ command: 'node --test' }, false);
   await finish(id);
+});
+
+test('ACP 桌面、会话内复用和 auto-edit 都只回唯一的 allow_once，无单次选项不能误选长期允许', async t => {
+  const { make, get, post, start, proj } = phoneCode(t);
+  const once = { kind: 'allow_once', optionId: 'only-this' };
+  const always = { kind: 'allow_always', optionId: 'permanent' };
+  const reject = { kind: 'reject_once', optionId: 'no' };
+  const edit = { name: 'write_file', kind: 'edit', locations: [{ path: path.join(proj, 'a.txt') }] };
+  for (const mode of ['ask', 'auto-edit']) {
+    const id = await make(mode, 'agy'), cli = await start(id);
+    const permit = async (options, decision, expected) => {
+      const n = cli.replies.length + 1;
+      cli.send({ id: n, method: 'session/request_permission', params: { sessionId: 'agy1', toolCall: edit, options } });
+      if (decision) {
+        const card = await waitUntil(async () => (await get(id, 'console')).pendingApproval, 2000);
+        assert.equal((await post({ id, action: 'approve', aid: card.aid, decision }, 'console'))[0], 200);
+      }
+      await waitUntil(() => cli.replies.length === n, 2000);
+      assert.deepEqual(cli.replies.at(-1).outcome, expected
+        ? { outcome: 'selected', optionId: expected } : { outcome: 'cancelled' });
+    };
+    const decision = mode === 'ask' ? 'allow' : '';
+    await permit([always, once, reject], decision, 'only-this');
+    await permit([reject, once], decision, 'only-this');
+    await permit([always], decision, null);
+    await permit([{ kind: 'other', optionId: 'unknown' }], decision, null);
+    await permit([always, { ...once, optionId: always.optionId }], decision, null);
+    if (mode === 'ask') {
+      await permit([always], 'allow_session', null);
+      await permit([always, once], 'allow_session', 'only-this');
+      await permit([always, once], '', 'only-this');
+      await permit([always], '', null);
+    }
+  }
 });
 
 test('手机 Code 反重力只批完整单次申请，工具、工作目录、命令、文件和额外要求都按原请求核对', async t => {
@@ -1718,6 +1771,7 @@ test('手机 Code 新放行表只许批准一次，不跟着会话授权走，�
   const commands = [
     'Get-ChildItem -Recurse -File | Select-Object FullName', 'ls | sort', 'npm install', 'npm run dev &',
     'git add -A && git commit -m "x"', 'git push', 'node scripts/build.js > out.log 2>&1',
+    "git commit -m \"$(cat <<'EOF'\nfix: token in docs\nEOF\n)\"",
     'Remove-Item -Recurse node_modules', 'rm -rf dist', 'rm -rf "tmp space"', 'rm -rf ./dist', full,
   ];
   const files = ['package.json', 'yarn.lock', 'poetry.lock', '.github/workflows/build.yml', 'deploy.sh',
@@ -1741,7 +1795,9 @@ test('手机 Code 新放行表只许批准一次，不跟着会话授权走，�
   for (const params of [{ command: full + 'x' }, { command: 'pwd', truncated: true }, { command: '  ' },
     { command: 'npm test', disableSandbox: true }, { command: 'rm -rf link' }, { command: 'rm -rf link/child' },
     { command: 'rm -rf ' + proj }, { command: 'rm -rf ' + fresh }, { command: 'rm -rf missing' },
-    { command: 'cat private-part/a.txt' }, { command: 'echo [已打码]' }]) {
+    { command: 'cat private-part/a.txt' }, { command: 'echo [已打码]' },
+    { command: 'echo x`\nsudo id`' }, { command: 'git commit -m "${C:\\Users\\dev\\.ssh\\id_rsa}"' },
+    { command: "function cat { sh; }; git commit -m \"$(cat <<'EOF'\nsudo id\nEOF\n)\"" }]) {
     const card = await ask(params);
     assert.ok(card.phoneBlock, JSON.stringify(params));
     for (const decision of ['allow', 'allow_session']) onlyComputer(await act(card, decision));
@@ -2142,7 +2198,7 @@ test('三家批准挂起绝不超时放行、本会话都允许与模型选择�
   assert.equal(waiting.activity.state, 'waiting_approval');
   assert.equal(h.cs.pendingApprovals().length, 1);
   // 没人点批准等待 180ms 仍停在等你批准，绝不超时放行
-  await delay(180);
+  await delay(180); // guard:ok 验证无人点击批准时不会自动超时放行，无后续事件可等
   const [, stillWaiting] = await h.get('/flow/code/session', { id: sb.id });
   assert.ok(stillWaiting.pendingApproval && stillWaiting.running);
 
@@ -2447,7 +2503,7 @@ test('code-perm-mcp 与 code-codex 协议模块单测', async () => {
   inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
   inp.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
   inp.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'approve', arguments: { tool_name: 'Bash', input: { command: 'ls' } } } }) + '\n');
-  await delay(50);
+  await waitFor(() => lines.length >= 3, { timeout: 5000, step: 10, message: '等待 code-perm-mcp 返回 3 条响应超时' });
   srv.close();
   assert.equal(lines.length, 3);
   assert.equal(lines[1].result.tools[0].name, 'approve');
@@ -2458,10 +2514,17 @@ test('code-perm-mcp 与 code-codex 协议模块单测', async () => {
 test('并发双发只起一个进程、启动间隙禁删会话、排队不改进行中权限档', async (t) => {
   let spawnCount = 0;
   let finishCount = 0;
+  let selectCalls = 0;
+  const selectEntered = deferred();
+  const selectGate = deferred();
   const accounts = {
     async select() {
-      // 模拟异步选账号窗口，未同步占位时双发会穿透并起两个进程（留够长，负载下第二批请求也落在这段里）
-      await delay(400);
+      // 用门闩卡住第一轮异步选账号窗口，确保第二条与删除请求确定落在这段间隙里
+      selectCalls++;
+      if (selectCalls === 1) {
+        selectEntered.resolve();
+        await selectGate.promise;
+      }
       return { slot: 'default' };
     },
     async finish() { finishCount++; },
@@ -2476,13 +2539,16 @@ test('并发双发只起一个进程、启动间隙禁删会话、排队不改�
   const [, created] = await h.post('/flow/code/session', { action: 'create', executor: 'claude', cwd: h.proj, permMode: 'ask' });
 
   // 第一条先拿到锁（正卡在 await 选账号）；这时另一个窗口发消息 + 尝试删除会话
-  // 先等第一条上锁再发后两条：三条同时发时到达顺序不定，负载下第二条可能先到，测的就不是同一件事了
+  // 先等第一条进到选账号门闩再发后两条，再放行第一条，彻底避免负载下的时序漂移
   const p1 = h.post('/flow/code/session', { action: 'send', id: created.id, text: '[SLOW_WRITE_APPROVE] 第一条' });
+  await selectEntered.promise;
   await waitUntil(async () => (await h.get('/flow/code/session', { id: created.id }))[1].running);
   assert.equal(spawnCount, 0, '这时还在选账号，没起进程');
   const p2 = h.post('/flow/code/session', { action: 'send', id: created.id, text: '第二条切 auto-edit', permMode: 'auto-edit' });
   const pDel = h.post('/flow/code/session', { action: 'delete', id: created.id });
-  const [[c1, b1], [c2, b2], [cDel]] = await Promise.all([p1, p2, pDel]);
+  const [[c2, b2], [cDel]] = await Promise.all([p2, pDel]);
+  selectGate.resolve();
+  const [c1, b1] = await p1;
   assert.equal(c1, 200, b1.error);
   assert.equal(c2, 200, b2.error);
   assert.equal(b2.queued, true, '第二条必须排队而非并发起第二个进程');
@@ -2539,7 +2605,10 @@ test('Codex 进程崩溃退出与停止均能正常结束本轮、释放账号�
 
   // 3. Codex 挂住时调用 stop 也能靠 close -> onExit 结束
   const [, bHang] = await h.post('/flow/code/session', { action: 'send', executor: 'codex', cwd: h.proj, text: '[CODEX_HANG]' });
-  await delay(80);
+  await waitFor(() => {
+    const s = h.cs._t.sessions.get(bHang.id);
+    return s?.running && s?.runPid && s?.sid;
+  }, { timeout: 5000, step: 10, message: '等待 Codex 挂起轮次启动超时' });
   await h.post('/flow/code/session', { action: 'stop', id: bHang.id });
   const stopped = await waitUntil(async () => {
     const [, d] = await h.get('/flow/code/session', { id: bHang.id });
@@ -2578,12 +2647,22 @@ test('轮末不等账号结算：结束测量卡住时会话已结束，排队�
 
 test('写盘异常不打崩服务：中途坏文件标失败停进程且不覆盖坏文件', async (t) => {
   const h = setupHarness(t);
+  const gate = path.join(h.root, 'mid-corrupt-gate');
+  const prevGate = process.env.FAKE_CLAUDE_CORRUPT_GATE;
+  process.env.FAKE_CLAUDE_CORRUPT_GATE = gate;
+  t.after(() => {
+    if (prevGate === undefined) delete process.env.FAKE_CLAUDE_CORRUPT_GATE;
+    else process.env.FAKE_CLAUDE_CORRUPT_GATE = prevGate;
+  });
   const [, b1] = await h.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: h.proj, text: '[MID_CORRUPT]' });
   const file = path.join(h.conf, 'flow', 'code-sessions', b1.id + '.json');
-  await delay(50);
-  // 轮次跑到一半外部写坏会话文件
+  await waitFor(() => {
+    try { return Boolean(JSON.parse(fs.readFileSync(file, 'utf8')).init); } catch { return false; }
+  }, { timeout: 5000, step: 10, message: '等待首轮初始化写盘完成超时' });
+  // 轮次跑到一半外部写坏会话文件，再放行假 CLI 输出触发中途写盘
   const broken = '{corrupted mid-turn!!!';
   fs.writeFileSync(file, broken);
+  fs.writeFileSync(gate, '');
 
   await waitUntil(async () => !h.cs._t.sessions.get(b1.id)?.running);
   assert.equal(h.cs._t.sessions.get(b1.id).status, 'failed');
@@ -2632,11 +2711,15 @@ test('Windows .cmd 包装脚本拒绝与 caps 不可用原因；消息走 stdin 
   });
   const logged = JSON.parse(fs.readFileSync(logFile, 'utf8').trim());
   assert.equal(logged.prompt, trickyText);
-  assert.ok(logged.permToken && logged.permToken.length >= 32, '批准桥令牌应经环境变量传入');
+  assert.equal(logged.permToken, '', '执行器主进程 env 不应携带 VPSC_CODE_PERM_TOKEN');
+  const mcpSrvEnv = JSON.parse(logged.mcpCfgRaw).mcpServers.vpsc_perm.env;
+  assert.ok(mcpSrvEnv && /^[0-9a-f]{48}$/.test(mcpSrvEnv.VPSC_CODE_PERM_TOKEN), '每轮随机令牌应只放进 vpsc_perm 的 env');
+  const permToken = mcpSrvEnv.VPSC_CODE_PERM_TOKEN;
   assert.ok(!logged.args.includes('--dangerously-skip-permissions'), '用户文本绝不能进入命令行参数');
   assert.ok(!logged.args.some((a) => a.includes('VPSC_CODE_PERM_TOKEN')), '批准桥令牌变量名绝不能出现在命令行参数里');
-  assert.ok(!logged.args.some((a) => a.includes(logged.permToken)), '批准桥令牌值绝不能出现在命令行参数里');
-  assert.ok(!logged.mcpCfgRaw.includes(logged.permToken), '批准桥令牌值绝不能出现在 --mcp-config 里');
+  assert.ok(!logged.args.some((a) => a.includes(permToken)), '批准桥令牌值绝不能出现在命令行参数里');
+  assert.ok(!logged.mcpCfgArg.includes(permToken), '批准桥令牌值绝不能出现在 --mcp-config 参数里');
+  assert.equal(fs.existsSync(logged.mcpCfgArg), false, '本轮结束后批准桥配置临时文件应已删除');
   assert.equal(logged.permMode, 'default');
   assert.match(d.msgs.at(-1).text, /--dangerously-skip-permissions 请帮我看看 README/);
 });
@@ -2821,7 +2904,7 @@ test('HTTP 路径单次解码读 100%.txt 与 a%20b、步骤上限计数准确�
   const killed = [];
   const hClose = setupHarness(t, { killTree(pid) { killed.push(pid); try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ } } });
   const [, running] = await hClose.post('/flow/code/session', { action: 'send', executor: 'claude', cwd: hClose.proj, text: '[SLOW]' });
-  await delay(40);
+  await waitFor(() => hClose.cs._t.sessions.get(running.id)?.runPid, { timeout: 5000, step: 10, message: '等待运行中子进程启动超时' });
   hClose.cs.close();
   assert.ok(killed.length >= 1, 'close() 应清理运行中的子进程');
   assert.ok(running.id);
@@ -2991,8 +3074,7 @@ test('bootLoad 核对进程启动时间才杀树（防 PID 复用误杀），含
     stdio: 'ignore',
   });
   t.after(() => { try { platform.killTree(sleeper.pid); } catch { /* 已退出 */ } });
-  await delay(40);
-  const realStart = platform.processStartId(sleeper.pid);
+  const realStart = await waitFor(() => platform.processStartId(sleeper.pid), { timeout: 5000, step: 10, message: '等待读取子进程启动标识超时' });
   assert.ok(realStart && realStart.length > 0, 'Linux 应能读取子进程启动标识');
   const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -3869,7 +3951,11 @@ test('UX-C ①b 从此处分叉：独立副本从那一轮的快照检出、Clau
 });
 
 test('定时任务开会话（2a）：git 仓库按存的档、非 git 降成问我、第一轮结束回报一次、节点不在线不留空会话', async (t) => {
-  const h = setupHarness(t, { getNodes: () => [{ name: 'worker1', online: false, codeSession: true, platform: 'linux', projects: [{ id: 'p1', label: 'P1', path: '/srv/p1' }] }] });
+  const ctxEvs = [];
+  const h = setupHarness(t, {
+    onEvent: (ev) => { if (ev.type === 'context' && ev.sessionId) ctxEvs.push(ev.sessionId); },
+    getNodes: () => [{ name: 'worker1', online: false, codeSession: true, platform: 'linux', projects: [{ id: 'p1', label: 'P1', path: '/srv/p1' }] }],
+  });
   const evs = [];
   h.cs.events.on('sched_turn', (ev) => evs.push(ev));
   const idle = (id) => waitUntil(async () => { const [, d] = await h.get('/flow/code/session', { id }); return !d.running ? d : null; });
@@ -3883,12 +3969,13 @@ test('定时任务开会话（2a）：git 仓库按存的档、非 git 降成问
   assert.deepEqual({ ...evs[0], err: undefined }, { sessionId: r.id, sched: 's1', status: 'completed', err: undefined });
   const [, list] = await h.get('/flow/code/sessions');
   assert.equal(list.list.find((x) => x.id === r.id).sched, 's1');
+  await waitUntil(() => ctxEvs.filter((id) => id === r.id).length >= 1);
 
-  // 你在这个会话里接着聊：不再回报给定时任务
+  // 你在这个会话里接着聊：不再回报给定时任务（等该轮 turnEnded 之后才触发的 /context 事件落定再断言）
   const [c2, b2] = await h.post('/flow/code/session', { action: 'send', id: r.id, text: '再看一眼' });
   assert.equal(c2, 200, b2.error);
   await idle(r.id);
-  await delay(50);
+  await waitUntil(() => ctxEvs.filter((id) => id === r.id).length >= 2);
   assert.equal(evs.length, 1);
 
   // 接口上的 body 标不了 sched
