@@ -67,11 +67,11 @@ test('gitOpts：只给 Git 加 GIT_DIR / GIT_WORK_TREE，去掉别的 GIT_ 变�
 
 test('空间检查按 J1：剩余 ≥ 估算 × 2 + 10 GB，且存完剩余不低于 10%，原因写盘符', async () => {
   const GB = 1024 ** 3;
-  const store = { kind: 'ext', id: '0123456789abcdef', gitDir: 'G:\\.loop-store\\0123456789abcdef\\git', workTree: 'G:\\x' };
+  const store = { kind: 'ext', id: '0123456789abcdef', gitDir: 'Z:\\.loop-store\\0123456789abcdef\\git', workTree: 'Z:\\x' };
   const fake = (free, total) => async () => ({ bavail: free, bsize: 1, blocks: total });
   assert.equal(await snapStore.checkSpace(store, 1 * GB, { statfs: fake(20 * GB, 100 * GB) }), '');
   const low = await snapStore.checkSpace(store, 1 * GB, { statfs: fake(11 * GB, 100 * GB) });
-  assert.equal(low, process.platform === 'win32' ? 'G 盘空间不够' : '存底位置空间不够');
+  assert.equal(low, process.platform === 'win32' ? 'Z 盘空间不够' : '存底位置空间不够');
   assert.match(await snapStore.checkSpace(store, 0, { statfs: fake(15 * GB, 1000 * GB) }), /空间不够/, '剩余低于 10%');
   assert.equal(await snapStore.checkSpace(store, 0, { statfs: async () => { throw Error('x'); } }), '', '查不到不拦');
 });

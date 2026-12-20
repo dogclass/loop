@@ -335,7 +335,7 @@ module.exports = { killOrphanTrees, processStartId, killTreeVerified, cleanAgyUp
   openReadNoFollow: (file) => fs.openSync(file, 'r'),
   fdPath: () => '', readGatewaySecret,
   accountExecutable: (tool, home, conf) => accountCli.executable(tool, home, conf, true),
-  loginConsole: (tool, dir, bin, start) => accountCli.login(tool, dir, bin, true, start),
+  loginConsole: (tool, dir, bin, start, opts) => accountCli.login(tool, dir, bin, true, start, opts),
   accountCommand: accountCli.command,
   accountProfileIssue: () => '', linkAgyHome, agyFile, agyMarker, agyLoggedIn, agyUnsupported, importAgyDefault, readAgyCredential,
   accountProcess, accountLockers, reapAccount, ownedBy, canReap: false,

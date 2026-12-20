@@ -19,6 +19,8 @@ function copyDir(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     const from = path.join(src, entry.name), to = path.join(dest, entry.name);
+    // 锁文件不进副本：后台 Git（如自动维护）拿着的锁随时会消失，复制到一半就 ENOENT
+    if (entry.name.endsWith('.lock')) continue;
     if (entry.isDirectory()) copyDir(from, to);
     else if (entry.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), to);
     else fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
@@ -66,7 +68,8 @@ function gitRepo(dir, files, {
     if (message !== null) {
       const empty = !Object.keys(files).length;
       if (!empty) git(repo, 'add', '.');
-      git(repo, ...commitConfig, 'commit', ...(empty ? ['--allow-empty'] : []), '-qm', message);
+      // 新版 Git 提交后会在后台跑自动维护（--detach），模板被复制时它可能还在写；只对这次提交关掉，不写进副本的配置
+      git(repo, ...commitConfig, '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'commit', ...(empty ? ['--allow-empty'] : []), '-qm', message);
     }
     template = { repo, patches: new Map() };
     templates.set(key, template);

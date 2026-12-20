@@ -165,6 +165,7 @@ function nodeSettings(st) {
     ${Object.keys(nodeTools).map(id => `<p><label><span id="node-label-${id}">${esc(toolLabel(id, st.isolation?.sandboxed))}</span><input id="node-bin-${id}" value="${esc(c.executors[id].bin)}"></label>
       <label>执行者代理<input type="password" autocomplete="new-password" id="node-proxy-${id}" placeholder="${c.executors[id].proxyConfigured ? '已设置，留空保留' : '沿用本人环境'}"></label>
       ${c.executors[id].proxyConfigured ? '<label><input type="checkbox" id="node-inherit-' + id + '">恢复沿用本人环境</label>' : ''}
+      ${c.executors[id].slotProxiesConfigured ? `<span class="badge ok">已按账号绑定 ${Number(c.executors[id].slotProxiesConfigured)} 个独立出口</span>` : ''}
       ${nodeButton('check','检测', 'data-id="' + id + '"')} <span id="node-check-${id}" role="status">${nodeProbeText(st.checks[id])}</span>
       ${id === 'claude' && !st.profileLogin ? nodeButton('login','登录 Claude') : ''}</p>`).join('')}
     <div id="node-projects">${c.projects.map(nodeProjectRow).join('')}</div>${nodeButton('add','添加项目')}

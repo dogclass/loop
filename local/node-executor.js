@@ -10,7 +10,8 @@ const platform = require('../remote/platform/index.js');
 const { parseLine, answer } = require('../remote/node-output.js');
 const actMod = require('../remote/exec-act.js');
 const { claudeSettings } = require('./node-claude-permission.js');
-const { cleanEnv, proxyEnv, proxyName } = require('./node-config.js');
+const { cleanEnv, hasSlotProxy, executorProxy, proxyEnv, proxyName } = require('./node-config.js');
+const { assertProxyReady } = require('./slot-proxy.js');
 
 async function run(bin, args, opts = {}, { boxCommand, limits = platform, launch = spawnRun } = {}) {
   const { box } = opts;
@@ -324,9 +325,11 @@ async function execute({ spec, project, cwd, dir, config, prompt, state, emit, s
     if (box) box = { ...box, vars: { ...box.vars, ...vars }, gatewaySocket: gateway.socket };
   }
   if (box?.kind !== 'bwrap') {
+    const slotProxy = hasSlotProxy(config, spec.executor, spec.accountSlot);
+    if (slotProxy) await assertProxyReady(slotProxy, { slot: spec.accountSlot || 'default' });
     if (box) box = { ...box, includeProxy: true };
     for (const k of Object.keys(env)) if (proxyName.test(k)) delete env[k];
-    Object.assign(env, proxyEnv(config.executors[spec.executor].proxy, proxySource, gateway));
+    Object.assign(env, proxyEnv(executorProxy(config, spec.executor, spec.accountSlot), proxySource, gateway));
   }
   let lastSign = now(), pid = 0, cpuPrev = null, busy = null, sampling = false, progress = null;
   const touch = () => { lastSign = now(); cpuPrev = null; busy = null; activity?.(); };

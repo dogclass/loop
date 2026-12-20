@@ -540,9 +540,24 @@ function ai({ HOME, CONF_DIR, NAME_RE, listSlotNames, slotPaths, flow, busyChat,
       }
       const key = tool + ':' + slot;
       if (logins.get(key)?.running) return [409, { error: '该账号的登录窗口已打开' }];
+      let loginProxy = '', explicitSlotProxy = '';
+      try {
+        const nc = require('../local/node-config.js');
+        const cfg = nc.read(CONF_DIR);
+        explicitSlotProxy = nc.hasSlotProxy(cfg, tool, slot);
+        loginProxy = nc.executorProxy(cfg, tool, slot);
+      } catch { /* 纯远端部署或无 node.json 时沿用系统环境 */ }
+      if (explicitSlotProxy) {
+        let check;
+        try { check = require('../local/slot-proxy.js').assertProxyReady; } catch { /* 无本机模块时跳过 */ }
+        if (check) {
+          try { await check(explicitSlotProxy, { slot }); }
+          catch (e) { return [503, { error: e.message }]; }
+        }
+      }
       const state = { running: true };
       logins.set(key, state);
-      Promise.resolve().then(() => loginConsole(tool, dir, cli(tool))).then(async () => {
+      Promise.resolve().then(() => (loginProxy ? loginConsole(tool, dir, cli(tool), undefined, { proxy: loginProxy }) : loginConsole(tool, dir, cli(tool)))).then(async () => {
         if (fileProfiles && caps.accounts.homeEnv === 'profile-dir') {
           qCache.delete(key); quotaGeneration.set(key, Symbol());
           agyProj.delete(slot); agyProj.delete(slot + ':tier');

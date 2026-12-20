@@ -41,12 +41,18 @@ function agyEnv(env, dir, { windows }) {
   }
   return env;
 }
-function login(tool, dir, bin, win, start = spawn) {
+function login(tool, dir, bin, win, start = spawn, opts = {}) {
   if (!bin) throw Error('本机找不到官方 CLI，请在节点设置中选择程序');
   const args = { codex: ['login'], claude: ['auth','login'], opencode: ['auth','login'], agy: [] }[tool];
   const [file, argv] = command(bin, args);
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (/^(?:VPSC_|ANTHROPIC_|OPENAI_|CODEX_API_KEY$|CLAUDE_CODE_OAUTH_TOKEN$|GEMINI_API_KEY$|GOOGLE_API_KEY$|CLAUDECODE$|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(k)) delete env[k];
+  if (opts && typeof opts.proxy === 'string' && opts.proxy) {
+    for (const k of Object.keys(env)) if (/^(?:http_proxy|https_proxy|all_proxy)$/i.test(k)) delete env[k];
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = opts.proxy;
+    const bypass = Object.entries(env).filter(([k]) => k.toLowerCase() === 'no_proxy').flatMap(([, v]) => String(v || '').split(','));
+    env.NO_PROXY = env.no_proxy = [...new Set([...bypass, 'localhost', '127.0.0.1', '::1'].filter(Boolean))].join(',');
+  }
   const { homeEnv } = capsOf(tool).accounts;
   if (homeEnv === 'profile-dir') agyEnv(env, dir, { windows: win });
   else if (homeEnv) env[homeEnv] = dir;

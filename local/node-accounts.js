@@ -6,7 +6,7 @@ const proto = require('../remote/node-proto.js');
 const { quotaWindows, windowOf } = require('../remote/flow-acct-cost.js');
 const platform = require('../remote/platform/index.js');
 
-async function inventory(tool, dir, defaultLogin, owner = os.homedir()) {
+async function inventory(tool, dir, defaultLogin, owner = os.homedir(), { proxyForSlot } = {}) {
   const ai = require('../remote/ai.js')({ HOME: owner, CONF_DIR: dir, NAME_RE: /^[\w-]{1,40}$/, loop: true });
   let slots, current = 'default', ambientCodex = false;
   if (tool === 'agy') {
@@ -42,7 +42,8 @@ async function inventory(tool, dir, defaultLogin, owner = os.homedir()) {
         const fd = platform.openNoFollow(path.join(profile, '.credentials.json'), fs.constants.O_RDONLY);
         let login;
         try { login = JSON.parse(fs.readFileSync(fd)).claudeAiOauth; } finally { fs.closeSync(fd); }
-        if (login?.accessToken) q = await require('../remote/claude-quota.js')(login.accessToken, Date.now(), { configDir: profile }); // guard:ok 本机节点查本机自己登录的号
+        const slotProxy = typeof proxyForSlot === 'function' ? proxyForSlot(slot) : '';
+        if (login?.accessToken) q = await require('../remote/claude-quota.js')(login.accessToken, Date.now(), { configDir: profile, ...(slotProxy && { proxy: slotProxy }) }); // guard:ok 本机节点查本机自己登录的号
         else if (!implicit) continue;
       }
     } catch { if (!implicit && tool === 'claude') continue; }

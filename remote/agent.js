@@ -204,7 +204,12 @@ async function queryUsage(slot, generation) {
   if (!o.accessToken) out = { at: now, error: 'not_logged_in' };
   else if (o.expiresAt && o.expiresAt < now) out = { at: now, error: 'token_expired', expiresAt: o.expiresAt };
   else {
-    out = await require('./claude-quota.js')(o.accessToken, now, { configDir: slotPaths(slot).dir });
+    let slotProxy = '';
+    try {
+      const nc = require('../local/node-config.js');
+      slotProxy = nc.executorProxy(nc.read(CONF_DIR), 'claude', slot);
+    } catch { /* 纯 VPS 远端部署无 local/node-config.js，直接直连 */ }
+    out = await require('./claude-quota.js')(o.accessToken, now, { configDir: slotPaths(slot).dir, ...(slotProxy && { proxy: slotProxy }) });
   }
   if (usageGeneration.get(slot) === generation && (slot === 'default' || fs.existsSync(slotPaths(slot).dir))) usageCache.set(slot, out);
   return out;

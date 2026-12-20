@@ -65,13 +65,49 @@ function cleanEnv() {
     !/^(?:VPSC_|SSH_|GIT_|TUNNEL_|PSModulePath$|NODE_OPTIONS$)|(?:TOKEN|PASSWORD|PRIVATE_KEY|SECRET)(?:$|_)/i.test(k)));
 }
 const proxyName = /^(http_proxy|https_proxy|all_proxy|no_proxy)$/i;
+function validProxyUrl(proxy) {
+  try {
+    return typeof proxy === 'string' && proxy.length > 0 && proxy.length <= 2048 && !/[\s\x00]/.test(proxy) &&
+      ['http:', 'https:', 'socks5:', 'socks5h:'].includes(new URL(proxy).protocol);
+  } catch { return false; }
+}
+function hasSlotProxy(config, id, slot) {
+  const ex = config?.executors?.[id];
+  if (!ex || !ex.slotProxies || typeof ex.slotProxies !== 'object') return '';
+  const key = slot || 'default';
+  return typeof ex.slotProxies[key] === 'string' && ex.slotProxies[key] ? ex.slotProxies[key] : '';
+}
+function executorProxy(config, id, slot) {
+  const ex = config?.executors?.[id];
+  if (!ex) return '';
+  return hasSlotProxy(config, id, slot) || ex.proxy || '';
+}
+function proxySummary(proxyUrl) {
+  try {
+    const u = new URL(String(proxyUrl || ''));
+    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) return '';
+    const port = Number(u.port) || (u.protocol === 'https:' ? 443 : u.protocol.startsWith('socks') ? 1080 : 80);
+    const host = u.hostname.includes(':') ? `[${u.hostname}]` : u.hostname;
+    return `${u.protocol.startsWith('socks') ? 'socks5://' : ''}${host}:${port}`;
+  } catch { return ''; }
+}
+function executorProxyUrls(config, id) {
+  const ex = config?.executors?.[id];
+  if (!ex) return [];
+  const out = [];
+  if (ex.proxy) out.push(ex.proxy);
+  if (ex.slotProxies && typeof ex.slotProxies === 'object') {
+    for (const v of Object.values(ex.slotProxies)) if (typeof v === 'string' && v) out.push(v);
+  }
+  return [...new Set(out)];
+}
 function proxyEnv(address, source, gateway) {
   const env = Object.fromEntries(Object.entries(source).filter(([k]) => proxyName.test(k)));
   if (address) {
     for (const k of Object.keys(env)) if (k.toLowerCase() !== 'no_proxy') delete env[k];
     for (const k of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']) env[k] = env[k.toLowerCase()] = address;
   }
-  if (gateway) {
+  if (gateway || address) {
     const bypass = Object.entries(env).filter(([k]) => k.toLowerCase() === 'no_proxy').flatMap(([,v]) => v.split(','));
     env.NO_PROXY = env.no_proxy = [...new Set([...bypass, 'localhost', '127.0.0.1', '::1'].filter(Boolean))].join(',');
   }
@@ -105,8 +141,16 @@ function proxyGuard(proxy) {
 }
 function publicConfig(config) {
   return { ...config, executors: Object.fromEntries(ids.map(id => {
-    const { bin, proxy } = config.executors[id];
-    return [id, { bin, ...(proxy && { proxyConfigured: true }) }];
+    const { bin, proxy, slotProxies } = config.executors[id];
+    const slotEntries = slotProxies && typeof slotProxies === 'object' ? Object.entries(slotProxies) : [];
+    const slotCount = slotEntries.length;
+    const slotProxiesLabels = slotCount > 0 ? Object.fromEntries(slotEntries.map(([k, v]) => [k, proxySummary(v)])) : undefined;
+    const proxyLabel = proxy ? proxySummary(proxy) : '';
+    return [id, {
+      bin,
+      ...(proxy && { proxyConfigured: true, ...(proxyLabel && { proxyLabel }) }),
+      ...(slotCount > 0 && { slotProxiesConfigured: slotCount, slotProxiesLabels }),
+    }];
   })) };
 }
 // 系统 PATH 上没有时，用回环自己下的那份（git-tool.js；节点进程启动时 useOwnGit 告诉这里数据目录）
@@ -207,18 +251,27 @@ function validate(value, dir, profiles, keepPaths = false) {
   if (!['off', 'account', 'bwrap'].includes(isolation) || isolation === 'bwrap' && process.platform !== 'linux') throw Error('执行者隔离无效');
   if (!nameOK(value.name) || typeof value.enabled !== 'boolean') throw Error('节点名称或开关无效');
   if (!Number.isInteger(value.concurrency) || value.concurrency < 0 || value.concurrency > MAX_RUN) throw Error('并发（同时跑几单）应为 自动 或 1–' + MAX_RUN);
+  const proto = require('../remote/node-proto.js');
   const executors = {};
   for (const id of ids) {
     const bin = value.executors?.[id]?.bin;
     if (typeof bin !== 'string' || bin && !path.isAbsolute(bin)) throw Error('执行者需要本机绝对路径');
     const proxy = value.executors[id].proxy;
-    if (proxy !== undefined && proxy !== '') {
-      try {
-        if (typeof proxy !== 'string' || proxy.length > 2048 || /[\s\x00]/.test(proxy) ||
-            !['http:', 'https:', 'socks5:', 'socks5h:'].includes(new URL(proxy).protocol)) throw Error();
-      } catch { throw Error('执行者代理地址无效'); }
+    if (proxy !== undefined && proxy !== '' && !validProxyUrl(proxy)) throw Error('执行者代理地址无效');
+    const rawSlots = value.executors[id].slotProxies;
+    let slotProxies;
+    if (rawSlots !== undefined) {
+      if (!rawSlots || typeof rawSlots !== 'object' || Array.isArray(rawSlots)) throw Error('按账号代理配置格式无效');
+      const cleaned = {};
+      for (const [slotKey, slotUrl] of Object.entries(rawSlots)) {
+        if (!proto.safeSlot(slotKey)) throw Error('按账号代理的账号名无效');
+        if (slotUrl === undefined || slotUrl === '') continue;
+        if (!validProxyUrl(slotUrl)) throw Error('按账号代理地址无效');
+        cleaned[slotKey] = slotUrl;
+      }
+      if (Object.keys(cleaned).length) slotProxies = cleaned;
     }
-    executors[id] = { bin, ...(proxy && { proxy }) };
+    executors[id] = { bin, ...(proxy && { proxy }), ...(slotProxies && { slotProxies }) };
   }
   const seen = new Set();
   if (!Array.isArray(value.projects)) throw Error('项目列表格式无效');
@@ -303,4 +356,4 @@ function trustedStart(cfg, project) {
   const root = project?.parent ? cfg.projects.find(p => p.id === project.parent) : project;
   return root?.trusted === true;
 }
-module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };
+module.exports = { trustedStart, autoCap, capOf, MAX_RUN, nameOK, minimumDisk, searchDirs, extraBins, validProxyUrl, hasSlotProxy, executorProxy, executorProxyUrls, proxySummary, proxyEnv, proxyGuard, publicConfig, proxyName, helloProject, ids, defaults, validate, read, revision, save, update, cleanEnv, gitBinary, useOwnGit, projectRoot, projectInfo, folderRoot };

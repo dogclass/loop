@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const configFile = require('./node-config.js');
+const { assertProxyReady } = require('./slot-proxy.js');
 const platform = require('../remote/platform/index.js');
 const proto = require('../remote/node-proto.js');
 const { codeAction } = require('../remote/window-proof.js');
@@ -115,11 +116,11 @@ function createNodeCodeSessions({
     try { return configFile.gitBinary(); } catch { return ''; }
   }
 
-  function executorBaseEnv(executor) {
+  function executorBaseEnv(executor, slot) {
     const cfg = getConfig?.();
     // N2 ④-2 / ②：PATH 最后接上回环自带的 node、简易 npm 和视频工具
     const base = require('./exec-tools.js').extendPath(configFile.cleanEnv(), dir, { platform: hostPlatform });
-    const proxy = configFile.proxyEnv(cfg?.executors?.[executor]?.proxy, process.env);
+    const proxy = configFile.proxyEnv(configFile.executorProxy(cfg, executor, slot), process.env);
     return { ...base, ...proxy };
   }
 
@@ -495,7 +496,7 @@ function createNodeCodeSessions({
     let cwd, runCwd, turnDriver = driver;
     let refDirs = [];
     let permCap;
-    const proxyCheck = configFile.proxyGuard(configFile.proxyEnv(cfg?.executors?.[spec.executor]?.proxy, process.env));
+    const proxyCheck = configFile.proxyGuard(configFile.proxyEnv(configFile.executorProxy(cfg, spec.executor, spec.slot), process.env));
     const isSecret = entry.isSecret = (text) => sensitive(text) || Boolean(proxyCheck?.(text) || entry.box?.sensitive(text));
     const cleanText = entry.cleanText = (text) => {
       const s = redactStyle(String(text ?? ''));
@@ -642,6 +643,8 @@ function createNodeCodeSessions({
     }
 
     if (entry.run.stopped) return stopped();
+    const slotProxy = configFile.hasSlotProxy(cfg, spec.executor, spec.slot || 'default');
+    if (slotProxy) await assertProxyReady(slotProxy, { slot: spec.slot || 'default' });
     step('启动执行者');
     const allows = new Set(Array.isArray(spec.sessionAllows) ? spec.sessionAllows : []);
     let curSid = spec.sid || '';
@@ -1206,7 +1209,7 @@ function createNodeCodeSessions({
   }
   // 终端互切：只有本机节点（这台电脑的桌面就是用户的）在点了之后开窗口；别的节点只给一行命令，用户自己去那台机器上接着聊。
   // 不管哪种，聊完都要在界面上点「聊完了，补回来」（term-import），节点不主动推。
-  function termOpen(req, where) {
+  async function termOpen(req, where) {
     const executor = String(req.executor || '');
     const sid = String(req.sid || '');
     const slot = String(req.slot || 'default');
@@ -1227,6 +1230,8 @@ function createNodeCodeSessions({
       : `cd ${q(where)} && ${confDir ? `CLAUDE_CONFIG_DIR=${q(confDir)} ` : ''}claude --resume ${sid}${permArgs.length ? ' ' + permArgs.join(' ') : ''}`;
     if (!req.window || !canWindow()) return { opened: false, cmd, offset };
     if (!binPath || /\.(bat|cmd)$/i.test(binPath)) return { opened: false, cmd, offset, why: '没找到可直接运行的 Claude 程序' };
+    const slotProxy = configFile.hasSlotProxy(getConfig?.(), executor, slot);
+    if (slotProxy) await assertProxyReady(slotProxy, { slot });
     const args = bin && typeof bin === 'object' ? [bin.cmd, ...(bin.args || []), '--resume', sid, ...permArgs] : [binPath, '--resume', sid, ...permArgs];
     const host = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'conhost.exe');
     const child = (codeSpawn || require('node:child_process').spawn)(host, args, { cwd: where, env: driver.buildExecutorEnv(executor, slot), detached: true, windowsHide: false, stdio: 'ignore' });

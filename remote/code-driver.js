@@ -896,7 +896,7 @@ function createCodeDriver({
   }
 
   function buildExecutorEnv(executor, slot, extra = {}) {
-    const source = typeof baseEnv === 'function' ? baseEnv(executor) : process.env;
+    const source = typeof baseEnv === 'function' ? baseEnv(executor, slot) : process.env;
     const env = { ...source, NO_COLOR: '1', ...extra };
     for (const k of Object.keys(env)) {
       if (/^VPSC_/i.test(k) && !Object.hasOwn(extra, k)) delete env[k];

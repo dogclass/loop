@@ -120,7 +120,9 @@ async function capabilities(cfg, dir, profile) {
   const checks = await Promise.all(configFile.ids.map(async id => {
     const r = await probe(id, cfg.executors[id].bin, dir);
     if (r.installed && slotsOn(id, process.platform) && process.env.VPSC_EDITION !== 'loop') {
-      r.accounts = await require('./node-accounts.js').inventory(id, dir, r.loggedIn);
+      r.accounts = await require('./node-accounts.js').inventory(id, dir, r.loggedIn, undefined, {
+        proxyForSlot: slot => configFile.executorProxy(cfg, id, slot),
+      });
       if (r.accounts.length) r.loggedIn = true;
     }
     if (r.installed && (r.loggedIn || !capsOf(id).loginRequired)) {
@@ -537,8 +539,10 @@ function agent({ dir, token, publicKey, post = transport(token), inspect = capab
     const version = configFile.revision(dir);
     if (!cfg || stamp !== version) {
       cfg = configFile.read(dir);
-      proxyChecks = cfg.isolation === 'bwrap' ? [] : configFile.ids.map(id =>
-        configFile.proxyGuard(configFile.proxyEnv(cfg.executors[id]?.proxy, process.env))).filter(Boolean);
+      proxyChecks = cfg.isolation === 'bwrap' ? [] : configFile.ids.flatMap(id => {
+        const urls = configFile.executorProxyUrls(cfg, id);
+        return (urls.length ? urls : ['']).map(u => configFile.proxyGuard(configFile.proxyEnv(u, process.env)));
+      }).filter(Boolean);
       stamp = version; hello = false;
       if (!cfg.enabled) stop();
     }

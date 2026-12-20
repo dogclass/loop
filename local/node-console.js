@@ -7,6 +7,7 @@ const platform = require('../remote/platform/index.js');
 const proto = require('../remote/node-proto.js');
 const { readJson, writeJson } = require('../remote/jsonfile.js');
 const settings = require('./node-config.js');
+const slotProxy = require('./slot-proxy.js');
 const { probe, executorEnv } = require('./node-executor.js');
 const { alive, pidOf } = require('./node-agent.js');
 const { PS_EXE } = require('./win-ps.js');
@@ -223,7 +224,8 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
     }
     const cfg = settings.read(dir);
     if (direct && ((b.action === 'remote-add' || !direct.loop && ['runner-setup','runner-undo'].includes(b.action)) ||
-        b.config && (b.config.name !== 'local-pc' || b.config.isolation && b.config.isolation !== 'off' && !(direct.loop && b.config.isolation === 'account')))) throw Error('本机版只提供本机逐单批准节点');
+        // 回环设置页按项保存（loop-pages.js saveNode）只发改动的字段、不带名字：没带名字时锁内沿用原名，带了别的名字才拒
+        b.config && (b.config.name !== undefined && b.config.name !== 'local-pc' || b.config.isolation && b.config.isolation !== 'off' && !(direct.loop && b.config.isolation === 'account')))) throw Error('本机版只提供本机逐单批准节点');
     if (b.action === 'node-weight') {
       const name = b.name ?? cfg.name;
       if (direct && name !== cfg.name) throw Error('请选择本机节点');
@@ -336,6 +338,45 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
       catch { await signedPost('/flow/nodes', { action: 'remove', id: name, name }); throw Error('无法保存登记文件，已撤销登记'); }
       return { ok: true, name, file: out };
     }
+    if (b.action === 'clash-script-generate') {
+      return slotProxy.generateClashScript({
+        text: typeof b.text === 'string' ? b.text : '',
+        lines: Array.isArray(b.lines) ? b.lines : null,
+        startPort: b.startPort ?? 7898,
+      });
+    }
+    if (b.action === 'slot-proxy-probe') {
+      if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
+      const rawSlots = Array.isArray(b.slots) ? b.slots : [b.slot || 'default'];
+      const slots = [...new Set(rawSlots.map(s => String(s || 'default')))].slice(0, 20);
+      if (!slots.length || slots.some(s => !proto.safeSlot(s))) throw Error('账号名无效');
+      const results = {};
+      await Promise.all(slots.map(async (slot) => {
+        const explicit = settings.hasSlotProxy(cfg, b.executor, slot);
+        const addr = explicit || settings.executorProxy(cfg, b.executor, slot);
+        if (!addr) {
+          results[slot] = { ok: false, unconfigured: true, explicit: false, label: '', error: '未绑定专属出口（当前走系统默认网络）' };
+          return;
+        }
+        const r = await slotProxy.probeExitIp(addr);
+        results[slot] = { ...r, explicit: Boolean(explicit) };
+      }));
+      const duplicates = slotProxy.detectExitIpConflicts(results);
+      return { executor: b.executor, results, duplicates, checkedAt: Date.now() };
+    }
+    if (b.action === 'slot-browser-login') {
+      if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
+      const slot = String(b.slot || 'default');
+      if (!proto.safeSlot(slot)) throw Error('账号名无效');
+      const proxyUrl = settings.executorProxy(cfg, b.executor, slot);
+      return slotProxy.launchIsolatedBrowser({
+        dataDir: dir,
+        tool: b.executor,
+        slot,
+        proxyUrl,
+        url: typeof b.url === 'string' ? b.url.trim() : '',
+      });
+    }
     if (b.action === 'pick-dir') return pickDir();
     if (updating) throw Error('设置正在保存：等一两秒再点一次');
     updating = true;
@@ -401,6 +442,56 @@ function controller(dir, getPort, signedPost, direct, { schedule = platform.wind
           return { projects: current.projects.map(x => x === p ? { ...x, verify } : x) };
         }, direct?.loop);
         ensure();
+      } else if (b.action === 'slot-proxy-save') {
+        if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
+        const slot = String(b.slot || 'default');
+        if (!proto.safeSlot(slot)) throw Error('账号名无效');
+        const proxy = typeof b.proxy === 'string' ? b.proxy.trim() : '';
+        if (proxy && !settings.validProxyUrl(proxy)) throw Error('代理地址格式无效（请使用 http://、https:// 或 socks5:// 开头）');
+        settings.update(dir, current => {
+          const curEx = current.executors[b.executor] || { bin: '' };
+          const nextSlots = { ...(curEx.slotProxies || {}) };
+          if (proxy) nextSlots[slot] = proxy;
+          else delete nextSlots[slot];
+          const nextEx = { ...curEx };
+          if (Object.keys(nextSlots).length) nextEx.slotProxies = nextSlots;
+          else delete nextEx.slotProxies;
+          return { executors: { ...current.executors, [b.executor]: nextEx } };
+        }, direct?.loop);
+        ensure();
+        return { ...status(), saved: true, label: proxy ? slotProxy.proxyLabel(proxy) : '' };
+      } else if (b.action === 'slot-proxy-save-batch') {
+        if (!settings.ids.includes(b.executor)) throw Error('执行者无效');
+        const incoming = b.slotProxies;
+        if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) throw Error('批量代理配置格式无效');
+        const entries = Object.entries(incoming);
+        if (!entries.length || entries.length > 32) throw Error('请提供 1–32 条账号代理映射');
+        for (const [slot, url] of entries) {
+          if (!proto.safeSlot(slot)) throw Error('账号名无效：' + slot);
+          const trimmed = typeof url === 'string' ? url.trim() : '';
+          if (trimmed && !settings.validProxyUrl(trimmed)) throw Error('代理地址格式无效：' + slot);
+        }
+        const defaultProxy = typeof b.defaultProxy === 'string' ? b.defaultProxy.trim() : undefined;
+        if (defaultProxy && !settings.validProxyUrl(defaultProxy)) throw Error('默认代理地址格式无效');
+        settings.update(dir, current => {
+          const curEx = current.executors[b.executor] || { bin: '' };
+          const nextSlots = { ...(curEx.slotProxies || {}) };
+          for (const [slot, url] of entries) {
+            const trimmed = typeof url === 'string' ? url.trim() : '';
+            if (trimmed) nextSlots[slot] = trimmed;
+            else delete nextSlots[slot];
+          }
+          const nextEx = { ...curEx };
+          if (defaultProxy !== undefined) {
+            if (defaultProxy) nextEx.proxy = defaultProxy;
+            else delete nextEx.proxy;
+          }
+          if (Object.keys(nextSlots).length) nextEx.slotProxies = nextSlots;
+          else delete nextEx.slotProxies;
+          return { executors: { ...current.executors, [b.executor]: nextEx } };
+        }, direct?.loop);
+        ensure();
+        return status();
       } else throw Error('未知节点操作');
       return status();
     } finally { updating = false; }

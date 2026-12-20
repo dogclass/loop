@@ -444,9 +444,22 @@ module.exports = function codeSession({
     CONF_DIR,
     // 回环本机 Code 会话：AI 的 PATH 接上回环自带的 node / ffmpeg / Git（和节点共用数据目录 CONF_DIR；不是 Windows 原样返回）。
     // N2 ⑦ 走查：原来 Code 页的反重力找不到 ffmpeg，翻遍各个盘；电脑没装 Node 也跑不了测试
-    baseEnv: () => {
-      const env = { ...process.env };
-      try { return require('../local/exec-tools.js').extendPath(env, CONF_DIR, { platform: platformName }); } catch { return env; }
+    baseEnv: (executor, slot) => {
+      let env = { ...process.env };
+      try { env = require('../local/exec-tools.js').extendPath(env, CONF_DIR, { platform: platformName }); } catch { /* 纯远端部署无 local/exec-tools.js 时原样返回 */ }
+      // 多账号按槽位注入独立代理（从 CONF_DIR/node.json 的 executors.<id>.slotProxies / proxy 读取）
+      if (CONF_DIR && executor) {
+        try {
+          const nc = require('../local/node-config.js');
+          const cfg = nc.read(CONF_DIR);
+          const addr = nc.executorProxy(cfg, executor, slot);
+          if (addr) {
+            for (const k of Object.keys(env)) if (nc.proxyName.test(k)) delete env[k];
+            Object.assign(env, nc.proxyEnv(addr, process.env));
+          }
+        } catch { /* 纯远端部署无 local/node-config.js 或未建 node.json 时沿用当前环境 */ }
+      }
+      return env;
     },
     bins,
     cliCaps,
@@ -2121,11 +2134,25 @@ module.exports = function codeSession({
     return run.abortStartup && !run.proc && !run.acpClient && !run.codexClient && !run.turn?.endedAt;
   }
 
+  async function assertLocalSlotProxy(executor, slot) {
+    if (!CONF_DIR || !executor) return;
+    let slotProxy = '';
+    try {
+      const nc = require('../local/node-config.js');
+      slotProxy = nc.hasSlotProxy(nc.read(CONF_DIR), executor, slot || 'default');
+    } catch { /* 纯远端部署或未建 node.json 时跳过本机专属代理校验 */ }
+    if (!slotProxy) return;
+    let check;
+    try { check = require('../local/slot-proxy.js').assertProxyReady; } catch { /* 无本机模块时跳过 */ }
+    if (check) await check(slotProxy, { slot: slot || 'default' });
+  }
+
   async function executeLocalTurn(s, turn, promptText, run, permCap) {
     const t0 = turn.startedAt;
     const dMeta = DRIVERS[s.executor];
     let outcome = { ok: false, failed: true, cost: 0, tok: null, errText: '' };
     try {
+      await assertLocalSlotProxy(s.executor, s.slot);
       outcome = await driver.runTurn({
         sessionId: s.id,
         turnN: turn.n,
@@ -4728,6 +4755,7 @@ module.exports = function codeSession({
     const binPath = isExecSpec(bin) ? bin.cmd : bin;
     if (!binPath || /\.(bat|cmd)$/i.test(binPath)) throw fault(400, '未找到可直接运行的 Claude 程序');
     if (s.terminalLogSid !== s.sid) markWebOffset(s);
+    await assertLocalSlotProxy(s.executor, s.slot);
     const { cap } = driver.validatePermMode(s.executor, s.permMode);
     const env = driver.buildExecutorEnv(s.executor, s.slot);
     const args = isExecSpec(bin)

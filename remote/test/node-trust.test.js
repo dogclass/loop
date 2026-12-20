@@ -48,7 +48,6 @@ test('协议：只有逐单批准的节点能报「已允许」', () => {
 async function loopFixture(t) {
   // 项目文件夹不能落在 AppData 里（节点设置拒收），Windows 上跟 helpers/home-node.js 一样放用户目录下
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === 'win32' ? os.homedir() : os.tmpdir(), 'node-trust-')));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const conf = path.join(home, '控制面'), big = path.join(home, '素材'), other = path.join(home, '别的');
   for (const d of [conf, big, other]) fs.mkdirSync(d);
   const f = require('../flow.js')({ HOME: home, CONF_DIR: conf, edition: 'loop', localControl: true }, { noTimers: true });
@@ -60,6 +59,8 @@ async function loopFixture(t) {
   }, { callerDir: home });
   ui.bootstrap(require('../../local/caller-auth.js').readToken(home, true), signer);
   t.after(() => ui.stop());
+  // 后注册的后跑：先收掉节点进程、落完盘，再删临时目录；反过来删的时候节点还在往控制面写，会 ENOTEMPTY
+  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   // 点允许时 ensure 会起一个真正的节点进程（带 ipc），不收掉测试进程就退不出去
   settings.update(conf, { name: 'local-pc', projects: [
     { id: 'big', label: '素材', path: big, verify: [], copyIgnored: [], executors: ['codex'] },

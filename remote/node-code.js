@@ -30,7 +30,7 @@ const personalFiles = [
   'node-events.js', 'agy-update.js',
   'caller-auth.js', 'linux-box.js', 'node-accounts.js', 'node-agent.js', 'node-apply.js', 'node-approval.js',
   'node-claude-permission.js', 'node-cli.js', 'node-code-session.js', 'node-config.js', 'node-console.js', 'node-executor.js', 'node-logon.js',
-  'node-session.js', 'node-hybrid.js', 'node-work.js', 'project-map.js', 'snap-build.js', 'node-recipe.js', 'media-recipes.js', 'media-run.js', 'media-tools.js', 'git-tool.js', 'exec-tools.js', 'opencode-bin.js', 'mini-npm.js', 'window-sign.js', 'win-ps.js', 'win-box/account.js', 'win-box/acl.ps1',
+  'node-session.js', 'node-hybrid.js', 'node-work.js', 'slot-proxy.js', 'project-map.js', 'snap-build.js', 'node-recipe.js', 'media-recipes.js', 'media-run.js', 'media-tools.js', 'git-tool.js', 'exec-tools.js', 'opencode-bin.js', 'mini-npm.js', 'window-sign.js', 'win-ps.js', 'win-box/account.js', 'win-box/acl.ps1',
   'win-box/job-home.js', 'win-box/maintenance.js', 'win-box/setup.ps1', 'win-box/undo.ps1', 'win-box/vpsc-box.cs'
 ];
 function localDigest() { return digestFiles(local, personalFiles); }

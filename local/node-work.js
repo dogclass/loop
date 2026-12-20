@@ -15,7 +15,7 @@ const protection = require('../remote/node-protection.js');
 const jobHome = require('./win-box/job-home.js');
 const { DEP_DIRS, RO_DEPS, wantedDeps } = require('../remote/sandbox.js');
 const { execute: executeRound, run } = require('./node-executor.js');
-const { projectRoot, projectInfo, gitBinary, cleanEnv, proxyGuard, proxyEnv } = require('./node-config.js');
+const { projectRoot, projectInfo, gitBinary, cleanEnv, executorProxy, proxyGuard, proxyEnv } = require('./node-config.js');
 const flowFile = require('../remote/flow-file.js');
 const hybridMod = require('./node-hybrid.js');
 const rounds = require('../remote/flow-view.js');
@@ -390,7 +390,7 @@ async function runJob({ dir, spec, project, config, signal, gateway, proxySource
   let hybrid = null, out = '', guard = null; // 混合存底（视频文件夹）：原片不复制、跑时只读，输出写到 输出/<单号>/
   const oldFilters = [], diagnostics = privateDiagnostics();
   let blocked = null, kept = '', noKeep = false, placeRoot = '';
-  const proxyCheck = bwrapMode ? undefined : proxyGuard(proxyEnv(config.executors?.[spec.executor]?.proxy, proxySource));
+  const proxyCheck = bwrapMode ? undefined : proxyGuard(proxyEnv(executorProxy(config, spec.executor, spec.accountSlot), proxySource));
   const outputSensitive = value => proxyCheck?.(value) || spec.budget && (diagnostics.sensitive(value) || privateText(value.toString()) ||
     Buffer.isBuffer(value) && privateText(value.toString('utf16le'))) || gateway?.sensitive(value) || login?.sensitive(value) || oldFilters.some(check => check(value));
   // 只认当单凭据原文（登录材料、网关钥匙、窗口种子、上游报错原文）：命中才拒绝。长得像凭据的（测试假数据、示例邮箱）

@@ -214,7 +214,7 @@ module.exports = { socketListeners, networkStatus, upgradeUnits, cleanAgyUpdater
     } finally { fs.closeSync(fd); }
   },
   accountExecutable: (tool, home, conf) => accountCli.executable(tool, home, conf, false),
-  loginConsole: (tool, dir, bin, start) => accountCli.login(tool, dir, bin, false, start),
+  loginConsole: (tool, dir, bin, start, opts) => accountCli.login(tool, dir, bin, false, start, opts),
   accountCommand: accountCli.command,
   accountProfileIssue: () => '',
   accountProcess: (_tool, _bin, dir) => require('./account-procs.js').processUsing(dir), canReap: true,

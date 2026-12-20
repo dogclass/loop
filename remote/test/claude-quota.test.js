@@ -102,3 +102,44 @@ test('订阅号进程环境：去掉全局 key；没配 key 的中转地址不�
     { LANG: 'C' }, '选了登录号：key 和中转都去掉');
   assert.deepEqual(dropGatewayEnv({ anthropic_api_key: 'k', Anthropic_Base_Url: 'x', openai_base_url: 'y' }, true), {});
 });
+
+test('指定账号专属 proxy 时强制走 HTTP CONNECT 隧道、不回落直连 fetch', async (t) => {
+  const http = require('http');
+  const fetch = setup(t, async () => { throw Error('should not call direct fetch when proxy is specified'); });
+  let connectTarget = '';
+  const srv = http.createServer();
+  srv.on('connect', (req, sock) => {
+    connectTarget = req.url;
+    sock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    sock.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  const { port } = srv.address();
+  const out = await quota('tok-proxy', 100, { env, proxy: `http://127.0.0.1:${port}` });
+  assert.equal(connectTarget, 'api.anthropic.com:443');
+  assert.equal(out.error, 'network');
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('node-config 按账号 slotProxies 解析与脱敏', () => {
+  const nc = require('../../local/node-config.js');
+  const base = nc.defaults();
+  base.executors.claude.proxy = 'http://127.0.0.1:7898';
+  base.executors.claude.slotProxies = {
+    default: 'http://127.0.0.1:7898',
+    '2': 'http://127.0.0.1:7901',
+    '3': 'http://127.0.0.1:7902',
+    '4': 'http://127.0.0.1:7903',
+  };
+  const v = nc.validate(base, os.tmpdir(), true, true);
+  assert.equal(nc.executorProxy(v, 'claude', undefined), 'http://127.0.0.1:7898');
+  assert.equal(nc.executorProxy(v, 'claude', 'default'), 'http://127.0.0.1:7898');
+  assert.equal(nc.executorProxy(v, 'claude', '2'), 'http://127.0.0.1:7901');
+  assert.equal(nc.executorProxy(v, 'claude', '3'), 'http://127.0.0.1:7902');
+  assert.equal(nc.executorProxy(v, 'claude', '4'), 'http://127.0.0.1:7903');
+  assert.equal(nc.executorProxy(v, 'claude', '99'), 'http://127.0.0.1:7898');
+  const pub = nc.publicConfig(v);
+  assert.equal(pub.executors.claude.slotProxiesConfigured, 4);
+  assert.equal(pub.executors.claude.slotProxies, undefined);
+});
